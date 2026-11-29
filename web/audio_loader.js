@@ -758,11 +758,16 @@ function attachAudioLoaderUI(node) {
     }
     selExtMode.value = String(extModeWidget?.value ?? "none");
 
-    const inpADur = makeANum(0, 86400, 0.01, durationWidget?.value ?? 0);
-    const inpAStart = makeANum(0, 86400, 0.01, startWidget?.value ?? 0);
-    const inpAEnd = makeANum(0, 86400, 0.01, endWidget?.value ?? 0);
-    const inpAPre = makeANum(0, 3600, 0.05, beforeSecWidget?.value ?? 2.0);
-    const inpAPost = makeANum(0, 3600, 0.05, afterSecWidget?.value ?? 2.0);
+    const fmtTwoDec = (v, fb = 0) => {
+        const n = Number(v);
+        return (Number.isFinite(n) ? n : fb).toFixed(2);
+    };
+
+    const inpADur = makeANum(0, 86400, 0.01, fmtTwoDec(durationWidget?.value, 0));
+    const inpAStart = makeANum(0, 86400, 0.01, fmtTwoDec(startWidget?.value, 0));
+    const inpAEnd = makeANum(0, 86400, 0.01, fmtTwoDec(endWidget?.value, 0));
+    const inpAPre = makeANum(0, 3600, 0.05, fmtTwoDec(beforeSecWidget?.value, 2.0));
+    const inpAPost = makeANum(0, 3600, 0.05, fmtTwoDec(afterSecWidget?.value, 2.0));
 
     const fieldADur = makeAField("Dur", inpADur, "92px", "Total output duration (s)");
     const fieldAStart = makeAField("Start", inpAStart, "92px", "Main audio trim start (s)");
@@ -788,11 +793,11 @@ function attachAudioLoaderUI(node) {
         const hasAfter = mode === "after" || mode === "both";
 
         selExtMode.value = mode;
-        if (document.activeElement !== inpADur) inpADur.value = String(durationWidget?.value ?? 0);
-        if (document.activeElement !== inpAStart) inpAStart.value = String(startWidget?.value ?? 0);
-        if (document.activeElement !== inpAEnd) inpAEnd.value = String(endWidget?.value ?? 0);
-        if (document.activeElement !== inpAPre) inpAPre.value = String(beforeSecWidget?.value ?? state.beforeExtSec ?? 2.0);
-        if (document.activeElement !== inpAPost) inpAPost.value = String(afterSecWidget?.value ?? state.afterExtSec ?? 2.0);
+        if (document.activeElement !== inpADur) inpADur.value = fmtTwoDec(durationWidget?.value, 0);
+        if (document.activeElement !== inpAStart) inpAStart.value = fmtTwoDec(startWidget?.value, 0);
+        if (document.activeElement !== inpAEnd) inpAEnd.value = fmtTwoDec(endWidget?.value, 0);
+        if (document.activeElement !== inpAPre) inpAPre.value = fmtTwoDec(beforeSecWidget?.value ?? state.beforeExtSec ?? 2.0, 2.0);
+        if (document.activeElement !== inpAPost) inpAPost.value = fmtTwoDec(afterSecWidget?.value ?? state.afterExtSec ?? 2.0, 2.0);
 
         fieldAPre.style.opacity = hasBefore ? "1" : "0.52";
         fieldAPost.style.opacity = hasAfter ? "1" : "0.52";
