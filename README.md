@@ -6,6 +6,8 @@
 
 `ComfyUI-jvXnodes` is a lightweight suite of custom nodes for ComfyUI focused on everyday workflow friction: compact UIs, full **Nodes 1.0 & Nodes 2.0** compatibility, true **Lazy Evaluation** for multi-branch switching, non-destructive media loaders, and resilient state persistence.
 
+> *Note: This custom node pack and its documentation were created with Gemini.*
+
 ---
 
 ## Common UI / UX Design Standards
