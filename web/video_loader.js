@@ -1,0 +1,1736 @@
+import { app } from "../../../scripts/app.js";
+import { api } from "../../../scripts/api.js";
+import { attachHorizontalDragNumber, clampNum, hideWidget, installCollapsibleIoSlots, installPersistentNodeSizing, isSizePair } from "./core_ui.js";
+
+const EXT_NAME = "jvXnodes.VideoLoader";
+const TARGET_NODE = "jvX_VideoLoader";
+const PROP_KEY = "jvXVideoLoaderState";
+const CHUNK_BYTES = 8 * 1024 * 1024;
+const MIN_DOM_H = 210;
+
+const BOUNDS = {
+    minW: 360,
+    minH: 260,
+    maxW: 2600,
+    maxH: 2400,
+    defaultW: 680,
+    defaultH: 600,
+};
+
+const COMPACT_VIDEO_WIDGETS = [
+    "width",
+    "height",
+    "method",
+    "resample",
+    "multiple",
+    "force_fps",
+    "aspect_ratio",
+    "video_state",
+];
+
+function hideCompactVideoWidget(node, name) {
+    const w = hideWidget(node, name);
+    if (!w) return null;
+    w.computeLayoutSize = () => ({ minHeight: 0, maxHeight: 0, minWidth: 0, maxWidth: 0 });
+    return w;
+}
+
+function parseRatio(label) {
+    if (!label || label === "Free") return null;
+    const parts = String(label).split(":");
+    if (parts.length !== 2) return null;
+    const w = parseFloat(parts[0]);
+    const h = parseFloat(parts[1]);
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return null;
+    return w / h;
+}
+
+function snapToMultipleAllowZero(val, multiple, minPos = 8, maxVal = 8192) {
+    const num = Number(val);
+    if (!Number.isFinite(num) || num <= 0) {
+        return 0;
+    }
+    const m = Math.max(1, Math.round(Number(multiple) || 1));
+    if (m <= 1) {
+        return Math.round(clampNum(num, minPos, maxVal, minPos));
+    }
+    const snapped = Math.round(num / m) * m;
+    const minMult = Math.max(minPos, Math.ceil(minPos / m) * m);
+    const maxMult = Math.max(minMult, Math.floor(maxVal / m) * m);
+    return Math.round(clampNum(snapped, minMult, maxMult, minMult));
+}
+
+function setWidgetValueSilently(widget, val) {
+    if (!widget) return;
+    widget.__jSilentUpdate = true;
+    try {
+        widget.value = val;
+        widget.__jLastVal = val;
+        if (widget.inputEl) {
+            widget.inputEl.value = String(val);
+        }
+    } finally {
+        widget.__jSilentUpdate = false;
+    }
+}
+
+function resolvePreviewUrl(source) {
+    if (!source) return "";
+    const raw = String(source).trim();
+    if (!raw) return "";
+    if (raw.startsWith("blob:")) return raw;
+    if (/^[a-zA-Z]:[\\/]/.test(raw) || raw.startsWith("/")) {
+        return api.apiURL(`/jvx_video_view?path=${encodeURIComponent(raw)}`);
+    }
+    const normalized = raw.replace(/\\/g, "/");
+    const segments = normalized.split("/").filter(Boolean);
+    const file = encodeURIComponent(segments.pop() || "");
+    const sub = encodeURIComponent(segments.join("/"));
+    return api.apiURL(`/view?filename=${file}&type=input${sub ? `&subfolder=${sub}` : ""}`);
+}
+
+function getLocalVideoBounds(stageEl, videoEl) {
+    const cw = Math.max(1, stageEl.clientWidth || stageEl.offsetWidth || 1);
+    const ch = Math.max(1, stageEl.clientHeight || stageEl.offsetHeight || 1);
+    const vw = videoEl.videoWidth > 0 ? videoEl.videoWidth : cw;
+    const vh = videoEl.videoHeight > 0 ? videoEl.videoHeight : ch;
+    const scale = Math.min(cw / vw, ch / vh);
+    const w = vw * scale;
+    const h = vh * scale;
+    const x = (cw - w) * 0.5;
+    const y = (ch - h) * 0.5;
+    return { x, y, w, h, vw, vh, cw, ch };
+}
+
+function clientToVideoNorm(clientX, clientY, stageEl, localBounds) {
+    const rect = stageEl.getBoundingClientRect();
+    const scaleX = rect.width / Math.max(1, localBounds.cw);
+    const scaleY = rect.height / Math.max(1, localBounds.ch);
+    const localX = (clientX - rect.left) / (scaleX || 1);
+    const localY = (clientY - rect.top) / (scaleY || 1);
+    return {
+        x: (localX - localBounds.x) / Math.max(1, localBounds.w),
+        y: (localY - localBounds.y) / Math.max(1, localBounds.h),
+    };
+}
+
+function formatClock(sec) {
+    const val = Math.max(0, Number(sec) || 0);
+    const mins = Math.floor(val / 60);
+    const rem = val - mins * 60;
+    return mins > 0 ? `${mins}:${rem.toFixed(1).padStart(4, "0")}s` : `${val.toFixed(2)}s`;
+}
+
+function defaultState() {
+    return {
+        size: [BOUNDS.defaultW, BOUNDS.defaultH],
+        slotsCollapsed: false,
+        videoPath: "",
+        videoName: "",
+        duration: 0,
+        fps: 24,
+        trimStart: 0.0,
+        trimEnd: 1.0,
+        crop: { x: 0.0, y: 0.0, w: 1.0, h: 1.0 },
+        cropEnabled: true,
+        filmstripEnabled: true,
+        audioOutputMuted: false,
+        volume: 1.0,
+        muted: false,
+    };
+}
+
+function normalizeState(raw) {
+    const def = defaultState();
+    const src = raw && typeof raw === "object" ? raw : {};
+    const rawSize = isSizePair(src.uiSize)
+        ? src.uiSize
+        : (isSizePair(src.size) ? src.size : def.size);
+
+    const trimStart = clampNum(src.trimStart, 0.0, 0.95, 0.0);
+    const trimEnd = clampNum(src.trimEnd, trimStart + 0.05, 1.0, 1.0);
+
+    const c = src.crop && typeof src.crop === "object" ? src.crop : {};
+    const w = clampNum(c.w, 0.05, 1.0, 1.0);
+    const h = clampNum(c.h, 0.05, 1.0, 1.0);
+    const x = clampNum(c.x, 0.0, 1.0 - w, 0.0);
+    const y = clampNum(c.y, 0.0, 1.0 - h, 0.0);
+
+    return {
+        size: [
+            Math.round(clampNum(rawSize[0], BOUNDS.minW, BOUNDS.maxW, BOUNDS.defaultW)),
+            Math.round(clampNum(rawSize[1], BOUNDS.minH, BOUNDS.maxH, BOUNDS.defaultH)),
+        ],
+        slotsCollapsed: Boolean(src.slotsCollapsed),
+        videoPath: typeof src.videoPath === "string" ? src.videoPath : "",
+        videoName: typeof src.videoName === "string" ? src.videoName : "",
+        duration: Math.max(0, Number(src.duration) || 0),
+        fps: Math.max(1, Number(src.fps) || 24),
+        trimStart,
+        trimEnd,
+        crop: { x, y, w, h },
+        cropEnabled: src.cropEnabled !== undefined ? Boolean(src.cropEnabled) : true,
+        filmstripEnabled: src.filmstripEnabled !== undefined ? Boolean(src.filmstripEnabled) : true,
+        audioOutputMuted: Boolean(src.audioOutputMuted),
+        volume: clampNum(src.volume, 0.0, 1.0, 1.0),
+        muted: Boolean(src.muted),
+    };
+}
+
+function persistState(node, state) {
+    node.properties = node.properties || {};
+    node.properties[PROP_KEY] = {
+        ...state,
+        size: [...state.size],
+        crop: { ...state.crop },
+    };
+    const w = node.widgets?.find((item) => item.name === "video_state");
+    if (w) {
+        w.value = JSON.stringify({
+            uiSize: state.size,
+            slotsCollapsed: Boolean(state.slotsCollapsed),
+            videoPath: state.videoPath,
+            videoName: state.videoName,
+            duration: state.duration,
+            fps: state.fps,
+            trimStart: state.trimStart,
+            trimEnd: state.trimEnd,
+            crop: state.crop,
+            cropEnabled: state.cropEnabled,
+            filmstripEnabled: Boolean(state.filmstripEnabled),
+            audioOutputMuted: Boolean(state.audioOutputMuted),
+            volume: state.volume,
+            muted: state.muted,
+        });
+    }
+}
+
+async function sendLargeVideoChunked(file, onProgress) {
+    const cleanName = `${(file.name || "video.mp4").replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+    const totalParts = Math.max(1, Math.ceil(file.size / CHUNK_BYTES));
+
+    for (let idx = 0; idx < totalParts; idx++) {
+        if (typeof onProgress === "function") {
+            onProgress(Math.round((idx / totalParts) * 100));
+        }
+        const slice = file.slice(idx * CHUNK_BYTES, Math.min(file.size, (idx + 1) * CHUNK_BYTES));
+        const body = new FormData();
+        body.append("chunk", slice);
+        body.append("filename", cleanName);
+        body.append("part_index", String(idx));
+        body.append("part_total", String(totalParts));
+
+        const res = await api.fetchApi("/jvx_video_chunk", { method: "POST", body });
+        if (!res.ok) {
+            throw new Error(`Chunk upload failed (${res.status})`);
+        }
+        if (idx === totalParts - 1) {
+            const payload = await res.json();
+            return payload.path || payload.name || cleanName;
+        }
+    }
+    return cleanName;
+}
+
+function installFlexibleDomWidgetSizing(domWidget, minHeight, minWidth = 240) {
+    if (!domWidget) return;
+    domWidget.computeLayoutSize = function () {
+        if (this.options?.hideOnZoom && app.canvas?.ds?.scale < 0.5) {
+            return { minHeight: 0, maxHeight: 0, minWidth: 0 };
+        }
+        return {
+            minHeight,
+            maxHeight: undefined,
+            minWidth,
+            maxWidth: undefined,
+        };
+    };
+
+    const origDraw = domWidget.draw;
+    if (typeof origDraw === "function") {
+        domWidget.draw = function (ctx, targetNode, widgetWidth, y, widgetHeight) {
+            const nodeH = isSizePair(targetNode?.size) ? Number(targetNode.size[1]) || 0 : 0;
+            if (nodeH > 0 && Number.isFinite(y)) {
+                const availH = Math.max(minHeight, Math.round(nodeH - y - 10));
+                this.computedHeight = availH;
+                return origDraw.call(this, ctx, targetNode, widgetWidth, y, availH);
+            }
+            return origDraw.apply(this, arguments);
+        };
+    }
+}
+
+function attachVideoLoaderUI(node) {
+    if (node && node.__jVideoLoaderUI) {
+        try {
+            node.__jVideoLoaderUI.refreshFromNode?.();
+        } catch {}
+        return;
+    }
+    try {
+        Object.defineProperty(node, "imgs", {
+            get() { return undefined; },
+            set() {},
+            configurable: true,
+        });
+    } catch {}
+
+    let state = normalizeState(node.properties?.[PROP_KEY]);
+
+    const root = document.createElement("div");
+    root.style.cssText = `
+        box-sizing: border-box;
+        width: 100%;
+        height: 100%;
+        min-height: ${MIN_DOM_H}px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 8px;
+        background: #141820;
+        border: 1px solid #2b3446;
+        border-radius: 6px;
+        color: #e6ecf5;
+        font-family: system-ui, -apple-system, sans-serif;
+        font-size: 11px;
+        user-select: none;
+        overflow: hidden;
+    `;
+
+    const sourceBar = document.createElement("div");
+    sourceBar.style.cssText = "display:flex;gap:5px;align-items:center;flex-shrink:0;";
+
+    const pathBox = document.createElement("input");
+    pathBox.type = "text";
+    pathBox.placeholder = "Local path, input file, or drop video onto preview...";
+    pathBox.value = state.videoPath || state.videoName || "";
+    pathBox.style.cssText = `
+        flex: 1;
+        min-width: 0;
+        height: 24px;
+        padding: 0 7px;
+        background: #0d1118;
+        color: #f1f5f9;
+        border: 1px solid #354157;
+        border-radius: 4px;
+        font-size: 10.5px;
+        user-select: text;
+    `;
+
+    const toggleSlotsBtn = document.createElement("button");
+    toggleSlotsBtn.type = "button";
+    toggleSlotsBtn.title = "Collapse / expand I/O slots";
+    toggleSlotsBtn.style.cssText = `
+        height: 24px;
+        padding: 0 7px;
+        background: #202938;
+        color: #93c5fd;
+        border: 1px solid #38465e;
+        border-radius: 4px;
+        font-size: 9.5px;
+        font-weight: 700;
+        cursor: pointer;
+        white-space: nowrap;
+        flex-shrink: 0;
+    `;
+
+    const browseBtn = document.createElement("button");
+    browseBtn.type = "button";
+    browseBtn.textContent = "📁 Browse";
+    browseBtn.style.cssText = `
+        height: 24px;
+        padding: 0 8px;
+        background: #202938;
+        color: #e2e8f0;
+        border: 1px solid #38465e;
+        border-radius: 4px;
+        font-size: 10px;
+        cursor: pointer;
+        flex-shrink: 0;
+    `;
+
+    const resetCropBtn = document.createElement("button");
+    resetCropBtn.type = "button";
+    resetCropBtn.textContent = "Reset Crop";
+    resetCropBtn.style.cssText = `
+        height: 24px;
+        padding: 0 8px;
+        background: #202938;
+        color: #93c5fd;
+        border: 1px solid #38465e;
+        border-radius: 4px;
+        font-size: 10px;
+        cursor: pointer;
+        flex-shrink: 0;
+    `;
+
+    const hiddenPicker = document.createElement("input");
+    hiddenPicker.type = "file";
+    hiddenPicker.accept = "video/*,.mp4,.mov,.webm,.mkv,.avi";
+    hiddenPicker.style.display = "none";
+
+    sourceBar.append(toggleSlotsBtn, pathBox, browseBtn, resetCropBtn, hiddenPicker);
+
+    const previewStage = document.createElement("div");
+    previewStage.style.cssText = `
+        position: relative;
+        width: 100%;
+        flex: 1 1 0%;
+        min-height: 110px;
+        background: #090c11;
+        border: 1px solid #2b3446;
+        border-radius: 5px;
+        overflow: hidden;
+        touch-action: none;
+    `;
+
+    const videoEl = document.createElement("video");
+    videoEl.playsInline = true;
+    videoEl.preload = "auto";
+    videoEl.crossOrigin = "anonymous";
+    videoEl.muted = state.muted;
+    videoEl.volume = state.volume;
+    videoEl.style.cssText = `
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+        pointer-events: none;
+    `;
+
+    const cropBox = document.createElement("div");
+    cropBox.style.cssText = `
+        position: absolute;
+        display: block;
+        border: 2px solid #38bdf8;
+        box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.48);
+        cursor: move;
+        box-sizing: border-box;
+        touch-action: none;
+        z-index: 3;
+    `;
+
+    const resizeHandle = document.createElement("div");
+    resizeHandle.title = "Drag bottom-right corner to resize";
+    resizeHandle.style.cssText = `
+        position: absolute;
+        right: -7px;
+        bottom: -7px;
+        width: 15px;
+        height: 15px;
+        background: #38bdf8;
+        border: 2px solid #090c11;
+        border-radius: 3px;
+        cursor: nwse-resize;
+        touch-action: none;
+        z-index: 4;
+    `;
+
+    cropBox.append(resizeHandle);
+    previewStage.append(videoEl, cropBox);
+
+    const timelinePanel = document.createElement("div");
+    timelinePanel.style.cssText = `
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        padding: 6px;
+        background: #181e29;
+        border: 1px solid #2a3344;
+        border-radius: 5px;
+        flex-shrink: 0;
+    `;
+
+    const summaryLine = document.createElement("div");
+    summaryLine.style.cssText = `
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 10px;
+        color: #b8c7de;
+        font-variant-numeric: tabular-nums;
+        overflow: hidden;
+    `;
+    const summaryLeft = document.createElement("span");
+    summaryLeft.style.cssText = "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+    const summaryRight = document.createElement("span");
+    summaryRight.style.cssText = "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex-shrink:0;";
+    summaryLine.append(summaryLeft, summaryRight);
+
+    const rulerTrack = document.createElement("div");
+    rulerTrack.style.cssText = `
+        position: relative;
+        height: 14px;
+        font-size: 9px;
+        color: #94a3b8;
+        font-variant-numeric: tabular-nums;
+        overflow: hidden;
+    `;
+    const markStart = document.createElement("span");
+    markStart.style.cssText = "position:absolute;left:0;top:0;color:#4cc9f0;";
+    const markCurrent = document.createElement("span");
+    markCurrent.style.cssText = "position:absolute;top:0;transform:translateX(-50%);color:#facc15;";
+    const markEnd = document.createElement("span");
+    markEnd.style.cssText = "position:absolute;right:0;top:0;color:#f472b6;";
+    rulerTrack.append(markStart, markCurrent, markEnd);
+
+    const stripContainer = document.createElement("div");
+    stripContainer.style.cssText = `
+        position: relative;
+        height: 44px;
+        background: #0c1017;
+        border: 1px solid #303b4f;
+        border-radius: 4px;
+        overflow: hidden;
+        cursor: pointer;
+        touch-action: none;
+    `;
+
+    const stripCanvas = document.createElement("canvas");
+    stripCanvas.style.cssText = "position:absolute;inset:0;width:100%;height:100%;pointer-events:none;";
+
+    const shadeLeft = document.createElement("div");
+    shadeLeft.style.cssText = "position:absolute;top:0;bottom:0;left:0;background:rgba(4,6,10,0.72);pointer-events:none;";
+
+    const shadeRight = document.createElement("div");
+    shadeRight.style.cssText = "position:absolute;top:0;bottom:0;right:0;background:rgba(4,6,10,0.72);pointer-events:none;";
+
+    const trimInPin = document.createElement("div");
+    trimInPin.style.cssText = "position:absolute;top:0;bottom:0;width:7px;background:#4cc9f0;cursor:ew-resize;z-index:4;";
+
+    const trimOutPin = document.createElement("div");
+    trimOutPin.style.cssText = "position:absolute;top:0;bottom:0;width:7px;background:#f472b6;cursor:ew-resize;z-index:4;";
+
+    const scubberPin = document.createElement("div");
+    scubberPin.style.cssText = "position:absolute;top:0;bottom:0;width:2px;background:#facc15;pointer-events:none;z-index:5;";
+
+    stripContainer.append(stripCanvas, shadeLeft, shadeRight, trimInPin, trimOutPin, scubberPin);
+
+    const controlsBar = document.createElement("div");
+    controlsBar.style.cssText = "display:flex;align-items:center;gap:6px;";
+
+    const flatBtnCss = `
+        height: 20px;
+        padding: 0 7px;
+        background: transparent;
+        color: #cbd5e1;
+        border: 1px solid #334155;
+        border-radius: 3px;
+        font-size: 10px;
+        cursor: pointer;
+        flex-shrink: 0;
+    `;
+
+    const playToggleBtn = document.createElement("button");
+    playToggleBtn.type = "button";
+    playToggleBtn.textContent = "▶";
+    playToggleBtn.style.cssText = flatBtnCss;
+
+    const positionSlider = document.createElement("input");
+    positionSlider.type = "range";
+    positionSlider.min = "0";
+    positionSlider.max = "1000";
+    positionSlider.step = "1";
+    positionSlider.value = "0";
+    positionSlider.style.cssText = "flex:1;min-width:60px;height:14px;cursor:pointer;accent-color:#64748b;";
+
+    const speakerBtn = document.createElement("button");
+    speakerBtn.type = "button";
+    speakerBtn.style.cssText = flatBtnCss;
+
+    const gainSlider = document.createElement("input");
+    gainSlider.type = "range";
+    gainSlider.min = "0";
+    gainSlider.max = "100";
+    gainSlider.step = "1";
+    gainSlider.value = String(Math.round(state.volume * 100));
+    gainSlider.style.cssText = "width:58px;height:14px;cursor:pointer;accent-color:#64748b;flex-shrink:0;";
+
+    const filmstripBtn = document.createElement("button");
+    filmstripBtn.type = "button";
+    filmstripBtn.title = "Toggle timeline filmstrip thumbnails On / Off";
+    filmstripBtn.style.cssText = flatBtnCss + "font-size:9.5px;font-weight:700;padding:0 6px;";
+    filmstripBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+    filmstripBtn.addEventListener("mousedown", (e) => e.stopPropagation());
+
+    const audioOutMuteBtn = document.createElement("button");
+    audioOutMuteBtn.type = "button";
+    audioOutMuteBtn.title = "Mute audio output (outputs None as disconnected & removes audio track from video output)";
+    audioOutMuteBtn.style.cssText = flatBtnCss + "font-size:9.5px;font-weight:700;padding:0 6px;";
+    audioOutMuteBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+    audioOutMuteBtn.addEventListener("mousedown", (e) => e.stopPropagation());
+
+    controlsBar.append(playToggleBtn, positionSlider, filmstripBtn, audioOutMuteBtn, speakerBtn, gainSlider);
+    timelinePanel.append(summaryLine, rulerTrack, stripContainer, controlsBar);
+
+    // Compact 2-row settings panel replacing 7 tall vertical native widgets
+    const getVW = (name) => node.widgets?.find((item) => item.name === name) || null;
+    const hideAllVideoWidgets = () => {
+        for (const wName of COMPACT_VIDEO_WIDGETS) {
+            hideCompactVideoWidget(node, wName);
+        }
+    };
+
+    const settingsPanel = document.createElement("div");
+    settingsPanel.style.cssText = `
+        box-sizing: border-box;
+        width: 100%;
+        flex-shrink: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        padding: 5px 6px;
+        background: #171d28;
+        border: 1px solid #2b3446;
+        border-radius: 5px;
+    `;
+
+    const vRowStyle = `
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 5px;
+        width: 100%;
+    `;
+
+    const vFieldStyle = `
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        min-width: 0;
+        background: #0f141d;
+        border: 1px solid #2c374c;
+        border-radius: 4px;
+        padding: 2px 5px;
+        box-sizing: border-box;
+    `;
+
+    const vLabelStyle = `
+        font-size: 9.5px;
+        color: #8fa1bc;
+        font-weight: 600;
+        white-space: nowrap;
+        flex-shrink: 0;
+    `;
+
+    const vControlStyle = `
+        flex: 1 1 0%;
+        min-width: 0;
+        width: 100%;
+        height: 18px;
+        background: transparent;
+        color: #e6ecf5;
+        border: none;
+        outline: none;
+        font-size: 10px;
+        font-variant-numeric: tabular-nums;
+        padding: 0;
+    `;
+
+    const makeVField = (labelText, inputEl, flexBasis = "90px", title = "") => {
+        const wrap = document.createElement("div");
+        wrap.style.cssText = vFieldStyle;
+        wrap.style.flex = `1 1 ${flexBasis}`;
+        if (title) wrap.title = title;
+        const lbl = document.createElement("span");
+        lbl.textContent = labelText;
+        lbl.style.cssText = vLabelStyle;
+        inputEl.style.cssText = vControlStyle;
+        inputEl.addEventListener("pointerdown", (e) => e.stopPropagation());
+        inputEl.addEventListener("mousedown", (e) => e.stopPropagation());
+        wrap.append(lbl, inputEl);
+        return wrap;
+    };
+
+    const makeVSelect = (options, fallbackVal) => {
+        const sel = document.createElement("select");
+        sel.style.cursor = "pointer";
+        for (const optVal of options) {
+            const o = document.createElement("option");
+            o.value = String(optVal);
+            o.textContent = String(optVal);
+            o.style.background = "#141820";
+            o.style.color = "#e6ecf5";
+            sel.appendChild(o);
+        }
+        if (fallbackVal !== undefined) sel.value = String(fallbackVal);
+        return sel;
+    };
+
+    const makeVNum = (min, max, step, val) => {
+        const inp = document.createElement("input");
+        inp.type = "number";
+        inp.min = String(min);
+        inp.max = String(max);
+        inp.step = String(step);
+        inp.value = String(val);
+        return inp;
+    };
+
+    const wVWidth = getVW("width");
+    const wVHeight = getVW("height");
+    const wVMult = getVW("multiple");
+    const wVFps = getVW("force_fps");
+    const wVRatio = getVW("aspect_ratio");
+    const wVMethod = getVW("method");
+    const wVResample = getVW("resample");
+
+    const ratioOpts = Array.isArray(wVRatio?.options?.values)
+        ? wVRatio.options.values
+        : ["Free", "1:1", "16:9", "9:16", "4:3", "3:4"];
+    const vMethodOpts = Array.isArray(wVMethod?.options?.values)
+        ? wVMethod.options.values
+        : ["crop", "pad", "resize", "stretch"];
+    const vResampleOpts = Array.isArray(wVResample?.options?.values)
+        ? wVResample.options.values
+        : ["nearest-exact", "bilinear", "area", "bicubic", "lanczos"];
+
+    const inpVWidth = makeVNum(0, 8192, wVMult?.value ?? 32, wVWidth?.value ?? 0);
+    const inpVHeight = makeVNum(0, 8192, wVMult?.value ?? 32, wVHeight?.value ?? 0);
+    const inpVMult = makeVNum(1, 4096, 1, wVMult?.value ?? 32);
+    const inpVFps = makeVNum(0, 120, 0.5, wVFps?.value ?? 24.0);
+
+    const selVRatio = makeVSelect(ratioOpts, wVRatio?.value ?? "Free");
+    const selVMethod = makeVSelect(vMethodOpts, wVMethod?.value ?? "crop");
+    const selVResample = makeVSelect(vResampleOpts, wVResample?.value ?? "lanczos");
+
+    const fieldVWidth = makeVField("W", inpVWidth, "80px", "Output width (0 = auto)");
+    const fieldVHeight = makeVField("H", inpVHeight, "80px", "Output height (0 = auto)");
+    const fieldVMult = makeVField("×Mult", inpVMult, "76px", "Snap multiple");
+    const fieldVFps = makeVField("FPS", inpVFps, "76px", "Force FPS (0 = native)");
+
+    const fieldVRatio = makeVField("Ratio", selVRatio, "88px", "Crop aspect ratio lock");
+    const fieldVMethod = makeVField("Fit", selVMethod, "88px", "Resize method");
+    const fieldVResample = makeVField("Resample", selVResample, "112px", "Resampling filter");
+
+    const vRow1 = document.createElement("div");
+    vRow1.style.cssText = vRowStyle;
+    vRow1.append(fieldVWidth, fieldVHeight, fieldVMult, fieldVFps);
+
+    const vRow2 = document.createElement("div");
+    vRow2.style.cssText = vRowStyle;
+    vRow2.append(fieldVRatio, fieldVMethod, fieldVResample);
+
+    settingsPanel.append(vRow1, vRow2);
+
+    function syncCompactVideoControls() {
+        const curMult = getMultipleVal(wVMult);
+        const curW = Number(wVWidth?.value ?? 0);
+        const curH = Number(wVHeight?.value ?? 0);
+        const curFps = Number(wVFps?.value ?? 24);
+
+        inpVWidth.step = String(curMult);
+        inpVHeight.step = String(curMult);
+        if (document.activeElement !== inpVWidth) inpVWidth.value = String(curW);
+        if (document.activeElement !== inpVHeight) inpVHeight.value = String(curH);
+        if (document.activeElement !== inpVMult) inpVMult.value = String(curMult);
+        if (document.activeElement !== inpVFps) inpVFps.value = String(curFps);
+
+        selVRatio.value = String(wVRatio?.value ?? "Free");
+        selVMethod.value = String(wVMethod?.value ?? "crop");
+        selVResample.value = String(wVResample?.value ?? "lanczos");
+
+        const hasResize = curW > 0 || curH > 0;
+        fieldVMethod.style.opacity = hasResize ? "1" : "0.55";
+        fieldVResample.style.opacity = hasResize ? "1" : "0.55";
+    }
+
+    const commitVWidget = (widget, val) => {
+        if (!widget) return;
+        widget.value = val;
+        if (typeof widget.callback === "function") {
+            widget.callback(val);
+        }
+        syncCompactVideoControls();
+        node.setDirtyCanvas?.(true, true);
+    };
+
+    const applyVWidthFromInput = () => {
+        const num = parseFloat(inpVWidth.value);
+        commitVWidget(wVWidth, Number.isFinite(num) ? Math.max(0, num) : 0);
+    };
+    const applyVHeightFromInput = () => {
+        const num = parseFloat(inpVHeight.value);
+        commitVWidget(wVHeight, Number.isFinite(num) ? Math.max(0, num) : 0);
+    };
+    const applyVMultFromInput = () => {
+        const num = parseFloat(inpVMult.value);
+        commitVWidget(wVMult, Number.isFinite(num) ? Math.max(1, Math.round(num)) : 32);
+    };
+    const applyVFpsFromInput = () => {
+        const num = parseFloat(inpVFps.value);
+        commitVWidget(wVFps, Number.isFinite(num) ? clampNum(num, 0, 120, 24) : 24);
+    };
+
+    inpVWidth.addEventListener("change", applyVWidthFromInput);
+    inpVHeight.addEventListener("change", applyVHeightFromInput);
+    inpVMult.addEventListener("change", applyVMultFromInput);
+    inpVFps.addEventListener("change", applyVFpsFromInput);
+
+    attachHorizontalDragNumber(inpVWidth, {
+        min: 0,
+        max: Number(wVWidth?.options?.max ?? 8192),
+        step: () => getMultipleVal(wVMult),
+        pxPerStep: 8,
+        onDragChange: (val) => {
+            const mult = getMultipleVal(wVMult);
+            const snapped = snapToMultipleAllowZero(val, mult, 8, Number(wVWidth?.options?.max ?? 8192));
+            inpVWidth.value = String(snapped);
+            if (!wVWidth) return;
+            wVWidth.value = snapped;
+            if (typeof wVWidth.callback === "function") wVWidth.callback(snapped);
+            redrawOverlay();
+            node.setDirtyCanvas?.(true, true);
+        },
+        onDragEnd: applyVWidthFromInput,
+    });
+    attachHorizontalDragNumber(inpVHeight, {
+        min: 0,
+        max: Number(wVHeight?.options?.max ?? 8192),
+        step: () => getMultipleVal(wVMult),
+        pxPerStep: 8,
+        onDragChange: (val) => {
+            const mult = getMultipleVal(wVMult);
+            const snapped = snapToMultipleAllowZero(val, mult, 8, Number(wVHeight?.options?.max ?? 8192));
+            inpVHeight.value = String(snapped);
+            if (!wVHeight) return;
+            wVHeight.value = snapped;
+            if (typeof wVHeight.callback === "function") wVHeight.callback(snapped);
+            redrawOverlay();
+            node.setDirtyCanvas?.(true, true);
+        },
+        onDragEnd: applyVHeightFromInput,
+    });
+    attachHorizontalDragNumber(inpVMult, {
+        min: 1,
+        max: 4096,
+        step: 1,
+        pxPerStep: 6,
+        onDragChange: (val) => {
+            if (!wVMult) return;
+            wVMult.value = val;
+            if (typeof wVMult.callback === "function") wVMult.callback(val);
+            redrawOverlay();
+            node.setDirtyCanvas?.(true, true);
+        },
+        onDragEnd: applyVMultFromInput,
+    });
+    attachHorizontalDragNumber(inpVFps, {
+        min: 0,
+        max: 120,
+        step: 0.5,
+        pxPerStep: 6,
+        onDragChange: (val) => {
+            if (!wVFps) return;
+            wVFps.value = val;
+            if (typeof wVFps.callback === "function") wVFps.callback(val);
+            redrawOverlay();
+            node.setDirtyCanvas?.(true, true);
+        },
+        onDragEnd: applyVFpsFromInput,
+    });
+    selVRatio.addEventListener("change", () => commitVWidget(wVRatio, selVRatio.value));
+    selVMethod.addEventListener("change", () => commitVWidget(wVMethod, selVMethod.value));
+    selVResample.addEventListener("change", () => commitVWidget(wVResample, selVResample.value));
+
+    root.append(sourceBar, settingsPanel, previewStage, timelinePanel);
+
+    function getMultipleVal(mWidget) {
+        const minM = Number(mWidget?.options?.min ?? 1);
+        const maxM = Math.max(Number(mWidget?.options?.max ?? 4096), 4096);
+        return Math.round(clampNum(mWidget?.value ?? 32, minM, maxM, 32));
+    }
+
+    function syncDimsFromCropBox() {
+        if (!(videoEl.videoWidth > 0 && videoEl.videoHeight > 0)) return;
+        const wWidget = node.widgets?.find((item) => item.name === "width");
+        const hWidget = node.widgets?.find((item) => item.name === "height");
+        const mWidget = node.widgets?.find((item) => item.name === "multiple");
+        if (!wWidget || !hWidget || !mWidget) return;
+
+        const mult = getMultipleVal(mWidget);
+        const maxW = Number(wWidget.options?.max ?? 8192);
+        const maxH = Number(hWidget.options?.max ?? 8192);
+
+        const rawPxW = Math.max(1, Math.round(state.crop.w * videoEl.videoWidth));
+        const rawPxH = Math.max(1, Math.round(state.crop.h * videoEl.videoHeight));
+
+        const snappedW = snapToMultipleAllowZero(rawPxW, mult, 8, maxW);
+        const snappedH = snapToMultipleAllowZero(rawPxH, mult, 8, maxH);
+
+        setWidgetValueSilently(wWidget, snappedW);
+        setWidgetValueSilently(hWidget, snappedH);
+        node.setDirtyCanvas?.(true, true);
+    }
+
+    function bindMultipleToDimensions() {
+        const wWidget = node.widgets?.find((item) => item.name === "width");
+        const hWidget = node.widgets?.find((item) => item.name === "height");
+        const mWidget = node.widgets?.find((item) => item.name === "multiple");
+        if (!wWidget || !hWidget || !mWidget) return;
+
+        if (mWidget.options) {
+            mWidget.options.max = Math.max(Number(mWidget.options.max ?? 0), 4096);
+        }
+        for (const dimW of [wWidget, hWidget]) {
+            if (dimW.options) {
+                dimW.options.min = 0;
+                dimW.options.max = Math.max(Number(dimW.options.max ?? 0), 8192);
+            }
+        }
+
+        const normalizeDimValue = (dimWidget, incomingVal, prevVal) => {
+            const mult = getMultipleVal(mWidget);
+            const maxV = Number(dimWidget.options?.max ?? 8192);
+            const newNum = Number(incomingVal);
+            if (!Number.isFinite(newNum) || newNum <= 0) {
+                setWidgetValueSilently(dimWidget, 0);
+                return 0;
+            }
+
+            const oldNum = Number.isFinite(Number(prevVal))
+                ? Number(prevVal)
+                : snapToMultipleAllowZero(dimWidget.value ?? 0, mult, 8, maxV);
+
+            let target = newNum;
+            if (oldNum > 0 && Math.abs(newNum - oldNum) > 0 && Math.abs(newNum - oldNum) < mult) {
+                target = newNum > oldNum ? oldNum + mult : oldNum - mult;
+            }
+            if (target <= 0) {
+                setWidgetValueSilently(dimWidget, 0);
+                return 0;
+            }
+
+            const snapped = snapToMultipleAllowZero(target, mult, 8, maxV);
+            setWidgetValueSilently(dimWidget, snapped);
+            return snapped;
+        };
+
+        const syncAllDims = () => {
+            const mult = getMultipleVal(mWidget);
+            setWidgetValueSilently(mWidget, mult);
+
+            for (const dimW of [wWidget, hWidget]) {
+                const maxV = Number(dimW.options?.max ?? 8192);
+                const snapped = snapToMultipleAllowZero(dimW.value ?? 0, mult, 8, maxV);
+                setWidgetValueSilently(dimW, snapped);
+            }
+            node.setDirtyCanvas?.(true, true);
+        };
+
+        for (const dimW of [wWidget, hWidget]) {
+            if (dimW.__jMultBound) continue;
+            dimW.__jMultBound = true;
+            dimW.__jLastVal = Number(dimW.value ?? 0);
+
+            const origCb = dimW.callback;
+            dimW.callback = function (val) {
+                if (dimW.__jSilentUpdate) {
+                    return origCb ? origCb.call(this, val) : val;
+                }
+                const prev = dimW.__jLastVal;
+                const snapped = normalizeDimValue(dimW, val, prev);
+                redrawOverlay();
+                return origCb ? origCb.call(this, snapped) : snapped;
+            };
+
+            if (dimW.inputEl) {
+                dimW.inputEl.addEventListener("change", () => {
+                    if (dimW.__jSilentUpdate) return;
+                    const prev = dimW.__jLastVal;
+                    const snapped = normalizeDimValue(dimW, dimW.inputEl.value, prev);
+                    redrawOverlay();
+                    if (typeof origCb === "function") origCb.call(dimW, snapped);
+                });
+            }
+        }
+
+        if (!mWidget.__jMultBound) {
+            mWidget.__jMultBound = true;
+            mWidget.__jLastVal = Number(mWidget.value ?? 32);
+
+            const origMCb = mWidget.callback;
+            mWidget.callback = function (val) {
+                if (mWidget.__jSilentUpdate) {
+                    return origMCb ? origMCb.call(this, val) : val;
+                }
+                const minM = Number(this.options?.min ?? 1);
+                const maxM = Math.max(Number(this.options?.max ?? 4096), 4096);
+                const snappedM = Math.round(clampNum(val, minM, maxM, 32));
+                setWidgetValueSilently(this, snappedM);
+                syncAllDims();
+                redrawOverlay();
+                return origMCb ? origMCb.call(this, snappedM) : snappedM;
+            };
+
+            if (mWidget.inputEl) {
+                mWidget.inputEl.addEventListener("change", () => {
+                    if (mWidget.__jSilentUpdate) return;
+                    const minM = Number(mWidget.options?.min ?? 1);
+                    const maxM = Math.max(Number(mWidget.options?.max ?? 4096), 4096);
+                    const snappedM = Math.round(clampNum(mWidget.inputEl.value, minM, maxM, 32));
+                    setWidgetValueSilently(mWidget, snappedM);
+                    syncAllDims();
+                    redrawOverlay();
+                    if (typeof origMCb === "function") origMCb.call(mWidget, snappedM);
+                });
+            }
+        }
+
+        syncAllDims();
+    }
+
+    function activeFps() {
+        const w = node.widgets?.find((item) => item.name === "force_fps");
+        const val = Number(w?.value ?? 24);
+        return val > 0 ? val : (state.fps || 24);
+    }
+
+    function getLockedPixelRatio() {
+        const w = node.widgets?.find((item) => item.name === "aspect_ratio");
+        return parseRatio(w?.value || "Free");
+    }
+
+    function getNormalizedBoxRatio(localBounds, pixelRatio) {
+        if (!pixelRatio) return null;
+        const vidRatio = (localBounds.vw || localBounds.w) / Math.max(1, localBounds.vh || localBounds.h);
+        return pixelRatio / Math.max(0.01, vidRatio);
+    }
+
+    function fitCropToRatioCentered(localBounds, pixelRatio, maximize = false) {
+        const normRatio = getNormalizedBoxRatio(localBounds, pixelRatio);
+        if (!normRatio) {
+            if (maximize) {
+                state.crop = { x: 0.0, y: 0.0, w: 1.0, h: 1.0 };
+            }
+            return;
+        }
+
+        const cx = maximize ? 0.5 : (state.crop.x + state.crop.w * 0.5);
+        const cy = maximize ? 0.5 : (state.crop.y + state.crop.h * 0.5);
+
+        let nw;
+        let nh;
+        if (maximize) {
+            if (normRatio >= 1.0) {
+                nw = 1.0;
+                nh = 1.0 / normRatio;
+            } else {
+                nh = 1.0;
+                nw = normRatio;
+            }
+        } else {
+            nw = state.crop.w;
+            nh = nw / normRatio;
+            if (nh > 1.0) {
+                nh = 1.0;
+                nw = nh * normRatio;
+            }
+            if (nw > 1.0) {
+                nw = 1.0;
+                nh = nw / normRatio;
+            }
+            const minW = normRatio >= 1.0 ? 0.05 * normRatio : 0.05;
+            if (nw < minW) {
+                nw = Math.min(1.0, minW);
+                nh = nw / normRatio;
+            }
+        }
+
+        const nx = clampNum(cx - nw * 0.5, 0.0, Math.max(0.0, 1.0 - nw), 0.0);
+        const ny = clampNum(cy - nh * 0.5, 0.0, Math.max(0.0, 1.0 - nh), 0.0);
+        state.crop = { x: nx, y: ny, w: nw, h: nh };
+    }
+
+    function redrawOverlay() {
+        videoEl.muted = Boolean(state.muted);
+        videoEl.volume = clampNum(state.volume, 0, 1, 1);
+        speakerBtn.textContent = state.muted || videoEl.volume === 0 ? "🔇" : "🔊";
+        gainSlider.value = String(Math.round(videoEl.volume * 100));
+
+        const fsOn = Boolean(state.filmstripEnabled);
+        filmstripBtn.textContent = fsOn ? "🎞 ON" : "🎞 OFF";
+        filmstripBtn.style.borderColor = fsOn ? "#38bdf8" : "#334155";
+        filmstripBtn.style.background = fsOn ? "rgba(56, 189, 248, 0.16)" : "transparent";
+        filmstripBtn.style.color = fsOn ? "#7dd3fc" : "#94a3b8";
+        stripContainer.style.height = fsOn ? "44px" : "26px";
+
+        const outMuted = Boolean(state.audioOutputMuted);
+        audioOutMuteBtn.textContent = outMuted ? "Out: OFF" : "Out: ON";
+        audioOutMuteBtn.style.borderColor = outMuted ? "#f87171" : "#10b981";
+        audioOutMuteBtn.style.background = outMuted ? "rgba(239, 68, 68, 0.22)" : "rgba(16, 185, 129, 0.16)";
+        audioOutMuteBtn.style.color = outMuted ? "#fca5a5" : "#6ee7b7";
+
+        const dur = Math.max(0, state.duration || 0);
+        const fps = activeFps();
+        const t0 = dur * state.trimStart;
+        const t1 = dur * state.trimEnd;
+        const span = Math.max(0, t1 - t0);
+        const outF = Math.max(1, Math.round(span * fps));
+        const allF = Math.max(1, Math.round(dur * fps));
+
+        const nowSec = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
+        const nowRatio = dur > 0 ? clampNum(nowSec / dur, 0, 1, 0) : 0;
+
+        const audioOutTag = state.audioOutputMuted ? " • AudioOut:OFF" : "";
+        summaryLeft.textContent = `Out: ${span.toFixed(2)}s / ${dur.toFixed(2)}s (${outF}/${allF}f @ ${fps.toFixed(1)}fps)${audioOutTag}`;
+        markStart.textContent = `${formatClock(t0)} (#${Math.round(t0 * fps)})`;
+        markCurrent.textContent = `${formatClock(nowSec)} (#${Math.round(nowSec * fps)})`;
+        markCurrent.style.left = `${clampNum(nowRatio * 100, 14, 86, 50)}%`;
+        markEnd.textContent = `${formatClock(t1)} (#${Math.round(t1 * fps)})`;
+
+        const ratioLabel = node.widgets?.find((item) => item.name === "aspect_ratio")?.value || "Free";
+        const wVal = Number(node.widgets?.find((item) => item.name === "width")?.value ?? 0);
+        const hVal = Number(node.widgets?.find((item) => item.name === "height")?.value ?? 0);
+        const mVal = getMultipleVal(node.widgets?.find((item) => item.name === "multiple"));
+        const outText = (wVal > 0 || hVal > 0) ? `${wVal || "auto"}×${hVal || "auto"} (x${mVal})` : "no resize";
+
+        if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+            const pxW = Math.round(state.crop.w * videoEl.videoWidth);
+            const pxH = Math.round(state.crop.h * videoEl.videoHeight);
+            summaryRight.textContent = `Crop[${ratioLabel}] ${pxW}×${pxH} → ${outText}`;
+        } else {
+            summaryRight.textContent = `Crop[${ratioLabel}] ${Math.round(state.crop.w * 100)}%×${Math.round(state.crop.h * 100)}% → ${outText}`;
+        }
+
+        shadeLeft.style.width = `${state.trimStart * 100}%`;
+        shadeRight.style.width = `${(1 - state.trimEnd) * 100}%`;
+        trimInPin.style.left = `calc(${state.trimStart * 100}% - 3.5px)`;
+        trimOutPin.style.left = `calc(${state.trimEnd * 100}% - 3.5px)`;
+
+        const b = getLocalVideoBounds(previewStage, videoEl);
+        cropBox.style.display = "block";
+        cropBox.style.left = `${b.x + state.crop.x * b.w}px`;
+        cropBox.style.top = `${b.y + state.crop.y * b.h}px`;
+        cropBox.style.width = `${state.crop.w * b.w}px`;
+        cropBox.style.height = `${state.crop.h * b.h}px`;
+        syncCompactVideoControls();
+    }
+
+    cropBox.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0 || e.target === resizeHandle) return;
+        e.stopPropagation();
+        e.preventDefault();
+        try { cropBox.setPointerCapture(e.pointerId); } catch {}
+
+        const localBounds = getLocalVideoBounds(previewStage, videoEl);
+        const startPt = clientToVideoNorm(e.clientX, e.clientY, previewStage, localBounds);
+        const origX = state.crop.x;
+        const origY = state.crop.y;
+        const boxW = state.crop.w;
+        const boxH = state.crop.h;
+        const maxX = Math.max(0.0, 1.0 - boxW);
+        const maxY = Math.max(0.0, 1.0 - boxH);
+
+        const onMove = (ev) => {
+            ev.stopPropagation();
+            ev.preventDefault();
+            const curPt = clientToVideoNorm(ev.clientX, ev.clientY, previewStage, localBounds);
+            const nx = clampNum(origX + (curPt.x - startPt.x), 0.0, maxX, origX);
+            const ny = clampNum(origY + (curPt.y - startPt.y), 0.0, maxY, origY);
+            state.crop = { x: nx, y: ny, w: boxW, h: boxH };
+            state.cropEnabled = true;
+            redrawOverlay();
+            persistState(node, state);
+        };
+
+        const onUp = (ev) => {
+            try { cropBox.releasePointerCapture(ev.pointerId); } catch {}
+            cropBox.removeEventListener("pointermove", onMove);
+            cropBox.removeEventListener("pointerup", onUp);
+            cropBox.removeEventListener("pointercancel", onUp);
+        };
+
+        cropBox.addEventListener("pointermove", onMove);
+        cropBox.addEventListener("pointerup", onUp);
+        cropBox.addEventListener("pointercancel", onUp);
+    });
+
+    resizeHandle.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        e.stopPropagation();
+        e.preventDefault();
+        try { resizeHandle.setPointerCapture(e.pointerId); } catch {}
+
+        const localBounds = getLocalVideoBounds(previewStage, videoEl);
+        const normRatio = getNormalizedBoxRatio(localBounds, getLockedPixelRatio());
+        const anchorX = state.crop.x;
+        const anchorY = state.crop.y;
+        const maxW = Math.max(0.05, 1.0 - anchorX);
+        const maxH = Math.max(0.05, 1.0 - anchorY);
+
+        const onMove = (ev) => {
+            ev.stopPropagation();
+            ev.preventDefault();
+            const pt = clientToVideoNorm(ev.clientX, ev.clientY, previewStage, localBounds);
+            const rawW = Math.max(0.02, pt.x - anchorX);
+            const rawH = Math.max(0.02, pt.y - anchorY);
+
+            let nw;
+            let nh;
+            if (normRatio) {
+                const t = (rawW * normRatio + rawH) / (normRatio * normRatio + 1.0);
+                const limitW = Math.min(maxW, maxH * normRatio);
+                const minW = Math.min(limitW, normRatio >= 1.0 ? 0.05 * normRatio : 0.05);
+                nw = clampNum(t * normRatio, minW, limitW, limitW);
+                nh = nw / normRatio;
+            } else {
+                nw = clampNum(rawW, 0.05, maxW, maxW);
+                nh = clampNum(rawH, 0.05, maxH, maxH);
+            }
+
+            state.crop = { x: anchorX, y: anchorY, w: nw, h: nh };
+            state.cropEnabled = true;
+            syncDimsFromCropBox();
+            redrawOverlay();
+            persistState(node, state);
+        };
+
+        const onUp = (ev) => {
+            try { resizeHandle.releasePointerCapture(ev.pointerId); } catch {}
+            resizeHandle.removeEventListener("pointermove", onMove);
+            resizeHandle.removeEventListener("pointerup", onUp);
+            resizeHandle.removeEventListener("pointercancel", onUp);
+        };
+
+        resizeHandle.addEventListener("pointermove", onMove);
+        resizeHandle.addEventListener("pointerup", onUp);
+        resizeHandle.addEventListener("pointercancel", onUp);
+    });
+
+    resetCropBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.cropEnabled = true;
+        const localBounds = getLocalVideoBounds(previewStage, videoEl);
+        const locked = getLockedPixelRatio();
+        fitCropToRatioCentered(localBounds, locked, true);
+        const curW = Number(node.widgets?.find((item) => item.name === "width")?.value ?? 0);
+        const curH = Number(node.widgets?.find((item) => item.name === "height")?.value ?? 0);
+        if (curW > 0 || curH > 0 || locked) {
+            syncDimsFromCropBox();
+        }
+        redrawOverlay();
+        persistState(node, state);
+    });
+
+    const aspectWidget = node.widgets?.find((item) => item.name === "aspect_ratio");
+    if (aspectWidget) {
+        const origAspectCb = aspectWidget.callback;
+        aspectWidget.callback = function (val) {
+            const ret = origAspectCb ? origAspectCb.call(this, val) : val;
+            const localBounds = getLocalVideoBounds(previewStage, videoEl);
+            const pxRatio = parseRatio(val);
+            if (pxRatio) {
+                fitCropToRatioCentered(localBounds, pxRatio, false);
+                syncDimsFromCropBox();
+            } else {
+                const curW = Number(node.widgets?.find((item) => item.name === "width")?.value ?? 0);
+                const curH = Number(node.widgets?.find((item) => item.name === "height")?.value ?? 0);
+                if (curW > 0 || curH > 0) {
+                    syncDimsFromCropBox();
+                }
+            }
+            state.cropEnabled = true;
+            redrawOverlay();
+            persistState(node, state);
+            return ret;
+        };
+    }
+
+    let filmstripTimer = null;
+    let filmstripJobId = 0;
+    function scheduleFilmstripDraw(delayMs = 80) {
+        if (filmstripTimer) window.clearTimeout(filmstripTimer);
+        filmstripTimer = window.setTimeout(() => {
+            filmstripTimer = null;
+            drawFilmstrip();
+        }, delayMs);
+    }
+
+    async function drawFilmstrip() {
+        const jobId = ++filmstripJobId;
+        const cw = Math.max(100, Math.floor(stripContainer.clientWidth || 400));
+        const ch = Math.max(20, Math.floor(stripContainer.clientHeight || (state.filmstripEnabled ? 44 : 26)));
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        stripCanvas.width = cw * dpr;
+        stripCanvas.height = ch * dpr;
+        const ctx = stripCanvas.getContext("2d");
+        if (!ctx) return;
+
+        ctx.save();
+        ctx.scale(dpr, dpr);
+        ctx.clearRect(0, 0, cw, ch);
+
+        if (!state.filmstripEnabled) {
+            ctx.fillStyle = "#10151f";
+            ctx.fillRect(0, 0, cw, ch);
+            ctx.strokeStyle = "rgba(148, 163, 184, 0.16)";
+            ctx.lineWidth = 1;
+            const ticks = clampNum(Math.floor(cw / 32), 6, 30, 12);
+            for (let i = 1; i < ticks; i++) {
+                const tx = (cw / ticks) * i;
+                ctx.beginPath();
+                ctx.moveTo(tx, ch - 6);
+                ctx.lineTo(tx, ch);
+                ctx.stroke();
+            }
+            ctx.restore();
+            return;
+        }
+
+        const count = clampNum(Math.floor(cw / 54), 4, 18, 8);
+        const cellW = cw / count;
+        for (let i = 0; i < count; i++) {
+            ctx.fillStyle = i % 2 === 0 ? "#131924" : "#18202e";
+            ctx.fillRect(i * cellW, 0, cellW, ch);
+        }
+
+        const dur = videoEl.duration;
+        if (!videoEl.src || !Number.isFinite(dur) || dur <= 0 || !videoEl.videoWidth) {
+            ctx.restore();
+            return;
+        }
+
+        const sampler = document.createElement("video");
+        sampler.muted = true;
+        sampler.playsInline = true;
+        sampler.preload = "auto";
+        sampler.crossOrigin = "anonymous";
+        sampler.src = videoEl.currentSrc || videoEl.src;
+
+        await new Promise((resolve) => {
+            if (sampler.readyState >= 1) return resolve();
+            sampler.addEventListener("loadedmetadata", () => resolve(), { once: true });
+            sampler.addEventListener("error", () => resolve(), { once: true });
+            window.setTimeout(resolve, 1500);
+        });
+
+        for (let i = 0; i < count; i++) {
+            if (jobId !== filmstripJobId || !state.filmstripEnabled) {
+                break;
+            }
+            const ts = clampNum(((i + 0.5) / count) * dur, 0, Math.max(0, dur - 0.01), 0);
+            sampler.currentTime = ts;
+            await new Promise((resolve) => {
+                sampler.addEventListener("seeked", () => resolve(), { once: true });
+                sampler.addEventListener("error", () => resolve(), { once: true });
+                window.setTimeout(resolve, 600);
+            });
+            if (jobId !== filmstripJobId || !state.filmstripEnabled) {
+                break;
+            }
+            try {
+                ctx.drawImage(sampler, i * cellW, 0, cellW, ch);
+            } catch {}
+        }
+        sampler.removeAttribute("src");
+        ctx.restore();
+    }
+
+    function applyVideoSource(value, resetFrameOnLoad = false) {
+        const clean = (value || "").trim();
+        state.videoPath = clean;
+        state.videoName = clean.split(/[\\/]/).pop() || clean;
+        pathBox.value = clean;
+        videoEl.__jResetOnLoad = resetFrameOnLoad;
+        if (!clean) {
+            videoEl.removeAttribute("src");
+            redrawOverlay();
+            scheduleFilmstripDraw(20);
+            persistState(node, state);
+            return;
+        }
+        videoEl.src = resolvePreviewUrl(clean);
+        persistState(node, state);
+    }
+
+    let activeVideoBlobUrl = null;
+    function revokeVideoBlobUrl() {
+        if (activeVideoBlobUrl) {
+            try { URL.revokeObjectURL(activeVideoBlobUrl); } catch {}
+            activeVideoBlobUrl = null;
+        }
+    }
+
+    async function ingestVideoFile(file) {
+        if (!file) return;
+        revokeVideoBlobUrl();
+        const previewBlob = URL.createObjectURL(file);
+        activeVideoBlobUrl = previewBlob;
+        state.videoName = file.name;
+        videoEl.__jResetOnLoad = true;
+        videoEl.src = previewBlob;
+
+        if (typeof file.path === "string" && file.path.trim()) {
+            state.videoPath = file.path.trim();
+            pathBox.value = state.videoPath;
+            persistState(node, state);
+            return;
+        }
+
+        if (!state.videoPath) {
+            state.videoPath = file.name;
+            pathBox.value = state.videoPath;
+        }
+
+        try {
+            const uploaded = await sendLargeVideoChunked(file, (pct) => {
+                browseBtn.textContent = `${pct}%`;
+            });
+            state.videoPath = uploaded;
+            pathBox.value = uploaded;
+            persistState(node, state);
+        } catch (err) {
+            console.warn(`[${EXT_NAME}] chunk upload error:`, err);
+        } finally {
+            browseBtn.textContent = "📁 Browse";
+        }
+    }
+
+    videoEl.addEventListener("loadedmetadata", () => {
+        if (Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
+            state.duration = videoEl.duration;
+        }
+        const localBounds = getLocalVideoBounds(previewStage, videoEl);
+        const locked = getLockedPixelRatio();
+        if (videoEl.__jResetOnLoad) {
+            videoEl.__jResetOnLoad = false;
+            fitCropToRatioCentered(localBounds, locked, true);
+            const curW = Number(node.widgets?.find((item) => item.name === "width")?.value ?? 0);
+            const curH = Number(node.widgets?.find((item) => item.name === "height")?.value ?? 0);
+            if (curW > 0 || curH > 0 || locked) {
+                syncDimsFromCropBox();
+            }
+        } else if (locked) {
+            fitCropToRatioCentered(localBounds, locked, false);
+        }
+        redrawOverlay();
+        scheduleFilmstripDraw(30);
+        persistState(node, state);
+    });
+
+    videoEl.addEventListener("timeupdate", () => {
+        const dur = Math.max(0.01, state.duration || videoEl.duration || 1);
+        const ratio = clampNum((videoEl.currentTime || 0) / dur, 0, 1, 0);
+        scubberPin.style.left = `${ratio * 100}%`;
+        positionSlider.value = String(Math.round(ratio * 1000));
+        if (!videoEl.paused && videoEl.currentTime >= state.trimEnd * dur) {
+            videoEl.currentTime = state.trimStart * dur;
+        }
+        redrawOverlay();
+    });
+
+    playToggleBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (!videoEl.src) return;
+        if (videoEl.paused) {
+            videoEl.play().catch(() => {});
+            playToggleBtn.textContent = "❚❚";
+        } else {
+            videoEl.pause();
+            playToggleBtn.textContent = "▶";
+        }
+    });
+
+    positionSlider.addEventListener("input", () => {
+        const ratio = clampNum((parseFloat(positionSlider.value) || 0) / 1000, 0, 1, 0);
+        scubberPin.style.left = `${ratio * 100}%`;
+        if (Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
+            videoEl.currentTime = ratio * videoEl.duration;
+        }
+        redrawOverlay();
+    });
+
+    filmstripBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.filmstripEnabled = !state.filmstripEnabled;
+        redrawOverlay();
+        persistState(node, state);
+        scheduleFilmstripDraw(10);
+        node.setDirtyCanvas?.(true, true);
+    });
+
+    audioOutMuteBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.audioOutputMuted = !state.audioOutputMuted;
+        redrawOverlay();
+        persistState(node, state);
+        node.setDirtyCanvas?.(true, true);
+    });
+
+    speakerBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.muted = !state.muted;
+        if (!state.muted && state.volume === 0) state.volume = 0.5;
+        redrawOverlay();
+        persistState(node, state);
+    });
+
+    gainSlider.addEventListener("input", () => {
+        const v = clampNum((parseFloat(gainSlider.value) || 0) / 100, 0, 1, 1);
+        state.volume = v;
+        state.muted = v === 0;
+        redrawOverlay();
+        persistState(node, state);
+    });
+
+    const hookTrimPin = (isStart) => {
+        const pin = isStart ? trimInPin : trimOutPin;
+        pin.addEventListener("pointerdown", (e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            try { pin.setPointerCapture(e.pointerId); } catch {}
+            const onMove = (ev) => {
+                const rect = stripContainer.getBoundingClientRect();
+                const ratio = clampNum((ev.clientX - rect.left) / Math.max(1, rect.width), 0, 1, 0);
+                if (isStart) {
+                    state.trimStart = clampNum(ratio, 0, state.trimEnd - 0.05, state.trimStart);
+                } else {
+                    state.trimEnd = clampNum(ratio, state.trimStart + 0.05, 1, state.trimEnd);
+                }
+                redrawOverlay();
+                persistState(node, state);
+            };
+            const onUp = (ev) => {
+                try { pin.releasePointerCapture(ev.pointerId); } catch {}
+                pin.removeEventListener("pointermove", onMove);
+                pin.removeEventListener("pointerup", onUp);
+                pin.removeEventListener("pointercancel", onUp);
+            };
+            pin.addEventListener("pointermove", onMove);
+            pin.addEventListener("pointerup", onUp);
+            pin.addEventListener("pointercancel", onUp);
+        });
+    };
+    hookTrimPin(true);
+    hookTrimPin(false);
+
+    stripContainer.addEventListener("pointerdown", (e) => {
+        if (e.target === trimInPin || e.target === trimOutPin) return;
+        const rect = stripContainer.getBoundingClientRect();
+        const ratio = clampNum((e.clientX - rect.left) / Math.max(1, rect.width), 0, 1, 0);
+        scubberPin.style.left = `${ratio * 100}%`;
+        positionSlider.value = String(Math.round(ratio * 1000));
+        if (Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
+            videoEl.currentTime = ratio * videoEl.duration;
+        }
+        redrawOverlay();
+    });
+
+    previewStage.addEventListener("dragover", (e) => {
+        if (e.dataTransfer?.types?.includes("Files")) {
+            e.preventDefault();
+            e.stopPropagation();
+        }
+    });
+    previewStage.addEventListener("drop", (e) => {
+        const file = e.dataTransfer?.files?.[0];
+        if (!file) return;
+        e.preventDefault();
+        e.stopPropagation();
+        ingestVideoFile(file);
+    });
+
+    pathBox.addEventListener("change", () => applyVideoSource(pathBox.value, true));
+    browseBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        hiddenPicker.click();
+    });
+    hiddenPicker.addEventListener("change", () => {
+        const file = hiddenPicker.files?.[0];
+        if (file) ingestVideoFile(file);
+        hiddenPicker.value = "";
+    });
+
+    const fpsWidget = node.widgets?.find((item) => item.name === "force_fps");
+    if (fpsWidget) {
+        const prevFpsCb = fpsWidget.callback;
+        fpsWidget.callback = function (val) {
+            const ret = prevFpsCb ? prevFpsCb.call(this, val) : val;
+            redrawOverlay();
+            return ret;
+        };
+    }
+
+    bindMultipleToDimensions();
+    hideAllVideoWidgets();
+
+    const domWidget = node.addDOMWidget("jvx_video_loader_ui", "JVX_VIDEO_LOADER_UI", root, {
+        serialize: false,
+        hideOnZoom: false,
+        getMinHeight: () => MIN_DOM_H,
+    });
+    installFlexibleDomWidgetSizing(domWidget, MIN_DOM_H, 240);
+
+    const sizing = installPersistentNodeSizing(node, {
+        propKey: PROP_KEY,
+        bounds: BOUNDS,
+        getState: () => state,
+        onPersist: (st) => persistState(node, st),
+    });
+
+    const ioCtrl = installCollapsibleIoSlots(node, {
+        buttonEl: toggleSlotsBtn,
+        getRoot: () => root,
+        getCollapsed: () => Boolean(state.slotsCollapsed),
+        setCollapsed: (v) => {
+            state.slotsCollapsed = Boolean(v);
+        },
+        defaultW: BOUNDS.defaultW,
+        slotPattern: /^(images|audio|video|duration|frame_count|fps)$/i,
+        onAfterChange: () => {
+            persistState(node, state);
+        },
+    });
+
+    const prevOnResize = node.onResize;
+    node.onResize = function (size) {
+        const target = isSizePair(size) ? size : this.size;
+        if (isSizePair(target) && !this.__jvxApplyingSavedSize) {
+            const nw = Math.round(clampNum(target[0], BOUNDS.minW, BOUNDS.maxW, BOUNDS.defaultW));
+            const nh = Math.round(clampNum(target[1], BOUNDS.minH, BOUNDS.maxH, BOUNDS.defaultH));
+            if (isSizePair(this.size)) {
+                this.size[0] = nw;
+                this.size[1] = nh;
+            }
+            if (isSizePair(size)) {
+                size[0] = nw;
+                size[1] = nh;
+            }
+            state.size = [nw, nh];
+            ioCtrl.refreshCanvasIfCollapsed();
+            persistState(node, state);
+        }
+        const res = prevOnResize ? prevOnResize.call(this, this.size) : undefined;
+        redrawOverlay();
+        scheduleFilmstripDraw(120);
+        app.graph?.setDirtyCanvas(true, true);
+        return res;
+    };
+
+    const prevOnConnectionsChange = node.onConnectionsChange;
+    node.onConnectionsChange = function () {
+        const res = prevOnConnectionsChange ? prevOnConnectionsChange.apply(this, arguments) : undefined;
+        ioCtrl.updateButtonLabel();
+        ioCtrl.refreshCanvasIfCollapsed();
+        return res;
+    };
+
+    const previewObserver = new ResizeObserver(() => {
+        redrawOverlay();
+    });
+    previewObserver.observe(previewStage);
+
+    const stripObserver = new ResizeObserver(() => {
+        scheduleFilmstripDraw(120);
+    });
+    stripObserver.observe(stripContainer);
+
+    const prevOnRemoved = node.onRemoved;
+    node.onRemoved = function () {
+        revokeVideoBlobUrl();
+        previewObserver.disconnect();
+        stripObserver.disconnect();
+        if (filmstripTimer) window.clearTimeout(filmstripTimer);
+        if (prevOnRemoved) prevOnRemoved.apply(this, arguments);
+    };
+
+    const prevOnConfigure = node.onConfigure;
+    node.onConfigure = function (data) {
+        const ret = prevOnConfigure ? prevOnConfigure.apply(this, arguments) : undefined;
+        bindMultipleToDimensions();
+        hideAllVideoWidgets();
+        const w = node.widgets?.find((item) => item.name === "video_state");
+        let parsed = null;
+        if (typeof w?.value === "string" && w.value.trim()) {
+            try {
+                parsed = JSON.parse(w.value);
+            } catch {
+                parsed = null;
+            }
+        }
+        const fallbackNodeSize = isSizePair(data?.size) ? [data.size[0], data.size[1]] : undefined;
+        state = normalizeState({
+            ...(fallbackNodeSize ? { size: fallbackNodeSize } : {}),
+            ...(node.properties?.[PROP_KEY] || {}),
+            ...(parsed && typeof parsed === "object" ? parsed : {}),
+        });
+        pathBox.value = state.videoPath || state.videoName || "";
+        if (state.videoPath || state.videoName) {
+            applyVideoSource(state.videoPath || state.videoName, false);
+        }
+        redrawOverlay();
+        scheduleFilmstripDraw(50);
+        sizing.syncNow(true);
+        ioCtrl.applyCollapse(true);
+        persistState(node, state);
+        app.graph?.setDirtyCanvas(true, true);
+        return ret;
+    };
+
+    const refreshFromNode = () => {
+        bindMultipleToDimensions();
+        hideAllVideoWidgets();
+        const w = node.widgets?.find((item) => item.name === "video_state");
+        let parsed = null;
+        if (typeof w?.value === "string" && w.value.trim()) {
+            try {
+                parsed = JSON.parse(w.value);
+            } catch {
+                parsed = null;
+            }
+        }
+        state = normalizeState({
+            ...(node.properties?.[PROP_KEY] || {}),
+            ...(parsed && typeof parsed === "object" ? parsed : {}),
+        });
+        if (root && !root.isConnected && domWidget) {
+            domWidget.element = root;
+        }
+        if (domWidget && Array.isArray(node.widgets) && !node.widgets.includes(domWidget)) {
+            node.widgets.push(domWidget);
+        }
+        pathBox.value = state.videoPath || state.videoName || "";
+        if (state.videoPath || state.videoName) {
+            applyVideoSource(state.videoPath || state.videoName, false);
+        }
+        redrawOverlay();
+        scheduleFilmstripDraw(50);
+        sizing.syncNow(true);
+        ioCtrl.applyCollapse(true);
+        persistState(node, state);
+        app.graph?.setDirtyCanvas(true, true);
+    };
+
+    node.__jVideoLoaderUI = { refreshFromNode };
+
+    refreshFromNode();
+    requestAnimationFrame(() => {
+        if (root && !root.isConnected && domWidget) {
+            domWidget.element = root;
+        }
+        redrawOverlay();
+        sizing.syncNow(true);
+        ioCtrl.applyCollapse(false);
+        app.graph?.setDirtyCanvas(true, true);
+    });
+}
+
+app.registerExtension({
+    name: EXT_NAME,
+    beforeRegisterNodeDef(nodeType, nodeData) {
+        if (nodeData.name !== TARGET_NODE) return;
+        const prevCreated = nodeType.prototype.onNodeCreated;
+        nodeType.prototype.onNodeCreated = function () {
+            const ret = prevCreated ? prevCreated.apply(this, arguments) : undefined;
+            if (!this.__jVideoLoaderAttached) {
+                this.__jVideoLoaderAttached = true;
+                attachVideoLoaderUI(this);
+            } else {
+                this.__jVideoLoaderUI?.refreshFromNode?.();
+            }
+            return ret;
+        };
+    },
+});
