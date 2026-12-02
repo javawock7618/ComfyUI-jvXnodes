@@ -804,6 +804,30 @@ class VideoLoaderNode:
         return (frames_tensor, audio_segment, native_video, float(final_duration), final_count, float(target_fps))
 
 
+MAX_PIPE_SLOTS = 32
+
+
+class _PipeInOptionalDict(dict):
+    def __contains__(self, key):
+        if super().__contains__(key):
+            return True
+        k = str(key or "")
+        return k not in ("", "pipe_id", "pipe_schema")
+
+    def __getitem__(self, key):
+        if super().__contains__(key):
+            return super().__getitem__(key)
+        k = str(key or "")
+        if k not in ("", "pipe_id", "pipe_schema"):
+            return (ANY,)
+        raise KeyError(key)
+
+    def get(self, key, default=None):
+        if key in self:
+            return self[key]
+        return default
+
+
 class PipeInNode:
     CATEGORY = "jvX / Pipe"
     FUNCTION = "pack_pipe"
@@ -814,7 +838,7 @@ class PipeInNode:
     def INPUT_TYPES(cls):
         return {
             "required": {},
-            "optional": {},
+            "optional": _PipeInOptionalDict(),
             "hidden": {
                 "pipe_id": ("STRING", {"default": ""}),
                 "pipe_schema": ("STRING", {"default": "[]"}),
@@ -880,8 +904,8 @@ class PipeInNode:
 class PipeOutNode:
     CATEGORY = "jvX / Pipe"
     FUNCTION = "unpack_pipe"
-    RETURN_TYPES = (ANY,)
-    RETURN_NAMES = ("pipe_data",)
+    RETURN_TYPES = tuple([ANY] * MAX_PIPE_SLOTS)
+    RETURN_NAMES = tuple(["pipe_data"] + [f"out_{i}" for i in range(1, MAX_PIPE_SLOTS)])
     OUTPUT_NODE = False
 
     @classmethod
@@ -918,22 +942,24 @@ class PipeOutNode:
         if not schema_list and isinstance(pipe, dict) and isinstance(pipe.get("items"), list):
             schema_list = [{"name": str(it["name"])} for it in pipe["items"] if isinstance(it, dict) and "name" in it]
 
-        if not schema_list:
-            return (pipe,)
-
         results = []
-        for entry in schema_list:
-            if not isinstance(entry, dict):
-                continue
-            name = str(entry.get("name") or "").strip()
-            if not name:
-                continue
-            results.append(value_map.get(name, None))
+        if not schema_list:
+            results.append(pipe)
+        else:
+            for entry in schema_list:
+                if not isinstance(entry, dict):
+                    continue
+                name = str(entry.get("name") or "").strip()
+                if not name:
+                    continue
+                results.append(value_map.get(name, None))
+            if not results:
+                results.append(pipe)
 
-        if not results:
-            return (pipe,)
+        while len(results) < MAX_PIPE_SLOTS:
+            results.append(None)
 
-        return tuple(results)
+        return tuple(results[:MAX_PIPE_SLOTS])
 
 
 class BooleanGateNode:
