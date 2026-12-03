@@ -289,6 +289,7 @@ function defaultHubState() {
         theme: DEFAULT_THEME,
         layout: "stack",
         showResults: true,
+        fitWindow: false,
         boxScale: 1.0,
         items: [],
     };
@@ -302,6 +303,7 @@ function normalizeHubState(raw) {
     const theme = typeof raw.theme === "string" && THEMES[raw.theme] ? raw.theme : DEFAULT_THEME;
     const layout = raw.layout === "side" ? "side" : "stack";
     const showResults = raw.showResults !== undefined ? Boolean(raw.showResults) : true;
+    const fitWindow = Boolean(raw.fitWindow);
     const boxScale = clamp(Number(raw.boxScale ?? 1.0) || 1.0, 0.5, 4.0);
     const rawItems = Array.isArray(raw.items) ? raw.items : [];
     const items = rawItems.slice(0, MAX_SLOTS).map((it) => ({
@@ -311,7 +313,7 @@ function normalizeHubState(raw) {
         promptH: clamp(parseInt(it?.resultH ?? it?.promptH ?? DEFAULT_PROMPT_H, 10) || DEFAULT_PROMPT_H, MIN_BOX_H, MAX_BOX_H),
         resultH: clamp(parseInt(it?.resultH ?? it?.promptH ?? DEFAULT_RESULT_H, 10) || DEFAULT_RESULT_H, MIN_BOX_H, MAX_BOX_H),
     }));
-    return { count, channel, theme, layout, showResults, boxScale, items };
+    return { count, channel, theme, layout, showResults, fitWindow, boxScale, items };
 }
 
 function ensureItemCount(state, count) {
@@ -361,6 +363,7 @@ function saveHubState(node, state) {
         theme: THEMES[state.theme] ? state.theme : DEFAULT_THEME,
         layout: state.layout === "side" ? "side" : "stack",
         showResults: state.showResults,
+        fitWindow: Boolean(state.fitWindow),
         boxScale: clamp(Number(state.boxScale ?? 1.0) || 1.0, 0.5, 4.0),
         items: state.items.map((it) => ({
             label: typeof it.label === "string" ? it.label : "",
@@ -689,6 +692,17 @@ function attachPromptListHubUI(node) {
         cursor: pointer;
     `;
 
+    const fitBtn = document.createElement("button");
+    fitBtn.type = "button";
+    fitBtn.title = "Auto-fit all prompt/result boxes evenly to window height";
+    fitBtn.style.cssText = `
+        padding: 3px 7px;
+        border-radius: 4px;
+        font-size: 10px;
+        font-weight: 600;
+        cursor: pointer;
+    `;
+
     const toggleResBtn = document.createElement("button");
     toggleResBtn.type = "button";
     toggleResBtn.style.cssText = `
@@ -720,6 +734,7 @@ function attachPromptListHubUI(node) {
         chanInput,
         themeSelect,
         layoutBtn,
+        fitBtn,
         toggleResBtn,
         clearResBtn
     );
@@ -758,6 +773,12 @@ function attachPromptListHubUI(node) {
         layoutBtn.style.border = `1px solid ${isSide ? t.btnOnBorder : t.btnBorder}`;
         layoutBtn.style.color = t.btnText;
 
+        const isFit = Boolean(state.fitWindow);
+        fitBtn.textContent = isFit ? "⤢ Fit: ON" : "⤢ Fit: OFF";
+        fitBtn.style.background = isFit ? t.btnOnBg : t.btnBg;
+        fitBtn.style.border = `1px solid ${isFit ? t.btnOnBorder : t.btnBorder}`;
+        fitBtn.style.color = t.btnText;
+
         toggleResBtn.textContent = state.showResults ? "▾ LLM Results: ON" : "▸ LLM Results: OFF";
         toggleResBtn.style.background = state.showResults ? t.btnOnBg : t.btnBg;
         toggleResBtn.style.border = `1px solid ${state.showResults ? t.btnOnBorder : t.btnBorder}`;
@@ -770,13 +791,55 @@ function attachPromptListHubUI(node) {
         node.setDirtyCanvas?.(true, true);
     }
 
+    function computeFitBoxH() {
+        const availH = Math.floor(listWrap.clientHeight || 0);
+        const count = Math.max(1, state.count || 1);
+        if (availH <= 40) return DEFAULT_PROMPT_H;
+
+        const isSide = state.layout === "side";
+        const showRes = Boolean(state.showResults);
+        const listGap = 8;
+        const totalGap = Math.max(0, count - 1) * listGap;
+        const perCardBudget = (availH - totalGap - 2) / count;
+
+        // Overhead per card: padding(8) + border(2) + header(22) + gaps + labels + resize handle(s)
+        let cardOverhead;
+        let boxesPerCard;
+        if (showRes && !isSide) {
+            // Stack with results: 2 textareas, 2 handles(24), result label(14), gaps
+            cardOverhead = 84;
+            boxesPerCard = 2;
+        } else if (showRes && isSide) {
+            // Side with results: 1 row height, 1 shared handle(16), side labels(14), gaps
+            cardOverhead = 68;
+            boxesPerCard = 1;
+        } else {
+            // Results OFF: 1 textarea, 1 handle(12), gaps
+            cardOverhead = 52;
+            boxesPerCard = 1;
+        }
+
+        const rawBoxH = Math.floor((perCardBudget - cardOverhead) / boxesPerCard);
+        return clamp(rawBoxH, MIN_BOX_H, MAX_BOX_H);
+    }
+
     function getScaledBoxH(baseH) {
+        if (state.fitWindow) {
+            return computeFitBoxH();
+        }
         const rawBase = clamp(parseInt(baseH || DEFAULT_PROMPT_H, 10) || DEFAULT_PROMPT_H, MIN_BOX_H, MAX_BOX_H);
         const scale = clamp(Number(state.boxScale ?? 1.0) || 1.0, 0.5, 4.0);
         return clamp(Math.round(rawBase * scale), MIN_BOX_H, MAX_BOX_H);
     }
 
     function applyBoxScaleToDom() {
+        if (state.fitWindow) {
+            const fitH = computeFitBoxH();
+            listWrap.querySelectorAll("textarea[data-role='prompt'], textarea[data-role='result']").forEach((el) => {
+                el.style.height = `${fitH}px`;
+            });
+            return;
+        }
         listWrap.querySelectorAll("textarea[data-role='prompt'], textarea[data-role='result']").forEach((el) => {
             const baseH = parseInt(el.dataset.baseH || "", 10) || DEFAULT_PROMPT_H;
             el.style.height = `${getScaledBoxH(baseH)}px`;
@@ -987,6 +1050,10 @@ function attachPromptListHubUI(node) {
                     const curScale = clamp(Number(state.boxScale ?? 1.0) || 1.0, 0.5, 4.0);
                     let baseSharedDispH = equalDispH;
                     const sharedHandle = createResizeHandle(t, (dy, shiftAll, isEnd) => {
+                        if (state.fitWindow) {
+                            state.fitWindow = false;
+                            applyTopBarTheme();
+                        }
                         const nextDispH = clamp(Math.round(baseSharedDispH + dy), MIN_BOX_H, MAX_BOX_H);
                         const nextBaseH = clamp(Math.round(nextDispH / curScale), MIN_BOX_H, MAX_BOX_H);
                         if (shiftAll) {
@@ -1019,6 +1086,10 @@ function attachPromptListHubUI(node) {
                     const curScaleStack = clamp(Number(state.boxScale ?? 1.0) || 1.0, 0.5, 4.0);
                     let basePromptDispH = getScaledBoxH(item.promptH || DEFAULT_PROMPT_H);
                     const promptHandle = createResizeHandle(t, (dy, shiftAll, isEnd) => {
+                        if (state.fitWindow) {
+                            state.fitWindow = false;
+                            applyTopBarTheme();
+                        }
                         const nextDispH = clamp(Math.round(basePromptDispH + dy), MIN_BOX_H, MAX_BOX_H);
                         const nextBaseH = clamp(Math.round(nextDispH / curScaleStack), MIN_BOX_H, MAX_BOX_H);
                         if (shiftAll) {
@@ -1043,6 +1114,10 @@ function attachPromptListHubUI(node) {
 
                     let baseResDispH = getScaledBoxH(item.resultH || DEFAULT_RESULT_H);
                     const resHandle = createResizeHandle(t, (dy, shiftAll, isEnd) => {
+                        if (state.fitWindow) {
+                            state.fitWindow = false;
+                            applyTopBarTheme();
+                        }
                         const nextDispH = clamp(Math.round(baseResDispH + dy), MIN_BOX_H, MAX_BOX_H);
                         const nextBaseH = clamp(Math.round(nextDispH / curScaleStack), MIN_BOX_H, MAX_BOX_H);
                         if (shiftAll) {
@@ -1070,6 +1145,10 @@ function attachPromptListHubUI(node) {
                 const curScaleSolo = clamp(Number(state.boxScale ?? 1.0) || 1.0, 0.5, 4.0);
                 let basePromptSoloDispH = getScaledBoxH(item.promptH || DEFAULT_PROMPT_H);
                 const promptHandle = createResizeHandle(t, (dy, shiftAll, isEnd) => {
+                        if (state.fitWindow) {
+                            state.fitWindow = false;
+                            applyTopBarTheme();
+                        }
                     const nextDispH = clamp(Math.round(basePromptSoloDispH + dy), MIN_BOX_H, MAX_BOX_H);
                     const nextBaseH = clamp(Math.round(nextDispH / curScaleSolo), MIN_BOX_H, MAX_BOX_H);
                     if (shiftAll) {
@@ -1135,6 +1214,16 @@ function attachPromptListHubUI(node) {
         }
         saveHubState(node, state);
         renderList();
+        if (state.fitWindow) requestAnimationFrame(() => applyBoxScaleToDom());
+        node.setDirtyCanvas?.(true, true);
+    });
+
+    fitBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.fitWindow = !state.fitWindow;
+        saveHubState(node, state);
+        applyTopBarTheme();
+        applyBoxScaleToDom();
         node.setDirtyCanvas?.(true, true);
     });
 
@@ -1180,6 +1269,11 @@ function attachPromptListHubUI(node) {
     const syncScaleFromWrapHeight = () => {
         const curH = Math.round(listWrap.clientHeight || 0);
         if (curH <= 40) return;
+        if (state.fitWindow) {
+            baselineListH = curH;
+            applyBoxScaleToDom();
+            return;
+        }
         if (baselineListH <= 0) {
             baselineListH = curH;
             return;
@@ -1221,6 +1315,7 @@ function attachPromptListHubUI(node) {
         state.theme = reloaded.theme;
         state.layout = reloaded.layout;
         state.showResults = reloaded.showResults;
+        state.fitWindow = reloaded.fitWindow;
         state.boxScale = reloaded.boxScale;
         baselineListH = 0;
         state.items = reloaded.items;
