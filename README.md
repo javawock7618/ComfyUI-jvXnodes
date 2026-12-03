@@ -2,102 +2,114 @@
 
 **Language:** **English** | [日本語 (Japanese)](README_JA.md)
 
-> **Concept:** *A custom node pack that scratches every tiny, oddly specific UI/UX and workflow itch.*
+> **Concept:** *A ComfyUI custom node pack that scratches every tiny, oddly specific UI/UX and workflow itch.*
 
-`ComfyUI-jvXnodes` is a lightweight suite of custom nodes for ComfyUI focused on everyday workflow friction: compact UIs, full **Nodes 1.0 & Nodes 2.0** compatibility, true **Lazy Evaluation** for multi-branch switching, non-destructive media loaders, and resilient state persistence.
-
-> *Note: This custom node pack and its documentation were created with Gemini.*
+`ComfyUI-jvXnodes` is a collection of practical custom nodes designed to smooth out everyday workflow friction in ComfyUI. It features full **Nodes 1.0 & Nodes 2.0 compatibility**, a **lazy-evaluated multi-switch** that skips unselected branches, intuitive media loaders, batch prompt list management with LLM result feedback, and resize/copy-safe custom UI panels.
 
 ---
 
-## Common UI / UX Design Standards
+## Common UI / UX Design
 
-Every interactive node in this pack shares a unified UI foundation (`web/core_ui.js`):
+All interactive nodes in this pack are built on a shared frontend foundation (`web/core_ui.js`):
 
-* **Nodes 1.0 & Nodes 2.0 Compatible:** Works cleanly in both classic LiteGraph Canvas mode and modern Vue Nodes 2.0 mode.
-* **True Window Size Persistence (Including Shrinking):** New nodes open at a comfortable default size, and any manual resize — even smaller than the default — is remembered across reloads and duplications.
-* **`Ctrl+C` / `Ctrl+V` Safe:** Copying nodes never breaks or hides custom DOM widgets.
-* **Collapsible I/O Slots (`▾ I/O` / `▸ I/O`):** Fold bulky input/output socket rows into a single compact toggle with a live connection counter (`in→out`).
-* **Horizontal Drag Numeric Controls:** Drag left/right directly on compact numeric inputs to scrub values smoothly (hold `Shift` for 5× step).
+* **Nodes 1.0 & Nodes 2.0 Compatible:** Works reliably in both the classic Canvas renderer and the Vue Nodes 2.0 renderer.
+* **Persistent Window Sizing (Including Shrinking):** Opens at a comfortable default size and preserves resized dimensions—even when shrunk below defaults—across reloads and copies.
+* **Copy / Paste Safe (`Ctrl+C` / `Ctrl+V`):** Protects custom DOM panels and state from breaking or disappearing when nodes are duplicated.
+* **Collapsible I/O Slots (`▾ I/O` / `▸ I/O`):** Collapse large slot lists with one click while showing live connection counts (`in→out`).
+* **Horizontal Drag on Numeric Inputs:** Drag horizontally across compact numeric inputs to adjust values smoothly (hold `Shift` for 5× steps).
 
 ---
 
-## Included Nodes (10 Nodes)
+## Included Nodes (12 Nodes)
 
 ### Loaders (`jvX / Loaders`)
 
 #### 1. `jvX-Multi Image Loader` (`jvX_MultiImageLoader`)
-Load, reorder, bypass, and batch-resize up to **9 images** in a single compact node.
-* **Dropzone + External Inputs:** Drag & drop up to 9 files directly onto the node, drag cards to reorder, or connect external `image0`–`image8` inputs (dropped images take priority, external inputs fill remaining slots).
-* **Per-Image Bypass:** Temporarily skip individual images without deleting them. Empty/bypassed slots output either `None` (treated as disconnected) or a `1x1` dummy tensor (`bypass_mode`).
-* **Smart Size Modes:**
-  * `original` — Keep original dimensions.
-  * `manual` — Resize all images to `W × H` (`crop` / `pad` / `resize`).
-  * `scale_shorter` / `scale_longer` — Dynamically collapses `W` and `H` into a single **`Size`** input and proportionally scales each image by its shorter or longer edge, snapped to `×Mult`.
-  * `match_min_size` / `match_max_size` — Match all images to the smallest or largest input dimensions.
+Load, reorder, bypass, and batch-resize up to **9 images** in a single node.
+* **Drop Cards + External Inputs:** Drag and drop up to 9 images and reorder them by dragging cards. Works alongside external `image0`–`image8` inputs (drop cards take priority, and external inputs fill remaining slots automatically).
+* **Per-Slot Bypass:** Temporarily skip images without removing them. Choose `None` (treated as unconnected) or a `1x1` dummy tensor for empty/bypassed slots via `bypass_mode`.
+* **Flexible Resize Modes (`Mode`):**
+  * `original` — Output at original resolution.
+  * `manual` — Convert to specified `W × H` (`crop` / `pad` / `resize`).
+  * `scale_shorter` / `scale_longer` — Dynamically switches `W` / `H` into a single **`Size`** field and scales each image's shorter or longer edge while preserving aspect ratio and snapping to `×Mult`.
+  * `match_min_size` / `match_max_size` — Match the smallest or largest resolution among loaded images.
 
 #### 2. `jvX-Video Loader` (`jvX_VideoLoader`)
-Interactive video loader with live preview, visual crop box, frame-accurate trim, and audio control.
-* **Interactive Crop & Aspect Lock:** Drag or resize the crop box directly over the video preview; lock to `Free`, `1:1`, `16:9`, `9:16`, `4:3`, or `3:4` with automatic `×Mult` dimension snapping.
-* **Timeline & Filmstrip Toggle (`🎞 ON` / `🎞 OFF`):** Scrub and trim start/end points visually. Turn off filmstrip thumbnails (`🎞 OFF`) to skip offscreen video seeking and switch to a slim tick-bar for faster loading and resizing.
-* **Output Audio Mute (`Out: ON` / `Out: OFF`):** Separate from the preview volume mute (`🔊`/`🔇`). Turning `Out: OFF` skips audio decoding completely, outputs **`None`** on the `audio` socket (acting as disconnected for downstream optional inputs), and strips the audio track from the `video` output.
-* **Chunked Large-File Upload:** Drop or browse large videos smoothly without hitting upload limits.
+A video loader with inline playback preview, visual crop box, trimming, and independent audio output mute.
+* **Direct Preview Crop & Aspect Lock:** Drag the crop rectangle directly over the video preview, with `Free` / `1:1` / `16:9` / `9:16` / `4:3` / `3:4` aspect locks and `×Mult` snapping.
+* **Filmstrip Toggle (`🎞 ON` / `🎞 OFF`):** Toggle timeline thumbnails on/off. Turning `🎞 OFF` skips background seek rendering and switches to a slim ruler bar for lighter loading and resizing.
+* **Audio Output Mute (`Out: ON` / `Out: OFF`):** Independent from preview speaker mute (`🔊`/`🔇`). Setting `Out: OFF` skips audio decoding, outputs **`None`** on `audio`, and strips audio from `video`.
+* **Chunked Upload Support:** Safely uploads large video files in chunks.
 * **Outputs:** `images`, `audio`, `video`, `duration`, `frame_count`, `fps`.
 
 #### 3. `jvX-Audio Loader` (`jvX_AudioLoader`)
-Visual waveform audio loader with trim and front/back audio extension.
-* **Interactive Waveform & Trim:** Drag start/end guides or drag inside the selected region to shift the trim window while keeping duration constant.
-* **Before / After Extension (`extension_mode`):** Extend audio before, after, or on both sides (`none` / `before` / `after` / `both`) with silence or by dropping another audio file directly onto the front/back extension zone (auto-loops or trims to fit).
-* **Composite Playback:** Preview the exact trimmed + extended result directly inside the node before queuing.
+An audio loader with waveform trimming, range sliding, and pre/post audio extension.
+* **Waveform Trim & Range Slide:** Drag start/end handles or drag inside the selected range to slide the window while keeping duration fixed.
+* **Pre / Post Extension (`extension_mode`):** Add silence or another audio clip before/after via `none` / `before` / `after` / `both`. Drop an audio file onto an extension zone to loop/trim and concatenate it to the specified length.
+* **Inline Merged Preview:** Audition the final trimmed + extended audio right inside the node.
 * **Outputs:** `audio`, `duration`.
 
 #### 4. `jvX-LoRA Stack` (`jvX_LoraStack`)
-A dynamic, searchable LoRA stack that works in **both Nodes 1.0 and Nodes 2.0**.
-* **`None` Option Built In:** Every slot includes `None` at the top (treated as empty/skipped), alongside per-row `ON/OFF` toggles.
-* **Per-Row Search Filter (`🔍`):** Filter long LoRA lists with space-separated keywords (`Esc` to clear).
-* **0.01-Step Strength (`Str`) & Handle-Only Reorder (`⋮⋮`):** Defaults to `1.00` on new rows with smooth `0.01`-step horizontal drag (`Shift` for `0.05`). Row drag-and-drop reorder only activates on the `⋮⋮` handle so it never conflicts with numeric dragging.
-* **Per-Row External Inputs (`🔌`):** Click `🔌` on any row to expose `lora{N}_on` (`BOOLEAN`), `lora{N}_name` (`*`, compatible with `STRING`, `COMBO`, and `easy loraNames`), and `lora{N}_str` (`FLOAT`). Connected wires override UI values and follow their row when reordered.
-* **Collapsible I/O & In-Memory Cache:** Fold sockets with `▾ I/O`, refresh LoRA files live with `↻`, and enjoy cached LoRA loading when tweaking strengths.
-* **Model-Only or Model+CLIP:** Connect `model` alone or include optional `clip`.
+A searchable LoRA stack node compatible with both **Nodes 1.0 and Nodes 2.0**.
+* **`None` Slot Support:** Always includes `None` (skip) at the top of the dropdown alongside per-row `ON/OFF` toggles.
+* **Per-Row Search Filter (`🔍`):** Filter large LoRA libraries quickly with space-separated keywords (`Esc` to clear).
+* **`0.01`-Step `Str` & Handle-Only D&D Reorder (`⋮⋮`):** Defaults to `1.00` on new rows. Horizontal drag on `Str` adjusts in `0.01` increments (`Shift` for `0.05`), and drag-reordering is restricted to the left `⋮⋮` handle to avoid accidental drags.
+* **Per-Row External Input Expansion (`🔌`):** Toggle `🔌` on any row to expose `lora{N}_on` (`BOOLEAN`), `lora{N}_name` (`*`: accepts `STRING` / `COMBO` / `easy loraNames`, etc.), and `lora{N}_str` (`FLOAT`). Connected inputs take priority and follow rows automatically when reordered.
+* **I/O Collapse, Refresh & Cache:** Supports `▾ I/O` collapse, `↻` list refresh, and in-memory LoRA caching. Works with `model` alone or with `clip`.
 
 ---
 
 ### Logic & Routing (`jvX / Logic`)
 
 #### 5. `jvX-Multi Switch` (`jvX_MultiSwitch`)
-Switch up to **32 pairs** of arbitrary data types (`A` vs `B`) with a single `BOOLEAN` — with **true Lazy Evaluation**.
-* **True Lazy Evaluation:** Only the selected side (`*_a` when `select_b = False`, `*_b` when `select_b = True`) is evaluated; upstream nodes on the unselected branch are completely skipped.
-* **Native Toggle + Wireable `select_b`:** Toggle manually on the node or connect a `BOOLEAN` wire directly to `select_b`.
-* **Auto-Expanding & Color-Coded Slots:** Connecting a pair automatically names outputs by type (`image`, `latent`, `conditioning`, etc.) and appends the next empty pair, highlighted in blue (`A`) and amber (`B`).
+A **lazy-evaluated** multi-channel switch that toggles up to **32 pairs** of arbitrary inputs from a single `BOOLEAN`.
+* **Lazy Evaluation:** Evaluates only `*_a` when `select_b = False` and only `*_b` when `select_b = True`, completely skipping upstream execution on the unselected branch.
+* **Inline Toggle + External `BOOLEAN`:** Supports both clicking the switch on the node and wiring an external `BOOLEAN` input.
+* **Auto Slot Expansion & Color Coding:** Automatically renames connected pairs by type (`image`, `latent`, `conditioning`, etc.) and appends the next free pair (Side A: blue, Side B: amber).
 
 #### 6. `jvX-Group Controller` (`jvX_GroupController`)
-Dedicated canvas group bypass/mute controller driven by `BOOLEAN` inputs.
-* **BOOLEAN-Driven Bypass / Mute:** Register any canvas group to create a dedicated `BOOLEAN` input (`True` = Active, `False` = Bypass or Mute). Unconnected rows can be toggled manually.
-* **Relay Switching (`INV`):** Toggle `INV` on one of two groups wired to the same `BOOLEAN` to build a clean A/B relay switch (when Group A is Active, Group B is Bypassed, and vice versa).
-* **Automatic Rename Sync:** Tracks groups by live reference and `group.id` — renaming a group on the canvas automatically updates both the controller list and the input socket name.
-* **Pre-Queue Sync:** Synchronizes group states immediately on interaction and right before every Queue Prompt.
+A `BOOLEAN`-driven canvas group Bypass / Mute controller.
+* **BOOLEAN-Driven Bypass / Mute:** Automatically creates a `BOOLEAN` input per registered group (`True` = Active, `False` = Bypass or Mute). Unconnected rows can also be toggled manually.
+* **Relay Switch (`INV` Invert):** Wire the same `BOOLEAN` to two groups and enable `INV` on one to build an instant A/B relay switch.
+* **Automatic Group Rename Tracking:** Tracks groups by object reference and ID so renaming a canvas group automatically updates the row label and input slot name.
+* **Pre-Queue Sync:** Synchronizes group states not only on UI clicks but also right before Queue Prompt executes.
 
 #### 7. `jvX-Boolean Gate` (`jvX_BooleanGate`)
-Pass-through gate using ComfyUI's `ExecutionBlocker`.
-* When `boolean = True`, passes `input` through unchanged.
-* When `boolean = False`, emits `ExecutionBlocker(None)` to halt downstream execution cleanly (ideal for gating release/save triggers).
+An execution gate built on `ExecutionBlocker`.
+* Passes `input` through when `boolean = True`.
+* Returns `ExecutionBlocker(None)` when `boolean = False`, completely blocking downstream execution.
 
 ---
 
 ### Preview (`jvX / Preview`)
 
 #### 8. `jvX-Preview Video` (`jvX_PreviewVideo`)
-Lightweight in-node video + audio preview player.
-* Streams JPEG-encoded frames and WAV audio directly from memory cache with concurrent prefetching, play/pause, scrubbing, and audio-clock sync.
+A lightweight inline video + audio preview player.
+* Streams JPEG frames and WAV audio from an in-memory cache with parallel prefetching for smooth playback and seeking.
 
 ---
 
 ### Pipe (`jvX / Pipe`)
 
-#### 9. `jvX-Pipe In` (`jvX_PipeIn`) & 10. `jvX-Pipe Out` (`jvX_PipeOut`)
-Dynamic universal pipe pack/unpack nodes.
-* Connect any number of arbitrary-typed wires into `jvX-Pipe In` — slots auto-name from their origin sockets and grow dynamically.
-* Connect the `JVX_PIPE` wire into `jvX-Pipe Out` to automatically mirror all packed output slots and types.
+#### 9. `jvX-Pipe In` (`jvX_PipeIn`) / 10. `jvX-Pipe Out` (`jvX_PipeOut`)
+A dynamic universal pipe that bundles arbitrary types into a single wire.
+* Automatically infers slot names and types wired into `jvX-Pipe In` and recreates matching output slots on `jvX-Pipe Out`.
+
+---
+
+### Prompt (`jvX / Prompt`)
+
+#### 11. `jvX-Prompt List Hub` (`jvX_PromptListHub`)
+A batch prompt manager that combines multiple prompt input boxes and LLM result boxes in one node and outputs them as a single `prompts` list (`OUTPUT_IS_LIST = (True,)`).
+* **Dynamic Slot Count & Editable Labels:** Adjust `Count` (`1–32`) to add/remove `Prompt #0`, `Prompt #1`, ... slots (text is preserved internally even if count is reduced). Click any slot header to rename it.
+* **`⇅ Stack` / `⇆ Side` Layout & Result Toggle:** Switch between stacked (result below prompt) and side-by-side (result on the right) layouts with one click, and collapse/expand all result boxes via `▾ LLM Results: ON / OFF`.
+* **Vertical Resize Handles:** Resize prompt and result boxes independently in `Stack` mode, or resize both sides together at equal height via a single shared handle in `Side` mode (hold `Shift` to resize all slots at once).
+* **Theme Selector & Channel Sync:** Choose a color theme (`Slate` default, plus `Green`, `Blue`, `Teal`, `Amber`, `Purple`), set a channel name (`Ch`), and use `Copy Result` / `Clear Results` actions.
+
+#### 12. `jvX-Prompt List Receiver` (`jvX_PromptListReceiver`)
+Receives `result_prompts` (list) from an LLM or downstream processor, pushes the results back to the matching `jvX-Prompt List Hub`, and unpacks each item to individual string outputs.
+* **Auto-Populated Channel Dropdown:** Automatically scans active `jvX-Prompt List Hub` nodes across the workflow (including subgraphs) to populate the `channel` selector.
+* **Auto-Synced Output Slots:** Dynamically updates `prompt_0`–`prompt_{N-1}` output slots and labels to match the selected Hub's `Count` and custom slot names, feeding results back into the Hub's `LLM Result` boxes without triggering DAG cycle errors.
 
 ---
 

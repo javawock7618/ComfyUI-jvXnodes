@@ -1975,6 +1975,110 @@ class LoraStackNode:
         return (cur_model, cur_clip)
 
 
+
+
+MAX_PROMPT_LIST_SLOTS = 32
+
+
+class PromptListHubNode:
+    CATEGORY = "jvX / Prompt"
+    FUNCTION = "build_list"
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("prompts",)
+    OUTPUT_IS_LIST = (True,)
+    OUTPUT_NODE = False
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "count": ("INT", {"default": 6, "min": 1, "max": MAX_PROMPT_LIST_SLOTS, "step": 1}),
+                "channel": ("STRING", {"default": "default", "multiline": False}),
+                "hub_state": ("STRING", {"default": "{}", "multiline": False}),
+            }
+        }
+
+    @classmethod
+    def IS_CHANGED(cls, count=6, channel="default", hub_state="{}", **kwargs):
+        return f"{count}|{channel}|{hub_state}"
+
+    def build_list(self, count: int = 6, channel: str = "default", hub_state: str = "{}"):
+        try:
+            state = json.loads(hub_state) if hub_state else {}
+        except Exception:
+            state = {}
+
+        raw_items = state.get("items") if isinstance(state, dict) else []
+        if not isinstance(raw_items, list):
+            raw_items = []
+
+        n = max(1, min(MAX_PROMPT_LIST_SLOTS, int(count or 1)))
+        out_list = []
+        for i in range(n):
+            if i < len(raw_items) and isinstance(raw_items[i], dict):
+                out_list.append(str(raw_items[i].get("prompt") or ""))
+            else:
+                out_list.append("")
+
+        return (out_list,)
+
+
+class PromptListReceiverNode:
+    CATEGORY = "jvX / Prompt"
+    FUNCTION = "receive_prompts"
+    INPUT_IS_LIST = True
+    RETURN_TYPES = tuple(["STRING"] * MAX_PROMPT_LIST_SLOTS)
+    RETURN_NAMES = tuple([f"prompt_{i}" for i in range(MAX_PROMPT_LIST_SLOTS)])
+    OUTPUT_NODE = True
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "result_prompts": (ANY,),
+                "channel": ("STRING", {"default": "default", "multiline": False}),
+            }
+        }
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, **kwargs):
+        return True
+
+    def receive_prompts(self, result_prompts, channel="default"):
+        ch = str(channel[0]) if isinstance(channel, list) and len(channel) > 0 else str(channel or "default")
+        ch = ch.strip() or "default"
+
+        flat_results = []
+        if isinstance(result_prompts, list):
+            for item in result_prompts:
+                if isinstance(item, list):
+                    for sub in item:
+                        flat_results.append("" if sub is None else str(sub))
+                else:
+                    flat_results.append("" if item is None else str(item))
+        elif result_prompts is not None:
+            flat_results.append(str(result_prompts))
+
+        outputs = []
+        for i in range(MAX_PROMPT_LIST_SLOTS):
+            if i < len(flat_results):
+                outputs.append(flat_results[i])
+            else:
+                outputs.append("")
+
+        return {
+            "ui": {
+                "jvx_prompt_results": [
+                    {
+                        "channel": ch,
+                        "results": flat_results,
+                    }
+                ]
+            },
+            "result": tuple(outputs[:MAX_PROMPT_LIST_SLOTS]),
+        }
+
+
 NODE_CLASS_MAPPINGS = {
     "jvX_MultiImageLoader": MultiImageLoaderNode,
     "jvX_VideoLoader": VideoLoaderNode,
@@ -1986,6 +2090,8 @@ NODE_CLASS_MAPPINGS = {
     "jvX_PreviewVideo": PreviewVideoNode,
     "jvX_GroupController": GroupControllerNode,
     "jvX_LoraStack": LoraStackNode,
+    "jvX_PromptListHub": PromptListHubNode,
+    "jvX_PromptListReceiver": PromptListReceiverNode,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -1999,4 +2105,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "jvX_PreviewVideo": "jvX-Preview Video",
     "jvX_GroupController": "jvX-Group Controller",
     "jvX_LoraStack": "jvX-LoRA Stack",
+    "jvX_PromptListHub": "jvX-Prompt List Hub",
+    "jvX_PromptListReceiver": "jvX-Prompt List Receiver",
 }
