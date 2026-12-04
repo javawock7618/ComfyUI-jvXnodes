@@ -1,6 +1,6 @@
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
-import { attachHorizontalDragNumber, clampNum, hideWidget, installCollapsibleIoSlots, installPersistentNodeSizing, isSizePair } from "./core_ui.js";
+import { attachHorizontalDragNumber, clampNum, hideWidget, installCollapsibleIoSlots, installPersistentNodeSizing, isSizePair, installFlexibleDomWidgetSizing } from "./core_ui.js";
 
 const EXT_NAME = "jvXnodes.MultiImageLoader";
 const TARGET_NODE = "jvX_MultiImageLoader";
@@ -59,46 +59,6 @@ function setWidgetValueSilently(widget, val) {
         }
     } finally {
         widget.__jSilentUpdate = false;
-    }
-}
-
-function installFlexibleDomWidgetSizing(domWidget, minHeight, minWidth = 240) {
-    if (!domWidget) return;
-    domWidget.computeLayoutSize = function () {
-        if (this.options?.hideOnZoom && app.canvas?.ds?.scale < 0.5) {
-            return { minHeight: 0, maxHeight: 0, minWidth: 0 };
-        }
-        return {
-            minHeight,
-            maxHeight: undefined,
-            minWidth,
-            maxWidth: undefined,
-        };
-    };
-
-    const origDraw = domWidget.draw;
-    if (typeof origDraw === "function") {
-        domWidget.draw = function (ctx, targetNode, widgetWidth, y, widgetHeight) {
-            const rawH = targetNode?.size?.[1];
-            const nodeH = Number.isFinite(Number(rawH)) ? Number(rawH) : 0;
-            const yNum = Number.isFinite(Number(y)) ? Number(y) : 0;
-            const availH = nodeH > 0
-                ? Math.max(minHeight, Math.round(nodeH - Math.max(0, yNum) - 10))
-                : Math.max(minHeight, Math.round(Number(widgetHeight) || minHeight));
-            this.computedHeight = availH;
-            if (this.element && this.element.style) {
-                if (this.element.style.display === "none") {
-                    this.element.style.display = "flex";
-                }
-                if (this.element.style.visibility === "hidden") {
-                    this.element.style.visibility = "visible";
-                }
-                if (this.element.style.opacity === "0") {
-                    this.element.style.opacity = "1";
-                }
-            }
-            return origDraw.call(this, ctx, targetNode, widgetWidth, yNum, availH);
-        };
     }
 }
 
@@ -1174,7 +1134,7 @@ function attachImageLoaderUI(node) {
         hideOnZoom: false,
         getMinHeight: () => MIN_IMG_DOM_H,
     });
-    installFlexibleDomWidgetSizing(domWidget, MIN_IMG_DOM_H, 240);
+    installFlexibleDomWidgetSizing(node, domWidget, root, { minHeight: MIN_IMG_DOM_H, minWidth: 240 });
 
     const sizing = installPersistentNodeSizing(node, {
         propKey: PROP_KEY,

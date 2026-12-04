@@ -8,6 +8,7 @@ import {
     installPersistentNodeSizing,
     isLiveGraphNode,
     isSizePair,
+    installFlexibleDomWidgetSizing,
 } from "./core_ui.js";
 
 const EXT_NAME = "jvXnodes.LoraStack";
@@ -195,39 +196,6 @@ function persistState(node, state) {
             slotsCollapsed: Boolean(state.slotsCollapsed),
             items: cleanItems,
         });
-    }
-}
-
-function installFlexibleDomWidgetSizing(domWidget, minHeight, minWidth = 240) {
-    if (!domWidget) return;
-    domWidget.computeLayoutSize = function () {
-        if (this.options?.hideOnZoom && app.canvas?.ds?.scale < 0.5) {
-            return { minHeight: 0, maxHeight: 0, minWidth: 0 };
-        }
-        return {
-            minHeight,
-            maxHeight: undefined,
-            minWidth,
-            maxWidth: undefined,
-        };
-    };
-
-    const origDraw = domWidget.draw;
-    if (typeof origDraw === "function") {
-        domWidget.draw = function (ctx, targetNode, widgetWidth, y, widgetHeight) {
-            const nodeH = isSizePair(targetNode?.size) ? Number(targetNode.size[1]) || 0 : 0;
-            const yNum = Number.isFinite(Number(y)) ? Number(y) : 0;
-            const availH = nodeH > 0
-                ? Math.max(minHeight, Math.round(nodeH - Math.max(0, yNum) - 10))
-                : Math.max(minHeight, Math.round(Number(widgetHeight) || minHeight));
-            this.computedHeight = availH;
-            if (this.element && this.element.style) {
-                if (this.element.style.display === "none") this.element.style.display = "flex";
-                if (this.element.style.visibility === "hidden") this.element.style.visibility = "visible";
-                if (this.element.style.opacity === "0") this.element.style.opacity = "1";
-            }
-            return origDraw.call(this, ctx, targetNode, widgetWidth, yNum, availH);
-        };
     }
 }
 
@@ -1080,7 +1048,7 @@ function attachLoraStackUI(node) {
         hideOnZoom: false,
         getMinHeight: () => MIN_DOM_H,
     });
-    installFlexibleDomWidgetSizing(domWidget, MIN_DOM_H, 240);
+    installFlexibleDomWidgetSizing(node, domWidget, root, { minHeight: MIN_DOM_H, minWidth: 240 });
 
     const sizing = installPersistentNodeSizing(node, {
         propKey: PROP_KEY,

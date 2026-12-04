@@ -42,6 +42,9 @@ export function hideWidget(node, name) {
     if (w.element) {
         w.element.style.display = "none";
     }
+    if (w.inputEl) {
+        w.inputEl.style.display = "none";
+    }
     return w;
 }
 
@@ -222,6 +225,153 @@ export function attachHorizontalDragNumber(
         window.addEventListener("pointerup", cleanup, true);
         window.addEventListener("pointercancel", cleanup, true);
     });
+}
+
+
+const _vueDomRegistry = new Map();
+let _vueDomStyleInjected = false;
+
+function _ensureVueDomFixStyles() {
+    if (_vueDomStyleInjected || typeof document === "undefined") return;
+    if (document.getElementById("jvx-vue-dom-fix-styles")) {
+        _vueDomStyleInjected = true;
+        return;
+    }
+    const style = document.createElement("style");
+    style.id = "jvx-vue-dom-fix-styles";
+    style.textContent = `
+        /* ComfyUI Frontend 1.61+ (Nodes 2.0): allow DOM widget wrapper to flex-fill node body cleanly */
+        :has(> .lg-node-widgets > .lg-node-widget [data-jvx-dom-root="1"]) {
+            min-height: 0px !important;
+        }
+        .lg-node-widget:has([data-jvx-dom-root="1"]) {
+            flex: 1 1 0% !important;
+            height: auto !important;
+            min-height: 0px !important;
+            align-items: stretch !important;
+            grid-template-rows: minmax(0px, 1fr) !important;
+            overflow: hidden !important;
+        }
+        .lg-node-widget:has([data-jvx-dom-root="1"]) > :has([data-jvx-dom-root="1"]) {
+            align-self: stretch !important;
+            height: 100% !important;
+            min-height: 0px !important;
+            grid-template-rows: minmax(0px, 1fr) !important;
+        }
+        .lg-node-widget:has([data-jvx-dom-root="1"]) > :has([data-jvx-dom-root="1"]) > :has([data-jvx-dom-root="1"]) {
+            height: 100% !important;
+            min-height: 0px !important;
+            width: 100% !important;
+            min-width: 0px !important;
+            align-self: stretch !important;
+        }
+        .lg-node-widget [data-jvx-dom-root="1"] {
+            height: 100% !important;
+            max-height: 100% !important;
+            min-height: 0px !important;
+            width: 100% !important;
+            box-sizing: border-box !important;
+        }
+    `;
+    document.head.appendChild(style);
+    _vueDomStyleInjected = true;
+}
+
+export function syncVueDomWidgetLayout(node) {
+    const fn = _vueDomRegistry.get(node);
+    if (typeof fn === "function") {
+        fn();
+    }
+}
+
+function _syncAllVueDomWidgets() {
+    for (const [n, fn] of [..._vueDomRegistry.entries()]) {
+        if (!isLiveGraphNode(n)) {
+            if (n && n.graph === null) {
+                _vueDomRegistry.delete(n);
+            }
+            continue;
+        }
+        try {
+            fn();
+        } catch {}
+    }
+}
+
+/**
+ * Keeps a custom DOM widget cleanly sized and anchored in BOTH:
+ * - Nodes 1.0 (Canvas): via domWidget.draw() height tracking
+ * - Nodes 2.0 (Vue / Frontend 1.61+): pure CSS flex-fill on .lg-node-widget (no self-center overflow, no bottom gap)
+ */
+export function installFlexibleDomWidgetSizing(
+    node,
+    domWidget,
+    root,
+    { minHeight = 140, minWidth = 220, bottomPadding = 10 } = {}
+) {
+    if (!node || !domWidget) return { syncNow: () => {} };
+    _ensureVueDomFixStyles();
+
+    const rootEl = root || domWidget.element || null;
+    if (rootEl && rootEl.dataset) {
+        rootEl.dataset.jvxDomRoot = "1";
+    }
+
+    domWidget.computeSize = function (width) {
+        return [Math.max(minWidth, Number(width) || minWidth), minHeight];
+    };
+
+    domWidget.computeLayoutSize = function () {
+        if (this.options?.hideOnZoom && app.canvas?.ds?.scale < 0.5) {
+            return { minHeight: 0, maxHeight: 0, minWidth: 0 };
+        }
+        return {
+            minHeight,
+            maxHeight: undefined,
+            minWidth,
+            maxWidth: undefined,
+        };
+    };
+
+    const origDraw = domWidget.draw;
+    if (typeof origDraw === "function") {
+        domWidget.draw = function (ctx, targetNode, widgetWidth, y, widgetHeight) {
+            if (_isVueNodesMode()) {
+                return origDraw.apply(this, arguments);
+            }
+            const rawH = targetNode?.size?.[1];
+            const nodeH = Number.isFinite(Number(rawH)) ? Number(rawH) : 0;
+            const yNum = Number.isFinite(Number(y)) ? Number(y) : 0;
+            const availH =
+                nodeH > 0
+                    ? Math.max(minHeight, Math.round(nodeH - Math.max(0, yNum) - bottomPadding))
+                    : Math.max(minHeight, Math.round(Number(widgetHeight) || minHeight));
+            this.computedHeight = availH;
+            if (this.element && this.element.style) {
+                if (this.element.style.display === "none") this.element.style.display = "flex";
+                if (this.element.style.visibility === "hidden") this.element.style.visibility = "visible";
+                if (this.element.style.opacity === "0") this.element.style.opacity = "1";
+            }
+            return origDraw.call(this, ctx, targetNode, widgetWidth, yNum, availH);
+        };
+    }
+
+    const syncTag = () => {
+        _ensureVueDomFixStyles();
+        if (rootEl && rootEl.dataset && rootEl.dataset.jvxDomRoot !== "1") {
+            rootEl.dataset.jvxDomRoot = "1";
+        }
+    };
+
+    _vueDomRegistry.set(node, syncTag);
+
+    const prevOnRemoved = node.onRemoved;
+    node.onRemoved = function () {
+        _vueDomRegistry.delete(this);
+        if (prevOnRemoved) return prevOnRemoved.apply(this, arguments);
+    };
+
+    return { syncNow: syncTag };
 }
 
 const _ioRegistry = new Map();
@@ -415,12 +565,13 @@ function _recoverAllTrackedDomWidgets() {
         const isCollapsedNow = cfg.readAuthoritativeCollapsed();
         if (_isVueNodesMode()) {
             cfg.clearCanvasSlotPositionsOnly();
-            n.widgets_start_y = isCollapsedNow ? 6 : undefined;
+            n.widgets_start_y = undefined;
             _applyDomCollapse(n, cfg.getRoot(), isCollapsedNow, cfg.slotPattern);
         }
         cfg.updateButtonLabel();
         n.setDirtyCanvas?.(true, true);
     }
+    _syncAllVueDomWidgets();
     app.graph?.setDirtyCanvas?.(true, true);
 }
 
@@ -429,7 +580,7 @@ function _ensureCopyGuard() {
     _copyGuardInstalled = true;
 
     const scheduleRecovery = () => {
-        if (_ioRegistry.size === 0) return;
+        if (_ioRegistry.size === 0 && _vueDomRegistry.size === 0) return;
         queueMicrotask(_recoverAllTrackedDomWidgets);
         requestAnimationFrame(_recoverAllTrackedDomWidgets);
         setTimeout(_recoverAllTrackedDomWidgets, 45);
@@ -448,7 +599,7 @@ function _ensureCopyGuard() {
 }
 
 function _scheduleSharedIoSync(delayMs = 50) {
-    if (_ioRegistry.size === 0) return;
+    if (_ioRegistry.size === 0 && _vueDomRegistry.size === 0) return;
     if (_sharedIoTimer) clearTimeout(_sharedIoTimer);
     _sharedIoTimer = setTimeout(() => {
         _sharedIoTimer = null;
@@ -462,7 +613,7 @@ function _ensureSharedIoObserver() {
     const target = document.body || document.documentElement;
     if (!target) return;
     _sharedIoObserver = new MutationObserver((mutations) => {
-        if (_ioRegistry.size === 0 || !_isVueNodesMode()) return;
+        if ((_ioRegistry.size === 0 && _vueDomRegistry.size === 0) || !_isVueNodesMode()) return;
         for (const m of mutations) {
             if (!m.addedNodes || m.addedNodes.length === 0) continue;
             for (const added of m.addedNodes) {
@@ -664,7 +815,7 @@ export function installCollapsibleIoSlots(
         if (!isLiveGraphNode(node)) return;
         if (_isVueNodesMode()) {
             clearCanvasSlotPositionsOnly();
-            node.widgets_start_y = collapsed ? 6 : undefined;
+            node.widgets_start_y = undefined;
             return;
         }
         if (collapsed) {
@@ -740,6 +891,7 @@ export function installCollapsibleIoSlots(
         ensureDomVisible();
         applyCanvasMode(collapsed);
         _applyDomCollapse(node, getRoot(), collapsed, slotPattern);
+        syncVueDomWidgetLayout(node);
         node.setDirtyCanvas?.(true, true);
         app.graph?.setDirtyCanvas?.(true, true);
 
@@ -751,8 +903,9 @@ export function installCollapsibleIoSlots(
                 ensureDomVisible();
                 if (_isVueNodesMode()) {
                     clearCanvasSlotPositionsOnly();
-                    node.widgets_start_y = cur ? 6 : undefined;
+                    node.widgets_start_y = undefined;
                     _applyDomCollapse(node, getRoot(), cur, slotPattern);
+                    syncVueDomWidgetLayout(node);
                 } else if (cur) {
                     syncCanvasPositions();
                 }
@@ -766,8 +919,9 @@ export function installCollapsibleIoSlots(
                 ensureDomVisible();
                 if (_isVueNodesMode()) {
                     clearCanvasSlotPositionsOnly();
-                    node.widgets_start_y = cur ? 6 : undefined;
+                    node.widgets_start_y = undefined;
                     _applyDomCollapse(node, getRoot(), cur, slotPattern);
+                    syncVueDomWidgetLayout(node);
                 } else if (cur) {
                     syncCanvasPositions();
                 }

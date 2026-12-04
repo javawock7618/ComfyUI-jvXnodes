@@ -6,6 +6,7 @@ import {
     installPersistentNodeSizing,
     isLiveGraphNode,
     isSizePair,
+    installFlexibleDomWidgetSizing,
 } from "./core_ui.js";
 
 const EXT_NAME = "jvXnodes.GroupController";
@@ -368,34 +369,6 @@ function persistState(node, state) {
             slotsCollapsed: Boolean(state.slotsCollapsed),
             controls: cleanControls,
         });
-    }
-}
-
-function installFlexibleDomWidgetSizing(domWidget, minHeight, minWidth = 220) {
-    if (!domWidget) return;
-    domWidget.computeLayoutSize = function () {
-        if (this.options?.hideOnZoom && app.canvas?.ds?.scale < 0.5) {
-            return { minHeight: 0, maxHeight: 0, minWidth: 0 };
-        }
-        return {
-            minHeight,
-            maxHeight: undefined,
-            minWidth,
-            maxWidth: undefined,
-        };
-    };
-
-    const origDraw = domWidget.draw;
-    if (typeof origDraw === "function") {
-        domWidget.draw = function (ctx, targetNode, widgetWidth, y, widgetHeight) {
-            const nodeH = isSizePair(targetNode?.size) ? Number(targetNode.size[1]) || 0 : 0;
-            if (nodeH > 0 && Number.isFinite(y)) {
-                const availH = Math.max(minHeight, Math.round(nodeH - Math.max(0, y) - 10));
-                this.computedHeight = availH;
-                return origDraw.call(this, ctx, targetNode, widgetWidth, y, availH);
-            }
-            return origDraw.apply(this, arguments);
-        };
     }
 }
 
@@ -1034,7 +1007,7 @@ function attachGroupControllerUI(node) {
         hideOnZoom: false,
         getMinHeight: () => MIN_DOM_H,
     });
-    installFlexibleDomWidgetSizing(domWidget, MIN_DOM_H, 220);
+    installFlexibleDomWidgetSizing(node, domWidget, root, { minHeight: MIN_DOM_H, minWidth: 220 });
 
     const sizing = installPersistentNodeSizing(node, {
         propKey: PROP_KEY,

@@ -1,4 +1,5 @@
 import { app } from "../../scripts/app.js";
+import { hideWidget, installFlexibleDomWidgetSizing } from "./core_ui.js";
 
 const EXT_NAME = "jvXnodes.PromptList";
 const HUB_CLASS = "jvX_PromptListHub";
@@ -182,15 +183,11 @@ function getWidget(node, name) {
     return node.widgets.find((w) => w && w.name === name) || null;
 }
 
-function hideNativeWidget(w) {
-    if (!w || w.__jvxHidden) return;
+function hideNativeWidget(node, name) {
+    const w = hideWidget(node, name);
+    if (!w) return null;
     w.__jvxHidden = true;
-    w.type = "hidden";
-    w.computeSize = () => [0, -4];
-    w.draw = () => {};
-    if (w.inputEl) {
-        w.inputEl.style.display = "none";
-    }
+    return w;
 }
 
 // =========================================================================
@@ -592,9 +589,9 @@ function attachPromptListHubUI(node) {
     const state = loadHubState(node);
     node.__jvxHubState = state;
 
-    hideNativeWidget(getWidget(node, "count"));
-    hideNativeWidget(getWidget(node, "channel"));
-    hideNativeWidget(getWidget(node, "hub_state"));
+    hideNativeWidget(node, "count");
+    hideNativeWidget(node, "channel");
+    hideNativeWidget(node, "hub_state");
 
     const root = document.createElement("div");
     root.className = "jvx-prompt-hub-root";
@@ -1259,9 +1256,7 @@ function attachPromptListHubUI(node) {
         hideOnZoom: false,
         getMinHeight: () => 220,
     });
-    if (domWidget) {
-        domWidget.computeSize = (w) => [Math.max(360, w || 520), Math.max(220, (node.size?.[1] || 560) - 56)];
-    }
+    installFlexibleDomWidgetSizing(node, domWidget, root, { minHeight: 220, minWidth: 360 });
 
     if (!Array.isArray(node.size) || node.size[0] < 360 || node.size[1] < 280) {
         node.size = [540, 620];
