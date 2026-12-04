@@ -1,6 +1,6 @@
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
-import { attachHorizontalDragNumber, clampNum, hideWidget, installCollapsibleIoSlots, installPersistentNodeSizing, isSizePair, installFlexibleDomWidgetSizing } from "./core_ui.js";
+import { attachHorizontalDragNumber, clampNum, hideWidget, installCollapsibleIoSlots, installPersistentNodeSizing, isSizePair } from "./core_ui.js";
 
 const EXT_NAME = "jvXnodes.VideoLoader";
 const TARGET_NODE = "jvX_VideoLoader";
@@ -232,6 +232,35 @@ async function sendLargeVideoChunked(file, onProgress) {
     return cleanName;
 }
 
+function installFlexibleDomWidgetSizing(domWidget, minHeight, minWidth = 240) {
+    if (!domWidget) return;
+    domWidget.computeLayoutSize = function () {
+        if (this.options?.hideOnZoom && app.canvas?.ds?.scale < 0.5) {
+            return { minHeight: 0, maxHeight: 0, minWidth: 0 };
+        }
+        return {
+            minHeight,
+            maxHeight: undefined,
+            minWidth,
+            maxWidth: undefined,
+        };
+    };
+
+    const origDraw = domWidget.draw;
+    if (typeof origDraw === "function") {
+        domWidget.draw = function (ctx, targetNode, widgetWidth, y, widgetHeight) {
+            if (typeof LiteGraph !== "undefined" && LiteGraph.vueNodesMode) return origDraw.apply(this, arguments);
+            const nodeH = isSizePair(targetNode?.size) ? Number(targetNode.size[1]) || 0 : 0;
+            if (nodeH > 0 && Number.isFinite(y)) {
+                const availH = Math.max(minHeight, Math.round(nodeH - y - 10));
+                this.computedHeight = availH;
+                return origDraw.call(this, ctx, targetNode, widgetWidth, y, availH);
+            }
+            return origDraw.apply(this, arguments);
+        };
+    }
+}
+
 function attachVideoLoaderUI(node) {
     if (node && node.__jVideoLoaderUI) {
         try {
@@ -250,6 +279,7 @@ function attachVideoLoaderUI(node) {
     let state = normalizeState(node.properties?.[PROP_KEY]);
 
     const root = document.createElement("div");
+    root.dataset.jvxDomRoot = "1";
     root.style.cssText = `
         box-sizing: border-box;
         width: 100%;
@@ -1533,7 +1563,7 @@ function attachVideoLoaderUI(node) {
         hideOnZoom: false,
         getMinHeight: () => MIN_DOM_H,
     });
-    installFlexibleDomWidgetSizing(node, domWidget, root, { minHeight: MIN_DOM_H, minWidth: 240 });
+    installFlexibleDomWidgetSizing(domWidget, MIN_DOM_H, 240);
 
     const sizing = installPersistentNodeSizing(node, {
         propKey: PROP_KEY,

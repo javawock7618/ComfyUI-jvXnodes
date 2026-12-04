@@ -26,18 +26,10 @@ function getHiddenWidget(node, name) {
 function hideUtilityWidget(widget) {
     if (!widget) return;
     widget.hidden = true;
-    if (!widget.options) widget.options = {};
-    widget.options.hidden = true;
     widget.computeSize = () => [0, -4];
-    widget.computeLayoutSize = () => ({ minHeight: 0, maxHeight: 0, minWidth: 0, maxWidth: 0 });
-    if (!window.LiteGraph || !window.LiteGraph.vueNodesMode) {
-        widget.draw = () => {};
-    }
+    widget.draw = () => {};
     if (widget.element) {
         widget.element.style.display = "none";
-    }
-    if (widget.inputEl) {
-        widget.inputEl.style.display = "none";
     }
 }
 

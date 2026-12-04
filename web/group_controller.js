@@ -6,7 +6,6 @@ import {
     installPersistentNodeSizing,
     isLiveGraphNode,
     isSizePair,
-    installFlexibleDomWidgetSizing,
 } from "./core_ui.js";
 
 const EXT_NAME = "jvXnodes.GroupController";
@@ -140,11 +139,11 @@ function evalSimpleBoolExpression(exprStr, vars) {
     if (!/^[a-f0-9\s()&|!<>=.\w]+$/i.test(raw)) return null;
     try {
         const jsExpr = raw
-            .replace(/True/g, "true")
-            .replace(/False/g, "false")
-            .replace(/and/g, "&&")
-            .replace(/or/g, "||")
-            .replace(/not/g, "!");
+            .replace(/\bTrue\b/g, "true")
+            .replace(/\bFalse\b/g, "false")
+            .replace(/\band\b/g, "&&")
+            .replace(/\bor\b/g, "||")
+            .replace(/\bnot\b/g, "!");
         const fn = new Function("a", "b", "c", "d", "e", "f", `return Boolean(${jsExpr});`);
         return fn(vars.a, vars.b, vars.c, vars.d, vars.e, vars.f);
     } catch {
@@ -372,6 +371,35 @@ function persistState(node, state) {
     }
 }
 
+function installFlexibleDomWidgetSizing(domWidget, minHeight, minWidth = 220) {
+    if (!domWidget) return;
+    domWidget.computeLayoutSize = function () {
+        if (this.options?.hideOnZoom && app.canvas?.ds?.scale < 0.5) {
+            return { minHeight: 0, maxHeight: 0, minWidth: 0 };
+        }
+        return {
+            minHeight,
+            maxHeight: undefined,
+            minWidth,
+            maxWidth: undefined,
+        };
+    };
+
+    const origDraw = domWidget.draw;
+    if (typeof origDraw === "function") {
+        domWidget.draw = function (ctx, targetNode, widgetWidth, y, widgetHeight) {
+            if (typeof LiteGraph !== "undefined" && LiteGraph.vueNodesMode) return origDraw.apply(this, arguments);
+            const nodeH = isSizePair(targetNode?.size) ? Number(targetNode.size[1]) || 0 : 0;
+            if (nodeH > 0 && Number.isFinite(y)) {
+                const availH = Math.max(minHeight, Math.round(nodeH - Math.max(0, y) - 10));
+                this.computedHeight = availH;
+                return origDraw.call(this, ctx, targetNode, widgetWidth, y, availH);
+            }
+            return origDraw.apply(this, arguments);
+        };
+    }
+}
+
 // Global registry of live GroupController instances for automatic rename tracking & pre-queue sync
 const activeControllers = new Map(); // node -> { syncAll }
 let globalSyncInterval = null;
@@ -451,6 +479,7 @@ function attachGroupControllerUI(node) {
     };
 
     const root = document.createElement("div");
+    root.dataset.jvxDomRoot = "1";
     root.style.cssText = `
         box-sizing: border-box;
         width: 100%;
@@ -1007,7 +1036,7 @@ function attachGroupControllerUI(node) {
         hideOnZoom: false,
         getMinHeight: () => MIN_DOM_H,
     });
-    installFlexibleDomWidgetSizing(node, domWidget, root, { minHeight: MIN_DOM_H, minWidth: 220 });
+    installFlexibleDomWidgetSizing(domWidget, MIN_DOM_H, 220);
 
     const sizing = installPersistentNodeSizing(node, {
         propKey: PROP_KEY,

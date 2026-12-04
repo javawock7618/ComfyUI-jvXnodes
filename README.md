@@ -20,7 +20,7 @@ All interactive nodes in this pack are built on a shared frontend foundation (`w
 
 ---
 
-## Included Nodes (12 Nodes)
+## Included Nodes (13 Nodes)
 
 ### Loaders (`jvX / Loaders`)
 
@@ -84,8 +84,9 @@ An execution gate built on `ExecutionBlocker`.
 ### Preview (`jvX / Preview`)
 
 #### 8. `jvX-Preview Video` (`jvX_PreviewVideo`)
-A lightweight inline video + audio preview player.
+A lightweight inline video + audio preview player with on-demand MP4 download.
 * Streams JPEG frames and WAV audio from an in-memory cache with parallel prefetching for smooth playback and seeking.
+* **On-Demand Full-Resolution MP4 Download (`⬇`):** Encodes and downloads a full-resolution H.264 + AAC MP4 only when clicked, keeping normal preview execution fast.
 
 ---
 
@@ -103,13 +104,23 @@ A dynamic universal pipe that bundles arbitrary types into a single wire.
 A batch prompt manager that combines multiple prompt input boxes and LLM result boxes in one node and outputs them as a single `prompts` list (`OUTPUT_IS_LIST = (True,)`).
 * **Dynamic Slot Count & Editable Labels:** Adjust `Count` (`1–32`) to add/remove `Prompt #0`, `Prompt #1`, ... slots (text is preserved internally even if count is reduced). Click any slot header to rename it.
 * **`⇅ Stack` / `⇆ Side` Layout & Result Toggle:** Switch between stacked (result below prompt) and side-by-side (result on the right) layouts with one click, and collapse/expand all result boxes via `▾ LLM Results: ON / OFF`.
-* **Vertical Resize Handles:** Resize prompt and result boxes independently in `Stack` mode, or resize both sides together at equal height via a single shared handle in `Side` mode (hold `Shift` to resize all slots at once).
+* **Vertical Resize Handles & Window Fit (`⤢ Fit: ON / OFF`):** Resize prompt and result boxes independently in `Stack` mode, or resize both sides together at equal height via a single shared handle in `Side` mode (hold `Shift` to resize all slots at once). Toggle `⤢ Fit: ON` to auto-fit all boxes evenly to the node window height.
 * **Theme Selector & Channel Sync:** Choose a color theme (`Slate` default, plus `Green`, `Blue`, `Teal`, `Amber`, `Purple`), set a channel name (`Ch`), and use `Copy Result` / `Clear Results` actions.
 
 #### 12. `jvX-Prompt List Receiver` (`jvX_PromptListReceiver`)
 Receives `result_prompts` (list) from an LLM or downstream processor, pushes the results back to the matching `jvX-Prompt List Hub`, and unpacks each item to individual string outputs.
 * **Auto-Populated Channel Dropdown:** Automatically scans active `jvX-Prompt List Hub` nodes across the workflow (including subgraphs) to populate the `channel` selector.
 * **Auto-Synced Output Slots:** Dynamically updates `prompt_0`–`prompt_{N-1}` output slots and labels to match the selected Hub's `Count` and custom slot names, feeding results back into the Hub's `LLM Result` boxes without triggering DAG cycle errors.
+
+---
+
+### Output (`jvX / Output`)
+
+#### 13. `jvX-Video Saver` (`jvX_VideoSaver`)
+Combines ComfyUI's native `Create Video` and `Save Video` into a single node.
+* **Direct `IMAGE` + `AUDIO` Input:** Accepts `images`, optional `audio`, `fps`, and `filename_prefix` directly—no intermediate `Create Video` node required.
+* **Full Native Encoding Options:** Dynamically exposes ComfyUI's native `format` (container) and `codec` options alongside `bit_depth` (`auto` / `8` / `10`), `color_space` (`sRGB` / `HDR` / `HDR PQ`), and `chroma_subsampling` (`auto` / `444` / `422` / `420`).
+* **Metadata & Fallback:** Uses ComfyUI's native video saver with embedded workflow metadata when available, with automatic PyAV / ffmpeg / OpenCV fallback and inline preview.
 
 ---
 

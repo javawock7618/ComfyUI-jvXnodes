@@ -1,5 +1,4 @@
 import { app } from "../../scripts/app.js";
-import { hideWidget, installFlexibleDomWidgetSizing } from "./core_ui.js";
 
 const EXT_NAME = "jvXnodes.PromptList";
 const HUB_CLASS = "jvX_PromptListHub";
@@ -165,6 +164,10 @@ function clamp(v, lo, hi) {
     return Math.max(lo, Math.min(hi, v));
 }
 
+function isSizePair(val) {
+    return Boolean(val != null && typeof val.length === "number" && val.length >= 2);
+}
+
 function getDefaultSlotLabel(index) {
     return `Prompt #${index}`;
 }
@@ -183,11 +186,15 @@ function getWidget(node, name) {
     return node.widgets.find((w) => w && w.name === name) || null;
 }
 
-function hideNativeWidget(node, name) {
-    const w = hideWidget(node, name);
-    if (!w) return null;
+function hideNativeWidget(w) {
+    if (!w || w.__jvxHidden) return;
     w.__jvxHidden = true;
-    return w;
+    w.type = "hidden";
+    w.computeSize = () => [0, -4];
+    w.draw = () => {};
+    if (w.inputEl) {
+        w.inputEl.style.display = "none";
+    }
 }
 
 // =========================================================================
@@ -441,7 +448,7 @@ function syncReturnNodeOutputs(retNode, slotSpecs) {
         const minSize = typeof retNode.computeSize === "function" ? retNode.computeSize() : [200, 80];
         const targetW = Math.max(200, Math.round(minSize?.[0] || 200), Math.round(retNode.size?.[0] || 200));
         const targetH = Math.max(64, Math.round(minSize?.[1] || 64), 56 + retNode.outputs.length * 20);
-        if (Array.isArray(retNode.size)) {
+        if (isSizePair(retNode.size)) {
             retNode.size[0] = targetW;
             retNode.size[1] = targetH;
         }
@@ -582,19 +589,68 @@ function createResizeHandle(theme, onResizeDelta) {
 // Hub Node UI
 // =========================================================================
 
+let _jvxPromptVueStyleInjected = false;
+function ensurePromptVueDomFixStyles() {
+    if (_jvxPromptVueStyleInjected || typeof document === "undefined") return;
+    if (document.getElementById("jvx-vue-dom-fix-styles")) {
+        _jvxPromptVueStyleInjected = true;
+        return;
+    }
+    const style = document.createElement("style");
+    style.id = "jvx-vue-dom-fix-styles";
+    style.textContent = `
+        /* ComfyUI Frontend 1.61+ (Nodes 2.0): allow DOM widget wrapper to flex-fill node body cleanly */
+        :has(> .lg-node-widgets > .lg-node-widget [data-jvx-dom-root="1"]) {
+            min-height: 0px !important;
+        }
+        .lg-node-widget:has([data-jvx-dom-root="1"]) {
+            flex: 1 1 0% !important;
+            height: auto !important;
+            min-height: 0px !important;
+            align-items: stretch !important;
+            grid-template-rows: minmax(0px, 1fr) !important;
+            overflow: hidden !important;
+        }
+        .lg-node-widget:has([data-jvx-dom-root="1"]) > :has([data-jvx-dom-root="1"]) {
+            align-self: stretch !important;
+            height: 100% !important;
+            min-height: 0px !important;
+            grid-template-rows: minmax(0px, 1fr) !important;
+        }
+        .lg-node-widget:has([data-jvx-dom-root="1"]) > :has([data-jvx-dom-root="1"]) > :has([data-jvx-dom-root="1"]) {
+            height: 100% !important;
+            min-height: 0px !important;
+            width: 100% !important;
+            min-width: 0px !important;
+            align-self: stretch !important;
+        }
+        .lg-node-widget [data-jvx-dom-root="1"] {
+            height: 100% !important;
+            max-height: 100% !important;
+            min-height: 0px !important;
+            width: 100% !important;
+            box-sizing: border-box !important;
+        }
+    `;
+    document.head.appendChild(style);
+    _jvxPromptVueStyleInjected = true;
+}
+
 function attachPromptListHubUI(node) {
+    ensurePromptVueDomFixStyles();
     if (!node || node.__jvxPromptHubAttached) return;
     node.__jvxPromptHubAttached = true;
 
     const state = loadHubState(node);
     node.__jvxHubState = state;
 
-    hideNativeWidget(node, "count");
-    hideNativeWidget(node, "channel");
-    hideNativeWidget(node, "hub_state");
+    hideNativeWidget(getWidget(node, "count"));
+    hideNativeWidget(getWidget(node, "channel"));
+    hideNativeWidget(getWidget(node, "hub_state"));
 
     const root = document.createElement("div");
     root.className = "jvx-prompt-hub-root";
+    root.dataset.jvxDomRoot = "1";
     root.style.cssText = `
         box-sizing: border-box;
         width: 100%;
@@ -823,6 +879,37 @@ function attachPromptListHubUI(node) {
         listWrap.style.setProperty("--jvx-box-scale", String(scale));
     }
 
+    function exitFitWindowForManualResize() {
+        if (!state.fitWindow) return;
+        const scale = clamp(Number(state.boxScale ?? 1.0) || 1.0, 0.5, 4.0);
+        const cards = listWrap.children;
+        for (let c = 0; c < cards.length; c++) {
+            const cardEl = cards[c];
+            cardEl.style.flex = "";
+            cardEl.style.minHeight = "";
+            cardEl.style.flexShrink = "0";
+            cardEl.querySelectorAll("[data-jvx-fit-pane='1']").forEach((paneEl) => {
+                paneEl.style.flex = "";
+                paneEl.style.minHeight = "";
+            });
+            cardEl.querySelectorAll("textarea[data-role='prompt'], textarea[data-role='result']").forEach((taEl) => {
+                const curH = clamp(Math.round(taEl.getBoundingClientRect().height || DEFAULT_PROMPT_H), MIN_BOX_H, MAX_BOX_H);
+                const baseH = clamp(Math.round(curH / scale), MIN_BOX_H, MAX_BOX_H);
+                taEl.dataset.baseH = String(baseH);
+                taEl.style.flex = "";
+                taEl.style.minHeight = "";
+                taEl.style.setProperty("--base-h", `${baseH}px`);
+                taEl.style.height = `clamp(${MIN_BOX_H}px, calc(var(--base-h) * var(--jvx-box-scale, 1)), ${MAX_BOX_H}px)`;
+                if (state.items[c]) {
+                    if (taEl.dataset.role === "prompt") state.items[c].promptH = baseH;
+                    else state.items[c].resultH = baseH;
+                }
+            });
+        }
+        state.fitWindow = false;
+        applyTopBarTheme();
+    }
+
     function renderList() {
         ensureItemCount(state, state.count);
         applyTopBarTheme();
@@ -932,6 +1019,7 @@ function attachPromptListHubUI(node) {
 
             // Prompt pane
             const promptPane = document.createElement("div");
+            promptPane.dataset.jvxFitPane = "1";
             promptPane.style.cssText = isSideWithResults
                 ? "display:flex;flex-direction:column;gap:2px;min-width:0;min-height:0;height:100%;"
                 : (isFit
@@ -981,6 +1069,7 @@ function attachPromptListHubUI(node) {
 
             if (state.showResults) {
                 const resPane = document.createElement("div");
+                resPane.dataset.jvxFitPane = "1";
                 resPane.style.cssText = isSideWithResults
                     ? "display:flex;flex-direction:column;gap:2px;min-width:0;min-height:0;height:100%;"
                     : (isFit
@@ -1035,6 +1124,7 @@ function attachPromptListHubUI(node) {
                     resTa.style.setProperty("--base-h", `${equalBaseH}px`);
 
                     const rowGrid = document.createElement("div");
+                    rowGrid.dataset.jvxFitPane = "1";
                     rowGrid.style.cssText = isFit
                         ? "display:grid;grid-template-columns:1fr 1fr;gap:8px;align-items:stretch;flex:1 1 0%;min-height:0;"
                         : "display:grid;grid-template-columns:1fr 1fr;gap:8px;align-items:stretch;";
@@ -1043,10 +1133,7 @@ function attachPromptListHubUI(node) {
                     const curScale = clamp(Number(state.boxScale ?? 1.0) || 1.0, 0.5, 4.0);
                     let baseSharedDispH = equalDispH;
                     const sharedHandle = createResizeHandle(t, (dy, shiftAll, isEnd) => {
-                        if (state.fitWindow) {
-                            state.fitWindow = false;
-                            applyTopBarTheme();
-                        }
+                        exitFitWindowForManualResize();
                         const nextDispH = clamp(Math.round(baseSharedDispH + dy), MIN_BOX_H, MAX_BOX_H);
                         const nextBaseH = clamp(Math.round(nextDispH / curScale), MIN_BOX_H, MAX_BOX_H);
                         if (shiftAll) {
@@ -1082,10 +1169,7 @@ function attachPromptListHubUI(node) {
                     const curScaleStack = clamp(Number(state.boxScale ?? 1.0) || 1.0, 0.5, 4.0);
                     let basePromptDispH = getScaledBoxH(item.promptH || DEFAULT_PROMPT_H);
                     const promptHandle = createResizeHandle(t, (dy, shiftAll, isEnd) => {
-                        if (state.fitWindow) {
-                            state.fitWindow = false;
-                            applyTopBarTheme();
-                        }
+                        exitFitWindowForManualResize();
                         const nextDispH = clamp(Math.round(basePromptDispH + dy), MIN_BOX_H, MAX_BOX_H);
                         const nextBaseH = clamp(Math.round(nextDispH / curScaleStack), MIN_BOX_H, MAX_BOX_H);
                         if (shiftAll) {
@@ -1112,10 +1196,7 @@ function attachPromptListHubUI(node) {
 
                     let baseResDispH = getScaledBoxH(item.resultH || DEFAULT_RESULT_H);
                     const resHandle = createResizeHandle(t, (dy, shiftAll, isEnd) => {
-                        if (state.fitWindow) {
-                            state.fitWindow = false;
-                            applyTopBarTheme();
-                        }
+                        exitFitWindowForManualResize();
                         const nextDispH = clamp(Math.round(baseResDispH + dy), MIN_BOX_H, MAX_BOX_H);
                         const nextBaseH = clamp(Math.round(nextDispH / curScaleStack), MIN_BOX_H, MAX_BOX_H);
                         if (shiftAll) {
@@ -1145,10 +1226,7 @@ function attachPromptListHubUI(node) {
                 const curScaleSolo = clamp(Number(state.boxScale ?? 1.0) || 1.0, 0.5, 4.0);
                 let basePromptSoloDispH = getScaledBoxH(item.promptH || DEFAULT_PROMPT_H);
                 const promptHandle = createResizeHandle(t, (dy, shiftAll, isEnd) => {
-                        if (state.fitWindow) {
-                            state.fitWindow = false;
-                            applyTopBarTheme();
-                        }
+                        exitFitWindowForManualResize();
                     const nextDispH = clamp(Math.round(basePromptSoloDispH + dy), MIN_BOX_H, MAX_BOX_H);
                     const nextBaseH = clamp(Math.round(nextDispH / curScaleSolo), MIN_BOX_H, MAX_BOX_H);
                     if (shiftAll) {
@@ -1157,7 +1235,8 @@ function attachPromptListHubUI(node) {
                         }
                         listWrap.querySelectorAll("textarea[data-role='prompt']").forEach((el) => {
                             el.dataset.baseH = String(nextBaseH);
-                            el.style.height = `${nextDispH}px`;
+                            el.style.setProperty("--base-h", `${nextBaseH}px`);
+                            el.style.height = `clamp(${MIN_BOX_H}px, calc(var(--base-h) * var(--jvx-box-scale, 1)), ${MAX_BOX_H}px)`;
                         });
                     } else {
                         item.promptH = nextBaseH;
@@ -1207,7 +1286,7 @@ function attachPromptListHubUI(node) {
     layoutBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         state.layout = state.layout === "side" ? "stack" : "side";
-        if (state.layout === "side" && Array.isArray(node.size) && node.size[0] < 720) {
+        if (state.layout === "side" && isSizePair(node.size) && node.size[0] < 720) {
             node.size[0] = 760;
             if (typeof node.setSize === "function") {
                 node.setSize([node.size[0], node.size[1]]);
@@ -1256,9 +1335,32 @@ function attachPromptListHubUI(node) {
         hideOnZoom: false,
         getMinHeight: () => 220,
     });
-    installFlexibleDomWidgetSizing(node, domWidget, root, { minHeight: 220, minWidth: 360 });
+    if (domWidget) {
+        domWidget.computeSize = (w) => [Math.max(360, w || 520), 220];
+        domWidget.computeLayoutSize = () => ({
+            minHeight: 220,
+            maxHeight: undefined,
+            minWidth: 360,
+            maxWidth: undefined,
+        });
+        const origDraw = domWidget.draw;
+        if (typeof origDraw === "function") {
+            domWidget.draw = function (ctx, targetNode, widgetWidth, y, widgetHeight) {
+                if (typeof LiteGraph !== "undefined" && LiteGraph.vueNodesMode) {
+                    return origDraw.apply(this, arguments);
+                }
+                const nodeH = isSizePair(targetNode?.size) ? Number(targetNode.size[1]) || 0 : 0;
+                const yNum = Number.isFinite(Number(y)) ? Number(y) : 0;
+                const availH = nodeH > 0
+                    ? Math.max(220, Math.round(nodeH - Math.max(0, yNum) - 10))
+                    : Math.max(220, Math.round(Number(widgetHeight) || 220));
+                this.computedHeight = availH;
+                return origDraw.call(this, ctx, targetNode, widgetWidth, yNum, availH);
+            };
+        }
+    }
 
-    if (!Array.isArray(node.size) || node.size[0] < 360 || node.size[1] < 280) {
+    if (!isSizePair(node.size) || node.size[0] < 360 || node.size[1] < 280) {
         node.size = [540, 620];
     }
 

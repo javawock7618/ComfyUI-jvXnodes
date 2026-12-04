@@ -1,6 +1,6 @@
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
-import { clampNum, installPersistentNodeSizing, isSizePair, installFlexibleDomWidgetSizing } from "./core_ui.js";
+import { clampNum, installPersistentNodeSizing, isSizePair } from "./core_ui.js";
 
 const EXT_NAME = "jvXnodes.PreviewVideo";
 const TARGET_NODE = "jvX_PreviewVideo";
@@ -60,6 +60,35 @@ function persistState(node, state) {
     };
 }
 
+function installFlexibleDomWidgetSizing(domWidget, minHeight, minWidth = 220) {
+    if (!domWidget) return;
+    domWidget.computeLayoutSize = function () {
+        if (this.options?.hideOnZoom && app.canvas?.ds?.scale < 0.5) {
+            return { minHeight: 0, maxHeight: 0, minWidth: 0 };
+        }
+        return {
+            minHeight,
+            maxHeight: undefined,
+            minWidth,
+            maxWidth: undefined,
+        };
+    };
+
+    const origDraw = domWidget.draw;
+    if (typeof origDraw === "function") {
+        domWidget.draw = function (ctx, targetNode, widgetWidth, y, widgetHeight) {
+            if (typeof LiteGraph !== "undefined" && LiteGraph.vueNodesMode) return origDraw.apply(this, arguments);
+            const nodeH = isSizePair(targetNode?.size) ? Number(targetNode.size[1]) || 0 : 0;
+            if (nodeH > 0 && Number.isFinite(y)) {
+                const availH = Math.max(minHeight, Math.round(nodeH - y - 10));
+                this.computedHeight = availH;
+                return origDraw.call(this, ctx, targetNode, widgetWidth, y, availH);
+            }
+            return origDraw.apply(this, arguments);
+        };
+    }
+}
+
 async function decodeBlobToDrawable(blob) {
     if (typeof createImageBitmap === "function") {
         return await createImageBitmap(blob);
@@ -113,6 +142,7 @@ function attachPreviewVideoUI(node) {
     audioEl.volume = state.volume;
 
     const root = document.createElement("div");
+    root.dataset.jvxDomRoot = "1";
     root.style.cssText = `
         box-sizing: border-box;
         width: 100%;
@@ -247,12 +277,57 @@ function attachPreviewVideoUI(node) {
     volSlider.title = "Volume";
     volSlider.style.cssText = "width:64px;height:14px;cursor:pointer;accent-color:#38bdf8;flex-shrink:0;";
 
-    for (const el of [playBtn, seekSlider, muteBtn, volSlider]) {
+    const downloadBtn = document.createElement("button");
+    downloadBtn.type = "button";
+    downloadBtn.textContent = "⬇";
+    downloadBtn.title = "Download full-resolution MP4";
+    downloadBtn.style.cssText = btnCss;
+    downloadBtn.disabled = !state.videoInfo?.cache_id;
+    downloadBtn.style.opacity = downloadBtn.disabled ? "0.45" : "1";
+
+    for (const el of [playBtn, seekSlider, muteBtn, volSlider, downloadBtn]) {
         el.addEventListener("pointerdown", (e) => e.stopPropagation());
         el.addEventListener("mousedown", (e) => e.stopPropagation());
     }
 
-    controlsBar.append(playBtn, seekSlider, muteBtn, volSlider);
+    let isDownloading = false;
+    downloadBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const cid = state.videoInfo?.cache_id;
+        if (!cid || isDownloading) return;
+        isDownloading = true;
+        downloadBtn.disabled = true;
+        downloadBtn.textContent = "⏳";
+        downloadBtn.style.opacity = "0.7";
+        try {
+            const url = api.apiURL(`/jvx_preview_download?id=${encodeURIComponent(cid)}`);
+            const resp = await fetch(url);
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const blob = await resp.blob();
+            const objUrl = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = objUrl;
+            a.download = `jvx_preview_${cid}.mp4`;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(objUrl), 4000);
+            downloadBtn.textContent = "⬇";
+        } catch (err) {
+            console.warn("[jvX-Preview Video] Download failed:", err);
+            downloadBtn.textContent = "⚠";
+            setTimeout(() => {
+                if (!isDownloading) downloadBtn.textContent = "⬇";
+            }, 1500);
+        } finally {
+            isDownloading = false;
+            const hasId = Boolean(state.videoInfo?.cache_id);
+            downloadBtn.disabled = !hasId;
+            downloadBtn.style.opacity = hasId ? "1" : "0.45";
+        }
+    });
+
+    controlsBar.append(playBtn, seekSlider, muteBtn, volSlider, downloadBtn);
     panel.append(infoLine, controlsBar);
     root.append(stage, panel);
 
@@ -328,8 +403,16 @@ function attachPreviewVideoUI(node) {
             infoLeft.textContent = "0.00s / 0.00s";
             infoRight.textContent = "No video";
             playBtn.textContent = "▶";
+            if (!isDownloading) {
+                downloadBtn.disabled = true;
+                downloadBtn.style.opacity = "0.45";
+            }
             if (!isSeeking) seekSlider.value = "0";
             return;
+        }
+        if (!isDownloading) {
+            downloadBtn.disabled = !info.cache_id;
+            downloadBtn.style.opacity = info.cache_id ? "1" : "0.45";
         }
 
         const fps = Math.max(1, Number(info.fps) || 24);
@@ -633,7 +716,7 @@ function attachPreviewVideoUI(node) {
         hideOnZoom: false,
         getMinHeight: () => MIN_DOM_H,
     });
-    installFlexibleDomWidgetSizing(node, domWidget, root, { minHeight: MIN_DOM_H, minWidth: 220 });
+    installFlexibleDomWidgetSizing(domWidget, MIN_DOM_H, 220);
 
     const sizing = installPersistentNodeSizing(node, {
         propKey: PROP_KEY,

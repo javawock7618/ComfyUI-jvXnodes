@@ -405,10 +405,12 @@ def _register_routes():
     if getattr(routes, "__jvx_routes_registered", False):
         return
 
+    _ALLOWED_VIDEO_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".gif")
+
     @routes.get("/jvx_video_view")
     async def jvx_video_view(request):
-        target = request.query.get("path", "")
-        if target and os.path.isfile(target):
+        target = request.query.get("path", "").strip()
+        if target and os.path.isfile(target) and target.lower().endswith(_ALLOWED_VIDEO_EXTS):
             return web.FileResponse(target)
         return web.Response(status=404, text="Video not found")
 
@@ -1105,10 +1107,12 @@ def _register_audio_routes():
     async def jvx_audio_list(request):
         return web.json_response({"files": _list_input_audio_files()})
 
+    _ALLOWED_AUDIO_EXTS = (".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".opus")
+
     @routes.get("/jvx_audio_view")
     async def jvx_audio_view(request):
-        target = request.query.get("path", "")
-        if target and os.path.isfile(target):
+        target = request.query.get("path", "").strip()
+        if target and os.path.isfile(target) and target.lower().endswith(_ALLOWED_AUDIO_EXTS):
             return web.FileResponse(target)
         return web.Response(status=404, text="Audio not found")
 
@@ -1503,6 +1507,7 @@ class MultiSwitchNode:
 _PREVIEW_VIDEO_CACHE: dict[str, dict] = {}
 _PREVIEW_VIDEO_CACHE_ORDER: list[str] = []
 _PREVIEW_VIDEO_MAX_CACHE = 6
+_PREVIEW_VIDEO_MAX_RAW_CACHE = 2
 _PREVIEW_VIDEO_MAX_DIM = 1280
 
 
@@ -1573,8 +1578,20 @@ def _encode_frame_jpeg(frame_rgb_u8: np.ndarray, quality: int = 82) -> bytes:
     return buf.getvalue()
 
 
+def _cleanup_preview_mp4(entry: dict | None) -> None:
+    if not isinstance(entry, dict):
+        return
+    mp4_path = entry.get("mp4_path")
+    if mp4_path and os.path.isfile(mp4_path):
+        try:
+            os.remove(mp4_path)
+        except Exception:
+            pass
+
+
 def _store_preview_cache(cache_id: str, entry: dict) -> None:
     if cache_id in _PREVIEW_VIDEO_CACHE:
+        _cleanup_preview_mp4(_PREVIEW_VIDEO_CACHE.get(cache_id))
         try:
             _PREVIEW_VIDEO_CACHE_ORDER.remove(cache_id)
         except ValueError:
@@ -1583,7 +1600,222 @@ def _store_preview_cache(cache_id: str, entry: dict) -> None:
     _PREVIEW_VIDEO_CACHE_ORDER.append(cache_id)
     while len(_PREVIEW_VIDEO_CACHE_ORDER) > _PREVIEW_VIDEO_MAX_CACHE:
         oldest = _PREVIEW_VIDEO_CACHE_ORDER.pop(0)
-        _PREVIEW_VIDEO_CACHE.pop(oldest, None)
+        old_entry = _PREVIEW_VIDEO_CACHE.pop(oldest, None)
+        _cleanup_preview_mp4(old_entry)
+    # Free uncompressed raw_frames on older entries beyond _PREVIEW_VIDEO_MAX_RAW_CACHE to bound RAM usage
+    if len(_PREVIEW_VIDEO_CACHE_ORDER) > _PREVIEW_VIDEO_MAX_RAW_CACHE:
+        for older_id in _PREVIEW_VIDEO_CACHE_ORDER[:-_PREVIEW_VIDEO_MAX_RAW_CACHE]:
+            older_entry = _PREVIEW_VIDEO_CACHE.get(older_id)
+            if isinstance(older_entry, dict) and older_entry.get("raw_frames") is not None:
+                older_entry["raw_frames"] = None
+
+
+def _encode_preview_mp4_pyav(frames_u8: np.ndarray, audio_np, audio_sr: int, fps: float, out_path: str) -> bool:
+    if not HAS_AV or av is None:
+        return False
+    from fractions import Fraction
+
+    frame_count, h, w, _ = frames_u8.shape
+    ew = w - (w % 2) if w > 2 else max(2, w)
+    eh = h - (h % 2) if h > 2 else max(2, h)
+    rate_frac = Fraction(float(fps)).limit_denominator(10000)
+
+    for vcodec in ("libx264", "h264", "libopenh264"):
+        container = None
+        try:
+            try:
+                container = av.open(out_path, mode="w", format="mp4", options={"movflags": "faststart"})
+            except TypeError:
+                container = av.open(out_path, mode="w", format="mp4")
+            v_stream = container.add_stream(vcodec, rate=rate_frac)
+            v_stream.width = int(ew)
+            v_stream.height = int(eh)
+            v_stream.pix_fmt = "yuv420p"
+            if vcodec == "libx264":
+                v_stream.options = {"crf": "18", "preset": "veryfast"}
+
+            a_stream = None
+            resampler = None
+            target_sr = int(audio_sr)
+            if audio_np is not None and audio_np.shape[1] > 0:
+                ch = int(audio_np.shape[0])
+                layout = "mono" if ch == 1 else "stereo"
+                try:
+                    a_stream = container.add_stream("aac", rate=target_sr)
+                except Exception:
+                    target_sr = 44100
+                    a_stream = container.add_stream("aac", rate=target_sr)
+                try:
+                    a_stream.layout = layout
+                except Exception:
+                    pass
+                resampler = av.AudioResampler(format="fltp", layout=layout, rate=target_sr)
+
+            for i in range(frame_count):
+                fr = frames_u8[i, :eh, :ew, :]
+                vf = av.VideoFrame.from_ndarray(np.ascontiguousarray(fr), format="rgb24")
+                for pkt in v_stream.encode(vf):
+                    container.mux(pkt)
+            for pkt in v_stream.encode(None):
+                container.mux(pkt)
+
+            if a_stream is not None and resampler is not None and audio_np is not None:
+                ch = int(audio_np.shape[0])
+                layout = "mono" if ch == 1 else "stereo"
+                total_samples = int(audio_np.shape[1])
+                chunk_size = max(1024, int(audio_sr // 4))
+                pts_cursor = 0
+                for start in range(0, total_samples, chunk_size):
+                    seg = np.ascontiguousarray(audio_np[:, start : start + chunk_size], dtype=np.float32)
+                    af = av.AudioFrame.from_ndarray(seg, format="fltp", layout=layout)
+                    af.sample_rate = int(audio_sr)
+                    af.pts = pts_cursor
+                    pts_cursor += int(seg.shape[1])
+                    for r_af in resampler.resample(af):
+                        for pkt in a_stream.encode(r_af):
+                            container.mux(pkt)
+                for r_af in resampler.resample(None):
+                    for pkt in a_stream.encode(r_af):
+                        container.mux(pkt)
+                for pkt in a_stream.encode(None):
+                    container.mux(pkt)
+
+            container.close()
+            container = None
+            if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+                return True
+        except Exception:
+            if container is not None:
+                try:
+                    container.close()
+                except Exception:
+                    pass
+            try:
+                if os.path.isfile(out_path):
+                    os.remove(out_path)
+            except Exception:
+                pass
+    return False
+
+
+def _encode_preview_mp4_ffmpeg(frames_u8: np.ndarray, audio_np, audio_sr: int, fps: float, out_path: str) -> bool:
+    import shutil
+    import subprocess
+
+    ffmpeg_exe = shutil.which("ffmpeg")
+    if not ffmpeg_exe:
+        try:
+            import imageio_ffmpeg
+            ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            ffmpeg_exe = None
+    if not ffmpeg_exe:
+        return False
+
+    _, h, w, _ = frames_u8.shape
+    ew = w - (w % 2) if w > 2 else max(2, w)
+    eh = h - (h % 2) if h > 2 else max(2, h)
+    tmp_wav = None
+    try:
+        cmd = [
+            ffmpeg_exe,
+            "-y",
+            "-f", "rawvideo",
+            "-vcodec", "rawvideo",
+            "-s", f"{ew}x{eh}",
+            "-pix_fmt", "rgb24",
+            "-r", f"{float(fps):.6f}",
+            "-i", "-",
+        ]
+        if audio_np is not None and audio_np.shape[1] > 0:
+            tmp_wav = out_path + ".wav"
+            with open(tmp_wav, "wb") as wf:
+                wf.write(_build_wav_bytes(audio_np, audio_sr))
+            cmd.extend(["-i", tmp_wav])
+
+        cmd.extend([
+            "-c:v", "libx264",
+            "-pix_fmt", "yuv420p",
+            "-preset", "veryfast",
+            "-crf", "18",
+            "-movflags", "+faststart",
+        ])
+        if tmp_wav is not None:
+            cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+        cmd.append(out_path)
+
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        assert proc.stdin is not None
+        for i in range(frames_u8.shape[0]):
+            proc.stdin.write(np.ascontiguousarray(frames_u8[i, :eh, :ew, :]).tobytes())
+        proc.stdin.close()
+        proc.wait(timeout=180)
+        return proc.returncode == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0
+    except Exception:
+        return False
+    finally:
+        if tmp_wav and os.path.isfile(tmp_wav):
+            try:
+                os.remove(tmp_wav)
+            except Exception:
+                pass
+
+
+def _encode_preview_mp4_cv2(frames_u8: np.ndarray, fps: float, out_path: str) -> bool:
+    if not HAS_CV2 or cv2 is None:
+        return False
+    _, h, w, _ = frames_u8.shape
+    ew = w - (w % 2) if w > 2 else max(2, w)
+    eh = h - (h % 2) if h > 2 else max(2, h)
+    for fourcc_str in ("avc1", "H264", "mp4v"):
+        writer = None
+        try:
+            writer = cv2.VideoWriter(out_path, cv2.VideoWriter_fourcc(*fourcc_str), float(fps), (int(ew), int(eh)))
+            if not writer.isOpened():
+                writer.release()
+                continue
+            for i in range(frames_u8.shape[0]):
+                writer.write(cv2.cvtColor(frames_u8[i, :eh, :ew, :], cv2.COLOR_RGB2BGR))
+            writer.release()
+            writer = None
+            if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+                return True
+        except Exception:
+            if writer is not None:
+                try:
+                    writer.release()
+                except Exception:
+                    pass
+    return False
+
+
+def _ensure_preview_mp4(cache_id: str, entry: dict) -> str | None:
+    existing = entry.get("mp4_path")
+    if existing and os.path.isfile(existing) and os.path.getsize(existing) > 0:
+        return existing
+
+    frames_u8 = entry.get("raw_frames")
+    if frames_u8 is None or not isinstance(frames_u8, np.ndarray) or frames_u8.ndim != 4 or frames_u8.shape[0] <= 0:
+        return None
+
+    fps = float(entry.get("fps") or 24.0)
+    audio_np = entry.get("audio_np")
+    audio_sr = int(entry.get("audio_sr") or 44100)
+
+    temp_dir = folder_paths.get_temp_directory()
+    os.makedirs(temp_dir, exist_ok=True)
+    out_path = os.path.join(temp_dir, f"jvx_preview_{cache_id}.mp4")
+
+    ok = _encode_preview_mp4_pyav(frames_u8, audio_np, audio_sr, fps, out_path)
+    if not ok:
+        ok = _encode_preview_mp4_ffmpeg(frames_u8, audio_np, audio_sr, fps, out_path)
+    if not ok:
+        ok = _encode_preview_mp4_cv2(frames_u8, fps, out_path)
+
+    if ok and os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+        entry["mp4_path"] = out_path
+        return out_path
+    return None
 
 
 def _register_preview_video_routes():
@@ -1659,6 +1891,33 @@ def _register_preview_video_routes():
             },
         )
 
+    @routes.get("/jvx_preview_download")
+    async def jvx_preview_download(request):
+        import asyncio
+
+        cid = request.query.get("id", "").strip()
+        entry = _PREVIEW_VIDEO_CACHE.get(cid)
+        if not entry:
+            return web.Response(status=404, text="Preview cache expired")
+
+        mp4_path = await asyncio.to_thread(_ensure_preview_mp4, cid, entry)
+        if not mp4_path or not os.path.isfile(mp4_path):
+            return web.Response(status=500, text="Failed to encode MP4")
+
+        with open(mp4_path, "rb") as f:
+            data = f.read()
+
+        filename = f"jvx_preview_{cid}.mp4"
+        return web.Response(
+            body=data,
+            content_type="video/mp4",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Content-Length": str(len(data)),
+                "Cache-Control": "no-store",
+            },
+        )
+
     routes.__jvx_preview_video_routes_registered = True
 
 
@@ -1721,10 +1980,14 @@ class PreviewVideoNode:
             cache_id,
             {
                 "frames": jpeg_frames,
+                "raw_frames": frames_u8,
+                "audio_np": audio_np,
+                "audio_sr": int(audio_sr),
                 "wav": wav_bytes,
                 "fps": float(safe_fps),
                 "width": int(orig_w),
                 "height": int(orig_h),
+                "mp4_path": None,
             },
         )
 
@@ -2079,6 +2342,281 @@ class PromptListReceiverNode:
         }
 
 
+
+
+def _get_native_video_container_options() -> list[str]:
+    try:
+        from comfy_api.latest import Types
+        opts = list(Types.VideoContainer.as_input())
+        if opts:
+            return opts
+    except Exception:
+        pass
+    try:
+        from comfy_api.util import VideoContainer
+        if hasattr(VideoContainer, "as_input"):
+            opts = list(VideoContainer.as_input())
+            if opts:
+                return opts
+        opts = [str(getattr(m, "value", m)) for m in VideoContainer]
+        if opts:
+            return opts
+    except Exception:
+        pass
+    return ["auto", "mp4", "mkv", "webm", "mov"]
+
+
+def _get_native_video_codec_options() -> list[str]:
+    try:
+        from comfy_api.latest import Types
+        opts = list(Types.VideoCodec.as_input())
+        if opts:
+            return opts
+    except Exception:
+        pass
+    try:
+        from comfy_api.util import VideoCodec
+        if hasattr(VideoCodec, "as_input"):
+            opts = list(VideoCodec.as_input())
+            if opts:
+                return opts
+        opts = [str(getattr(m, "value", m)) for m in VideoCodec]
+        if opts:
+            return opts
+    except Exception:
+        pass
+    return ["auto", "h264", "av1", "vp9", "prores"]
+
+
+def _resolve_video_extension(format_name: str, codec_name: str) -> str:
+    fmt = str(format_name or "auto").strip().lower()
+    cdc = str(codec_name or "auto").strip().lower()
+    if fmt != "auto":
+        try:
+            from comfy_api.util import VideoContainer
+            if hasattr(VideoContainer, "get_extension"):
+                ext = str(VideoContainer.get_extension(fmt) or "").lstrip(".")
+                if ext:
+                    return ext
+        except Exception:
+            pass
+        return fmt
+    if "prores" in cdc:
+        return "mov"
+    if cdc in ("av1", "vp9"):
+        return "webm"
+    try:
+        from comfy_api.util import VideoContainer
+        if hasattr(VideoContainer, "get_extension"):
+            ext = str(VideoContainer.get_extension("auto") or "").lstrip(".")
+            if ext and ext != "auto":
+                return ext
+    except Exception:
+        pass
+    return "mp4"
+
+
+class VideoSaverNode:
+    CATEGORY = "jvX / Output"
+    FUNCTION = "save_video"
+    RETURN_TYPES = ()
+    OUTPUT_NODE = True
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE",),
+                "fps_value": ("FLOAT", {"default": 24.0, "min": 1.0, "max": 120.0, "step": 0.5}),
+                "filename_prefix": ("STRING", {"default": "video/ComfyUI"}),
+                "format": (_get_native_video_container_options(), {"default": "auto"}),
+                "codec": (_get_native_video_codec_options(), {"default": "auto"}),
+                "bit_depth": (["auto", "8", "10"], {"default": "auto"}),
+                "color_space": (["sRGB", "HDR", "HDR PQ"], {"default": "sRGB"}),
+                "chroma_subsampling": (["auto", "444", "422", "420"], {"default": "auto"}),
+            },
+            "optional": {
+                "audio": ("AUDIO",),
+                "fps": ("FLOAT", {"forceInput": True}),
+            },
+            "hidden": {
+                "prompt": "PROMPT",
+                "extra_pnginfo": "EXTRA_PNGINFO",
+            },
+        }
+
+    def save_video(
+        self,
+        images: torch.Tensor,
+        fps_value: float = 24.0,
+        filename_prefix: str = "video/ComfyUI",
+        format: str = "auto",
+        codec: str = "auto",
+        bit_depth: str = "auto",
+        color_space: str = "sRGB",
+        chroma_subsampling: str = "auto",
+        audio=None,
+        fps=None,
+        prompt=None,
+        extra_pnginfo=None,
+    ):
+        from fractions import Fraction
+        import inspect
+
+        chosen_fps = fps_value
+        if fps is not None:
+            try:
+                f_in = float(fps)
+                if f_in > 0.0:
+                    chosen_fps = f_in
+            except (TypeError, ValueError):
+                pass
+        safe_fps = max(1.0, min(120.0, float(chosen_fps or 24.0)))
+        if not isinstance(images, torch.Tensor) or images.numel() == 0:
+            return {"ui": {"images": [], "animated": (False,)}}
+
+        frames = images.detach()
+        if frames.ndim == 3:
+            frames = frames.unsqueeze(0)
+        if frames.ndim != 4 or frames.shape[0] <= 0:
+            return {"ui": {"images": [], "animated": (False,)}}
+
+        _, orig_h, orig_w, c = frames.shape
+        if c == 1:
+            frames = frames.repeat(1, 1, 1, 3)
+
+        output_dir = folder_paths.get_output_directory()
+        full_output_folder, filename, counter, subfolder, _ = folder_paths.get_save_image_path(
+            filename_prefix or "video/ComfyUI",
+            output_dir,
+            int(orig_w),
+            int(orig_h),
+        )
+        os.makedirs(full_output_folder, exist_ok=True)
+
+        ext = _resolve_video_extension(format, codec)
+        file_name = f"{filename}_{counter:05}_.{ext}"
+        full_path = os.path.join(full_output_folder, file_name)
+
+        # Normalize bit_depth ("auto" -> "auto", "8" -> 8, "10" -> 10)
+        bd_str = str(bit_depth or "auto").strip().lower()
+        bd_val = int(bd_str) if bd_str in ("8", "10") else "auto"
+        cs_val = str(color_space or "sRGB").strip() or "sRGB"
+        sub_val = str(chroma_subsampling or "auto").strip().lower() or "auto"
+
+        saved_ok = False
+
+        # 1. Try ComfyUI native VideoFromComponents + save_to (supports all native containers/codecs/bit_depth/color_space/chroma_subsampling/metadata)
+        try:
+            try:
+                from comfy_api.latest import InputImpl, Types
+                VideoFromComponents = InputImpl.VideoFromComponents
+                VideoComponents = Types.VideoComponents
+                VideoContainer = Types.VideoContainer
+                VideoCodec = Types.VideoCodec
+            except Exception:
+                from comfy_api.input_impl import VideoFromComponents
+                from comfy_api.util import VideoComponents, VideoContainer, VideoCodec
+
+            audio_payload = None
+            if (
+                isinstance(audio, dict)
+                and isinstance(audio.get("waveform"), torch.Tensor)
+                and audio["waveform"].numel() > 1
+            ):
+                clean_wf = torch.nan_to_num(audio["waveform"].to(torch.float32), nan=0.0, posinf=1.0, neginf=-1.0)
+                audio_payload = {
+                    "waveform": torch.clamp(clean_wf, -1.0, 1.0),
+                    "sample_rate": int(audio.get("sample_rate") or 44100),
+                }
+
+            comp_kwargs = {
+                "images": frames.to(torch.float32),
+                "audio": audio_payload,
+                "frame_rate": Fraction(safe_fps).limit_denominator(10000),
+            }
+            comp_params = set(inspect.signature(VideoComponents).parameters.keys())
+            if "bit_depth" in comp_params:
+                comp_kwargs["bit_depth"] = bd_val
+            if "color_space" in comp_params:
+                comp_kwargs["color_space"] = cs_val
+            if "chroma_subsampling" in comp_params:
+                comp_kwargs["chroma_subsampling"] = sub_val
+
+            comp = VideoComponents(**comp_kwargs)
+
+            vfc_kwargs = {}
+            vfc_params = set(inspect.signature(VideoFromComponents).parameters.keys())
+            if "bit_depth" in vfc_params:
+                vfc_kwargs["bit_depth"] = bd_val
+            if "color_space" in vfc_params:
+                vfc_kwargs["color_space"] = cs_val
+            if "chroma_subsampling" in vfc_params:
+                vfc_kwargs["chroma_subsampling"] = sub_val
+            vid = VideoFromComponents(comp, **vfc_kwargs)
+
+            saved_metadata = {}
+            if extra_pnginfo is not None:
+                for k, v in extra_pnginfo.items():
+                    saved_metadata[k] = v
+            if prompt is not None:
+                saved_metadata["prompt"] = prompt
+
+            fmt_enum = VideoContainer(format) if format != "auto" else VideoContainer.AUTO
+            codec_enum = VideoCodec(codec) if codec != "auto" else VideoCodec.AUTO
+
+            save_kwargs = {
+                "format": fmt_enum,
+                "codec": codec_enum,
+                "metadata": saved_metadata if saved_metadata else None,
+            }
+            save_params = set(inspect.signature(vid.save_to).parameters.keys())
+            if "bit_depth" in save_params:
+                save_kwargs["bit_depth"] = None if bd_val == "auto" else bd_val
+            if "color_space" in save_params:
+                save_kwargs["color_space"] = cs_val
+            if "chroma_subsampling" in save_params:
+                save_kwargs["chroma_subsampling"] = None if sub_val == "auto" else sub_val
+
+            vid.save_to(full_path, **save_kwargs)
+            saved_ok = os.path.isfile(full_path) and os.path.getsize(full_path) > 0
+        except Exception as e:
+            print(f"[jvX-Video Saver] Native save_to fallback triggered: {e}")
+            saved_ok = False
+
+        # 2. Fallback to PyAV / ffmpeg / OpenCV encoder (MP4/H.264)
+        if not saved_ok:
+            rgb_frames = frames[..., :3] if frames.shape[-1] > 3 else frames
+            frames_u8 = np.ascontiguousarray(
+                (torch.clamp(rgb_frames.to(torch.float32), 0.0, 1.0) * 255.0).round().to(torch.uint8).cpu().numpy()
+            )
+            audio_np, audio_sr = _extract_audio_numpy(audio)
+            if ext != "mp4":
+                file_name = f"{filename}_{counter:05}_.mp4"
+                full_path = os.path.join(full_output_folder, file_name)
+            saved_ok = _encode_preview_mp4_pyav(frames_u8, audio_np, audio_sr, safe_fps, full_path)
+            if not saved_ok:
+                saved_ok = _encode_preview_mp4_ffmpeg(frames_u8, audio_np, audio_sr, safe_fps, full_path)
+            if not saved_ok:
+                saved_ok = _encode_preview_mp4_cv2(frames_u8, safe_fps, full_path)
+
+        if not saved_ok:
+            raise RuntimeError(f"[jvX-Video Saver] Failed to save video to: {full_path}")
+
+        return {
+            "ui": {
+                "images": [
+                    {
+                        "filename": file_name,
+                        "subfolder": subfolder,
+                        "type": "output",
+                    }
+                ],
+                "animated": (True,),
+            }
+        }
+
+
 NODE_CLASS_MAPPINGS = {
     "jvX_MultiImageLoader": MultiImageLoaderNode,
     "jvX_VideoLoader": VideoLoaderNode,
@@ -2092,6 +2630,7 @@ NODE_CLASS_MAPPINGS = {
     "jvX_LoraStack": LoraStackNode,
     "jvX_PromptListHub": PromptListHubNode,
     "jvX_PromptListReceiver": PromptListReceiverNode,
+    "jvX_VideoSaver": VideoSaverNode,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -2107,4 +2646,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "jvX_LoraStack": "jvX-LoRA Stack",
     "jvX_PromptListHub": "jvX-Prompt List Hub",
     "jvX_PromptListReceiver": "jvX-Prompt List Receiver",
+    "jvX_VideoSaver": "jvX-Video Saver",
 }
