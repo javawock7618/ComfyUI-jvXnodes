@@ -2416,6 +2416,104 @@ def _resolve_video_extension(format_name: str, codec_name: str) -> str:
     return "mp4"
 
 
+def _resolve_saved_output_video_path(filename: str, subfolder: str = "") -> str:
+    fn = os.path.basename(str(filename or "").strip())
+    if not fn:
+        return ""
+    output_dir = os.path.realpath(folder_paths.get_output_directory())
+    sub_clean = str(subfolder or "").strip().replace("\\", "/").strip("/")
+    candidate = os.path.realpath(os.path.join(output_dir, sub_clean, fn) if sub_clean else os.path.join(output_dir, fn))
+    try:
+        if os.path.commonpath([output_dir, candidate]) != output_dir:
+            return ""
+    except ValueError:
+        return ""
+    return candidate
+
+
+def _open_path_in_os(target_path: str, action: str) -> tuple[bool, str]:
+    import subprocess
+    import sys
+
+    act = str(action or "player").strip().lower()
+    allowed_exts = (".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".gif")
+
+    if act == "folder":
+        if os.path.isfile(target_path):
+            try:
+                if os.name == "nt":
+                    subprocess.Popen(["explorer", "/select,", os.path.normpath(target_path)])
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", "-R", target_path])
+                else:
+                    subprocess.Popen(["xdg-open", os.path.dirname(target_path)])
+                return True, "ok"
+            except Exception as e:
+                return False, str(e)
+        parent_dir = os.path.dirname(target_path)
+        if os.path.isdir(parent_dir):
+            try:
+                if os.name == "nt":
+                    os.startfile(os.path.normpath(parent_dir))
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", parent_dir])
+                else:
+                    subprocess.Popen(["xdg-open", parent_dir])
+                return True, "ok"
+            except Exception as e:
+                return False, str(e)
+        return False, "Saved folder not found"
+
+    # action == "player"
+    if not os.path.isfile(target_path) or not target_path.lower().endswith(allowed_exts):
+        return False, "Saved video file not found"
+    try:
+        if os.name == "nt":
+            os.startfile(os.path.normpath(target_path))
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", target_path])
+        else:
+            subprocess.Popen(["xdg-open", target_path])
+        return True, "ok"
+    except Exception as e:
+        return False, str(e)
+
+
+def _register_video_saver_routes():
+    if not HAS_AIOHTTP or web is None or not HAS_SERVER or PromptServer is None:
+        return
+    server_inst = getattr(PromptServer, "instance", None)
+    if server_inst is None or not hasattr(server_inst, "routes"):
+        return
+    routes = server_inst.routes
+    if getattr(routes, "__jvx_video_saver_routes_registered", False):
+        return
+
+    @routes.post("/jvx_video_saver_open")
+    async def jvx_video_saver_open(request):
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        action = str(payload.get("action") or "player").strip().lower()
+        filename = str(payload.get("filename") or "").strip()
+        subfolder = str(payload.get("subfolder") or "").strip()
+
+        target_path = _resolve_saved_output_video_path(filename, subfolder)
+        if not target_path:
+            return web.json_response({"ok": False, "error": "Invalid output path"}, status=400)
+
+        ok, msg = _open_path_in_os(target_path, action)
+        if not ok:
+            return web.json_response({"ok": False, "error": msg}, status=404)
+        return web.json_response({"ok": True})
+
+    routes.__jvx_video_saver_routes_registered = True
+
+
+_register_video_saver_routes()
+
+
 class VideoSaverNode:
     CATEGORY = "jvX / Output"
     FUNCTION = "save_video"
@@ -2473,15 +2571,15 @@ class VideoSaverNode:
                 pass
         safe_fps = max(1.0, min(120.0, float(chosen_fps or 24.0)))
         if not isinstance(images, torch.Tensor) or images.numel() == 0:
-            return {"ui": {"images": [], "animated": (False,)}}
+            return {"ui": {"jvx_video_saver": []}}
 
         frames = images.detach()
         if frames.ndim == 3:
             frames = frames.unsqueeze(0)
         if frames.ndim != 4 or frames.shape[0] <= 0:
-            return {"ui": {"images": [], "animated": (False,)}}
+            return {"ui": {"jvx_video_saver": []}}
 
-        _, orig_h, orig_w, c = frames.shape
+        frame_count, orig_h, orig_w, c = frames.shape
         if c == 1:
             frames = frames.repeat(1, 1, 1, 3)
 
@@ -2504,6 +2602,12 @@ class VideoSaverNode:
         cs_val = str(color_space or "sRGB").strip() or "sRGB"
         sub_val = str(chroma_subsampling or "auto").strip().lower() or "auto"
 
+        has_audio = bool(
+            isinstance(audio, dict)
+            and isinstance(audio.get("waveform"), torch.Tensor)
+            and audio["waveform"].numel() > 1
+        )
+
         saved_ok = False
 
         # 1. Try ComfyUI native VideoFromComponents + save_to (supports all native containers/codecs/bit_depth/color_space/chroma_subsampling/metadata)
@@ -2519,11 +2623,7 @@ class VideoSaverNode:
                 from comfy_api.util import VideoComponents, VideoContainer, VideoCodec
 
             audio_payload = None
-            if (
-                isinstance(audio, dict)
-                and isinstance(audio.get("waveform"), torch.Tensor)
-                and audio["waveform"].numel() > 1
-            ):
+            if has_audio:
                 clean_wf = torch.nan_to_num(audio["waveform"].to(torch.float32), nan=0.0, posinf=1.0, neginf=-1.0)
                 audio_payload = {
                     "waveform": torch.clamp(clean_wf, -1.0, 1.0),
@@ -2605,14 +2705,20 @@ class VideoSaverNode:
 
         return {
             "ui": {
-                "images": [
+                "jvx_video_saver": [
                     {
                         "filename": file_name,
                         "subfolder": subfolder,
                         "type": "output",
+                        "fps": float(safe_fps),
+                        "frame_count": int(frame_count),
+                        "width": int(orig_w),
+                        "height": int(orig_h),
+                        "has_audio": bool(has_audio),
+                        "format": str(format),
+                        "codec": str(codec),
                     }
-                ],
-                "animated": (True,),
+                ]
             }
         }
 
