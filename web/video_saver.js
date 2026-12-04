@@ -4,7 +4,6 @@ import {
     attachHorizontalDragNumber,
     clampNum,
     hideWidget,
-    installCollapsibleIoSlots,
     installPersistentNodeSizing,
     isSizePair,
 } from "./core_ui.js";
@@ -59,7 +58,6 @@ function buildOutputVideoUrl(info) {
 function defaultState() {
     return {
         size: [BOUNDS.defaultW, BOUNDS.defaultH],
-        slotsCollapsed: false,
         volume: 1.0,
         muted: true,
         videoInfo: null,
@@ -75,7 +73,6 @@ function normalizeState(raw) {
             Math.round(clampNum(rawSize[0], BOUNDS.minW, BOUNDS.maxW, BOUNDS.defaultW)),
             Math.round(clampNum(rawSize[1], BOUNDS.minH, BOUNDS.maxH, BOUNDS.defaultH)),
         ],
-        slotsCollapsed: Boolean(src.slotsCollapsed),
         volume: clampNum(src.volume, 0.0, 1.0, 1.0),
         muted: src.muted === undefined ? true : Boolean(src.muted),
         videoInfo: src.videoInfo && typeof src.videoInfo === "object" ? src.videoInfo : null,
@@ -259,23 +256,6 @@ function attachVideoSaverUI(node) {
         return sel;
     };
 
-    const toggleSlotsBtn = document.createElement("button");
-    toggleSlotsBtn.type = "button";
-    toggleSlotsBtn.title = "Collapse / expand I/O slots";
-    toggleSlotsBtn.style.cssText = `
-        height: 22px;
-        padding: 0 6px;
-        background: #202938;
-        color: #93c5fd;
-        border: 1px solid #38465e;
-        border-radius: 4px;
-        font-size: 9.5px;
-        font-weight: 700;
-        cursor: pointer;
-        white-space: nowrap;
-        flex-shrink: 0;
-    `;
-
     const wPrefix = getW("filename_prefix");
     const wFps = getW("fps_value");
     const wFormat = getW("format");
@@ -332,7 +312,7 @@ function attachVideoSaverUI(node) {
 
     const row1 = document.createElement("div");
     row1.style.cssText = rowStyle;
-    row1.append(toggleSlotsBtn, fieldPrefix, fieldFps);
+    row1.append(fieldPrefix, fieldFps);
 
     const row2 = document.createElement("div");
     row2.style.cssText = rowStyle;
@@ -764,7 +744,7 @@ Browser cannot preview this codec — click 🎬 to open in external player`;
     });
 
     // =========================================================================
-    // DOM Widget, Persistent Sizing, & Collapsible I/O
+    // DOM Widget & Persistent Sizing
     // =========================================================================
     hideAllNativeWidgets();
 
@@ -782,20 +762,6 @@ Browser cannot preview this codec — click 🎬 to open in external player`;
         onPersist: (st) => persistState(node, st),
     });
 
-    const ioCtrl = installCollapsibleIoSlots(node, {
-        buttonEl: toggleSlotsBtn,
-        getRoot: () => root,
-        getCollapsed: () => Boolean(state.slotsCollapsed),
-        setCollapsed: (v) => {
-            state.slotsCollapsed = Boolean(v);
-        },
-        defaultW: BOUNDS.defaultW,
-        slotPattern: /^(images|audio|fps)$/i,
-        onAfterChange: () => {
-            persistState(node, state);
-        },
-    });
-
     const prevOnResize = node.onResize;
     node.onResize = function (size) {
         const target = isSizePair(size) ? size : this.size;
@@ -811,7 +777,6 @@ Browser cannot preview this codec — click 🎬 to open in external player`;
                 size[1] = nh;
             }
             state.size = [nw, nh];
-            ioCtrl.refreshCanvasIfCollapsed();
             persistState(node, state);
         }
         const res = prevOnResize ? prevOnResize.call(this, this.size) : undefined;
@@ -823,8 +788,6 @@ Browser cannot preview this codec — click 🎬 to open in external player`;
     node.onConnectionsChange = function () {
         const res = prevOnConnectionsChange ? prevOnConnectionsChange.apply(this, arguments) : undefined;
         syncControlsFromWidgets();
-        ioCtrl.updateButtonLabel();
-        ioCtrl.refreshCanvasIfCollapsed();
         return res;
     };
 
@@ -862,7 +825,6 @@ Browser cannot preview this codec — click 🎬 to open in external player`;
             syncReadout();
         }
         sizing.syncNow(true);
-        ioCtrl.applyCollapse(true);
         persistState(node, state);
         app.graph?.setDirtyCanvas(true, true);
     };
@@ -891,7 +853,6 @@ Browser cannot preview this codec — click 🎬 to open in external player`;
             domWidget.element = root;
         }
         sizing.syncNow(true);
-        ioCtrl.applyCollapse(false);
         app.graph?.setDirtyCanvas(true, true);
     });
 }
