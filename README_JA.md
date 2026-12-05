@@ -148,6 +148,10 @@ pip install -r requirements.txt
 * ComfyUI（Nodes 1.0 / Nodes 2.0）
 * Python パッケージ：`numpy`, `Pillow`, `opencv-python`, `av`（PyAV）
 
+## 補足
+
+このカスタムノードパックは **Gemini** を使用して作成しました。
+
 ## ライセンス
 
 MIT License — 詳細は [LICENSE](LICENSE) をご覧ください。

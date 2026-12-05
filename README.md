@@ -148,6 +148,10 @@ Restart ComfyUI and perform a hard refresh (`Ctrl + F5`) in your browser.
 * ComfyUI (Nodes 1.0 or Nodes 2.0)
 * Python packages: `numpy`, `Pillow`, `opencv-python`, `av` (PyAV)
 
+## Note
+
+This custom node pack was created with **Gemini**.
+
 ## License
 
 MIT License — see [LICENSE](LICENSE).
