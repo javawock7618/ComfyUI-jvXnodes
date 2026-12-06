@@ -1610,7 +1610,7 @@ def _store_preview_cache(cache_id: str, entry: dict) -> None:
                 older_entry["raw_frames"] = None
 
 
-def _encode_preview_mp4_pyav(frames_u8: np.ndarray, audio_np, audio_sr: int, fps: float, out_path: str) -> bool:
+def _encode_preview_mp4_pyav(frames_u8: np.ndarray, audio_np, audio_sr: int, fps: float, out_path: str, metadata: dict | None = None) -> bool:
     if not HAS_AV or av is None:
         return False
     from fractions import Fraction
@@ -1627,6 +1627,11 @@ def _encode_preview_mp4_pyav(frames_u8: np.ndarray, audio_np, audio_sr: int, fps
                 container = av.open(out_path, mode="w", format="mp4", options={"movflags": "faststart"})
             except TypeError:
                 container = av.open(out_path, mode="w", format="mp4")
+            if isinstance(metadata, dict) and metadata:
+                try:
+                    container.metadata["comment"] = json.dumps(metadata, ensure_ascii=False)
+                except Exception:
+                    pass
             v_stream = container.add_stream(vcodec, rate=rate_frac)
             v_stream.width = int(ew)
             v_stream.height = int(eh)
@@ -1698,7 +1703,7 @@ def _encode_preview_mp4_pyav(frames_u8: np.ndarray, audio_np, audio_sr: int, fps
     return False
 
 
-def _encode_preview_mp4_ffmpeg(frames_u8: np.ndarray, audio_np, audio_sr: int, fps: float, out_path: str) -> bool:
+def _encode_preview_mp4_ffmpeg(frames_u8: np.ndarray, audio_np, audio_sr: int, fps: float, out_path: str, metadata: dict | None = None) -> bool:
     import shutil
     import subprocess
 
@@ -1716,6 +1721,7 @@ def _encode_preview_mp4_ffmpeg(frames_u8: np.ndarray, audio_np, audio_sr: int, f
     ew = w - (w % 2) if w > 2 else max(2, w)
     eh = h - (h % 2) if h > 2 else max(2, h)
     tmp_wav = None
+    tmp_meta = None
     try:
         cmd = [
             ffmpeg_exe,
@@ -1727,11 +1733,36 @@ def _encode_preview_mp4_ffmpeg(frames_u8: np.ndarray, audio_np, audio_sr: int, f
             "-r", f"{float(fps):.6f}",
             "-i", "-",
         ]
+        meta_input_idx = None
+        next_idx = 1
         if audio_np is not None and audio_np.shape[1] > 0:
             tmp_wav = out_path + ".wav"
             with open(tmp_wav, "wb") as wf:
                 wf.write(_build_wav_bytes(audio_np, audio_sr))
             cmd.extend(["-i", tmp_wav])
+            next_idx += 1
+
+        if isinstance(metadata, dict) and metadata:
+            try:
+                comment_json = json.dumps(metadata, ensure_ascii=False)
+                esc = (
+                    comment_json
+                    .replace("\\", "\\\\")
+                    .replace("=", "\\=")
+                    .replace(";", "\\;")
+                    .replace("#", "\\#")
+                    .replace("\n", "\\\n")
+                )
+                tmp_meta = out_path + ".ffmeta"
+                with open(tmp_meta, "w", encoding="utf-8") as mf:
+                    mf.write(";FFMETADATA1\n")
+                    mf.write(f"comment={esc}\n")
+                cmd.extend(["-f", "ffmetadata", "-i", tmp_meta])
+                meta_input_idx = next_idx
+                next_idx += 1
+            except Exception:
+                tmp_meta = None
+                meta_input_idx = None
 
         cmd.extend([
             "-c:v", "libx264",
@@ -1742,6 +1773,8 @@ def _encode_preview_mp4_ffmpeg(frames_u8: np.ndarray, audio_np, audio_sr: int, f
         ])
         if tmp_wav is not None:
             cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+        if meta_input_idx is not None:
+            cmd.extend(["-map_metadata", str(meta_input_idx)])
         cmd.append(out_path)
 
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -1757,6 +1790,11 @@ def _encode_preview_mp4_ffmpeg(frames_u8: np.ndarray, audio_np, audio_sr: int, f
         if tmp_wav and os.path.isfile(tmp_wav):
             try:
                 os.remove(tmp_wav)
+            except Exception:
+                pass
+        if tmp_meta and os.path.isfile(tmp_meta):
+            try:
+                os.remove(tmp_meta)
             except Exception:
                 pass
 
@@ -2596,17 +2634,43 @@ class VideoSaverNode:
         file_name = f"{filename}_{counter:05}_.{ext}"
         full_path = os.path.join(full_output_folder, file_name)
 
-        # Normalize bit_depth ("auto" -> "auto", "8" -> 8, "10" -> 10)
+        # Normalize bit_depth / color_space / chroma_subsampling (never pass literal "auto" to native APIs expecting int | None)
         bd_str = str(bit_depth or "auto").strip().lower()
-        bd_val = int(bd_str) if bd_str in ("8", "10") else "auto"
         cs_val = str(color_space or "sRGB").strip() or "sRGB"
-        sub_val = str(chroma_subsampling or "auto").strip().lower() or "auto"
+        if bd_str in ("8", "10"):
+            bd_int = int(bd_str)
+        elif cs_val in ("HDR", "HDR PQ"):
+            bd_int = 10
+        else:
+            bd_int = None
+
+        sub_str = str(chroma_subsampling or "auto").strip().lower()
+        sub_opt = sub_str if sub_str in ("444", "422", "420") else None
 
         has_audio = bool(
             isinstance(audio, dict)
             and isinstance(audio.get("waveform"), torch.Tensor)
             and audio["waveform"].numel() > 1
         )
+
+        # Build ComfyUI workflow metadata (respecting --disable-metadata CLI flag if set)
+        disable_meta = False
+        try:
+            from comfy.cli_args import args as _comfy_cli_args
+            disable_meta = bool(getattr(_comfy_cli_args, "disable_metadata", False))
+        except Exception:
+            disable_meta = False
+
+        saved_metadata = None
+        if not disable_meta:
+            meta_dict = {}
+            if isinstance(extra_pnginfo, dict):
+                for k, v in extra_pnginfo.items():
+                    meta_dict[k] = v
+            if prompt is not None:
+                meta_dict["prompt"] = prompt
+            if meta_dict:
+                saved_metadata = meta_dict
 
         saved_ok = False
 
@@ -2636,31 +2700,24 @@ class VideoSaverNode:
                 "frame_rate": Fraction(safe_fps).limit_denominator(10000),
             }
             comp_params = set(inspect.signature(VideoComponents).parameters.keys())
-            if "bit_depth" in comp_params:
-                comp_kwargs["bit_depth"] = bd_val
-            if "color_space" in comp_params:
+            if "bit_depth" in comp_params and bd_int is not None:
+                comp_kwargs["bit_depth"] = bd_int
+            if "color_space" in comp_params and cs_val != "sRGB":
                 comp_kwargs["color_space"] = cs_val
-            if "chroma_subsampling" in comp_params:
-                comp_kwargs["chroma_subsampling"] = sub_val
+            if "chroma_subsampling" in comp_params and sub_opt is not None:
+                comp_kwargs["chroma_subsampling"] = sub_opt
 
             comp = VideoComponents(**comp_kwargs)
 
             vfc_kwargs = {}
             vfc_params = set(inspect.signature(VideoFromComponents).parameters.keys())
-            if "bit_depth" in vfc_params:
-                vfc_kwargs["bit_depth"] = bd_val
+            if "bit_depth" in vfc_params and bd_int is not None:
+                vfc_kwargs["bit_depth"] = bd_int
             if "color_space" in vfc_params:
                 vfc_kwargs["color_space"] = cs_val
-            if "chroma_subsampling" in vfc_params:
-                vfc_kwargs["chroma_subsampling"] = sub_val
+            if "chroma_subsampling" in vfc_params and sub_opt is not None:
+                vfc_kwargs["chroma_subsampling"] = sub_opt
             vid = VideoFromComponents(comp, **vfc_kwargs)
-
-            saved_metadata = {}
-            if extra_pnginfo is not None:
-                for k, v in extra_pnginfo.items():
-                    saved_metadata[k] = v
-            if prompt is not None:
-                saved_metadata["prompt"] = prompt
 
             fmt_enum = VideoContainer(format) if format != "auto" else VideoContainer.AUTO
             codec_enum = VideoCodec(codec) if codec != "auto" else VideoCodec.AUTO
@@ -2668,23 +2725,27 @@ class VideoSaverNode:
             save_kwargs = {
                 "format": fmt_enum,
                 "codec": codec_enum,
-                "metadata": saved_metadata if saved_metadata else None,
+                "metadata": saved_metadata,
             }
             save_params = set(inspect.signature(vid.save_to).parameters.keys())
-            if "bit_depth" in save_params:
-                save_kwargs["bit_depth"] = None if bd_val == "auto" else bd_val
-            if "color_space" in save_params:
+            if "bit_depth" in save_params and bd_int is not None:
+                save_kwargs["bit_depth"] = bd_int
+            if "color_space" in save_params and cs_val != "sRGB":
                 save_kwargs["color_space"] = cs_val
-            if "chroma_subsampling" in save_params:
-                save_kwargs["chroma_subsampling"] = None if sub_val == "auto" else sub_val
+            if "chroma_subsampling" in save_params and sub_opt is not None:
+                save_kwargs["chroma_subsampling"] = sub_opt
 
-            vid.save_to(full_path, **save_kwargs)
+            try:
+                vid.save_to(full_path, **save_kwargs)
+            except TypeError:
+                # Retry with minimal native signature while preserving metadata
+                vid.save_to(full_path, format=fmt_enum, codec=codec_enum, metadata=saved_metadata)
             saved_ok = os.path.isfile(full_path) and os.path.getsize(full_path) > 0
         except Exception as e:
             print(f"[jvX-Video Saver] Native save_to fallback triggered: {e}")
             saved_ok = False
 
-        # 2. Fallback to PyAV / ffmpeg / OpenCV encoder (MP4/H.264)
+        # 2. Fallback to PyAV / ffmpeg / OpenCV encoder (MP4/H.264) with workflow metadata embedded
         if not saved_ok:
             rgb_frames = frames[..., :3] if frames.shape[-1] > 3 else frames
             frames_u8 = np.ascontiguousarray(
@@ -2694,9 +2755,9 @@ class VideoSaverNode:
             if ext != "mp4":
                 file_name = f"{filename}_{counter:05}_.mp4"
                 full_path = os.path.join(full_output_folder, file_name)
-            saved_ok = _encode_preview_mp4_pyav(frames_u8, audio_np, audio_sr, safe_fps, full_path)
+            saved_ok = _encode_preview_mp4_pyav(frames_u8, audio_np, audio_sr, safe_fps, full_path, metadata=saved_metadata)
             if not saved_ok:
-                saved_ok = _encode_preview_mp4_ffmpeg(frames_u8, audio_np, audio_sr, safe_fps, full_path)
+                saved_ok = _encode_preview_mp4_ffmpeg(frames_u8, audio_np, audio_sr, safe_fps, full_path, metadata=saved_metadata)
             if not saved_ok:
                 saved_ok = _encode_preview_mp4_cv2(frames_u8, safe_fps, full_path)
 
