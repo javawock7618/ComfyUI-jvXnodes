@@ -1839,14 +1839,15 @@ def _ensure_preview_mp4(cache_id: str, entry: dict) -> str | None:
     fps = float(entry.get("fps") or 24.0)
     audio_np = entry.get("audio_np")
     audio_sr = int(entry.get("audio_sr") or 44100)
+    metadata = entry.get("metadata")
 
     temp_dir = folder_paths.get_temp_directory()
     os.makedirs(temp_dir, exist_ok=True)
     out_path = os.path.join(temp_dir, f"jvx_preview_{cache_id}.mp4")
 
-    ok = _encode_preview_mp4_pyav(frames_u8, audio_np, audio_sr, fps, out_path)
+    ok = _encode_preview_mp4_pyav(frames_u8, audio_np, audio_sr, fps, out_path, metadata=metadata)
     if not ok:
-        ok = _encode_preview_mp4_ffmpeg(frames_u8, audio_np, audio_sr, fps, out_path)
+        ok = _encode_preview_mp4_ffmpeg(frames_u8, audio_np, audio_sr, fps, out_path, metadata=metadata)
     if not ok:
         ok = _encode_preview_mp4_cv2(frames_u8, fps, out_path)
 
@@ -1978,9 +1979,13 @@ class PreviewVideoNode:
             "optional": {
                 "audio": ("AUDIO",),
             },
+            "hidden": {
+                "prompt": "PROMPT",
+                "extra_pnginfo": "EXTRA_PNGINFO",
+            },
         }
 
-    def preview_video(self, images: torch.Tensor, fps: float = 24.0, audio=None):
+    def preview_video(self, images: torch.Tensor, fps: float = 24.0, audio=None, prompt=None, extra_pnginfo=None):
         import uuid
 
         safe_fps = max(1.0, min(120.0, float(fps or 24.0)))
@@ -2013,6 +2018,24 @@ class PreviewVideoNode:
             wav_bytes = _build_wav_bytes(audio_np, audio_sr)
             audio_duration = float(audio_np.shape[1]) / float(audio_sr)
 
+        disable_meta = False
+        try:
+            from comfy.cli_args import args as _comfy_cli_args
+            disable_meta = bool(getattr(_comfy_cli_args, "disable_metadata", False))
+        except Exception:
+            disable_meta = False
+
+        saved_metadata = None
+        if not disable_meta:
+            meta_dict = {}
+            if isinstance(extra_pnginfo, dict):
+                for k, v in extra_pnginfo.items():
+                    meta_dict[k] = v
+            if prompt is not None:
+                meta_dict["prompt"] = prompt
+            if meta_dict:
+                saved_metadata = meta_dict
+
         cache_id = uuid.uuid4().hex[:12]
         _store_preview_cache(
             cache_id,
@@ -2025,6 +2048,7 @@ class PreviewVideoNode:
                 "fps": float(safe_fps),
                 "width": int(orig_w),
                 "height": int(orig_h),
+                "metadata": saved_metadata,
                 "mp4_path": None,
             },
         )
