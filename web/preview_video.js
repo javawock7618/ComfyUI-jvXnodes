@@ -28,6 +28,23 @@ function buildAudioUrl(cacheId) {
     return api.apiURL(`/jvx_preview_audio?id=${encodeURIComponent(cacheId)}`);
 }
 
+function isLiveGraphNode(node) {
+    if (!node || !node.graph || node.id == null) return false;
+    try {
+        return node.graph.getNodeById?.(node.id) === node;
+    } catch {
+        return false;
+    }
+}
+
+function matchesPreviewNodeId(incomingId, nodeId) {
+    if (nodeId == null || incomingId == null) return false;
+    const inc = String(incomingId).trim();
+    const cur = String(nodeId).trim();
+    if (!inc || !cur) return false;
+    return inc === cur || inc.endsWith(`:${cur}`);
+}
+
 function defaultState() {
     return {
         size: [BOUNDS.defaultW, BOUNDS.defaultH],
@@ -134,6 +151,10 @@ function attachPreviewVideoUI(node) {
     let rafId = null;
     let audioReady = false;
     let audioFailed = false;
+    let activeLoadedCacheId = "";
+    let isCacheExpired = false;
+    let isRecovering = false;
+    let lastQueueRemaining = 0;
 
     const audioEl = document.createElement("audio");
     audioEl.preload = "auto";
@@ -277,6 +298,12 @@ function attachPreviewVideoUI(node) {
     volSlider.title = "Volume";
     volSlider.style.cssText = "width:64px;height:14px;cursor:pointer;accent-color:#38bdf8;flex-shrink:0;";
 
+    const refreshBtn = document.createElement("button");
+    refreshBtn.type = "button";
+    refreshBtn.textContent = "↻";
+    refreshBtn.title = "Fetch latest cached preview from server";
+    refreshBtn.style.cssText = btnCss;
+
     const downloadBtn = document.createElement("button");
     downloadBtn.type = "button";
     downloadBtn.textContent = "⬇";
@@ -285,7 +312,7 @@ function attachPreviewVideoUI(node) {
     downloadBtn.disabled = !state.videoInfo?.cache_id;
     downloadBtn.style.opacity = downloadBtn.disabled ? "0.45" : "1";
 
-    for (const el of [playBtn, seekSlider, muteBtn, volSlider, downloadBtn]) {
+    for (const el of [playBtn, seekSlider, muteBtn, volSlider, refreshBtn, downloadBtn]) {
         el.addEventListener("pointerdown", (e) => e.stopPropagation());
         el.addEventListener("mousedown", (e) => e.stopPropagation());
     }
@@ -327,7 +354,7 @@ function attachPreviewVideoUI(node) {
         }
     });
 
-    controlsBar.append(playBtn, seekSlider, muteBtn, volSlider, downloadBtn);
+    controlsBar.append(playBtn, seekSlider, muteBtn, volSlider, refreshBtn, downloadBtn);
     panel.append(infoLine, controlsBar);
     root.append(stage, panel);
 
@@ -560,13 +587,18 @@ function attachPreviewVideoUI(node) {
         }
     }
 
-    async function loadSequence(info, autoPlay = true) {
+    async function loadSequence(info, autoPlay = true, forceReload = false) {
         if (!info || !info.cache_id || !info.frame_count) return;
+        if (!forceReload && activeLoadedCacheId === info.cache_id && !isCacheExpired && loadedFrameCount > 0) {
+            return;
+        }
 
         stopPlayback();
         loadSessionId++;
         const sessionId = loadSessionId;
         releaseBitmaps();
+        activeLoadedCacheId = info.cache_id;
+        isCacheExpired = false;
 
         state.videoInfo = info;
         persistState(node, state);
@@ -594,10 +626,13 @@ function attachPreviewVideoUI(node) {
         const firstBmp = await fetchSingleFrame(info.cache_id, 0, sessionId);
         if (sessionId !== loadSessionId) return;
         if (firstBmp) {
+            isCacheExpired = false;
             drawFrameIndex(0);
             syncReadout();
         } else {
-            placeholder.textContent = "Preview cache expired (re-run workflow)";
+            isCacheExpired = true;
+            activeLoadedCacheId = "";
+            placeholder.textContent = "Preview cache expired (click ↻ or re-run workflow)";
             placeholder.style.display = "block";
             canvasEl.style.display = "none";
             syncReadout();
@@ -634,6 +669,75 @@ function attachPreviewVideoUI(node) {
             syncReadout();
         }
     }
+
+    async function fetchLatestInfoFromServer() {
+        if (node.id == null) return null;
+        const nidStr = String(node.id);
+        try {
+            const resp = await api.fetchApi(`/jvx_preview_latest?node_id=${encodeURIComponent(nidStr)}`);
+            if (resp.ok) {
+                const data = await resp.json();
+                if (data?.ok && data.info?.cache_id) {
+                    return data.info;
+                }
+            }
+        } catch {}
+
+        // Fallback: check recent /history entries for this node ID
+        try {
+            const resp = await api.fetchApi("/history?max_items=5");
+            if (resp.ok) {
+                const hist = await resp.json();
+                const entries = Object.values(hist || {});
+                for (let i = entries.length - 1; i >= 0; i--) {
+                    const outputs = entries[i]?.outputs;
+                    if (!outputs || typeof outputs !== "object") continue;
+                    for (const [k, outObj] of Object.entries(outputs)) {
+                        if (!matchesPreviewNodeId(k, nidStr)) continue;
+                        const item = outObj?.jvx_preview_video?.[0];
+                        if (item && item.cache_id) return item;
+                    }
+                }
+            }
+        } catch {}
+        return null;
+    }
+
+    async function recoverLatestPreview(autoPlay = false, forceReload = false) {
+        if (!isLiveGraphNode(node) || isRecovering) return false;
+        isRecovering = true;
+        try {
+            const latest = await fetchLatestInfoFromServer();
+            if (!latest || !latest.cache_id) return false;
+            const curId = state.videoInfo?.cache_id || "";
+            if (forceReload || isCacheExpired || latest.cache_id !== curId || loadedFrameCount === 0) {
+                await loadSequence(latest, autoPlay, true);
+                return !isCacheExpired;
+            }
+            return false;
+        } finally {
+            isRecovering = false;
+        }
+    }
+
+    refreshBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        if (isRecovering) return;
+        refreshBtn.disabled = true;
+        refreshBtn.textContent = "⏳";
+        try {
+            const ok = await recoverLatestPreview(true, true);
+            if (!ok) {
+                refreshBtn.textContent = "–";
+                setTimeout(() => { refreshBtn.textContent = "↻"; }, 900);
+            } else {
+                refreshBtn.textContent = "↻";
+            }
+        } finally {
+            refreshBtn.disabled = false;
+            if (refreshBtn.textContent === "⏳") refreshBtn.textContent = "↻";
+        }
+    });
 
     audioEl.addEventListener("canplay", () => {
         audioReady = true;
@@ -747,12 +851,50 @@ function attachPreviewVideoUI(node) {
         return res;
     };
 
+    const onPreviewReady = (ev) => {
+        if (!isLiveGraphNode(node)) return;
+        const d = ev?.detail || {};
+        if (d.node_id && !matchesPreviewNodeId(d.node_id, node.id)) return;
+        const info = d.info;
+        if (info && info.cache_id) {
+            loadSequence(info, true, false);
+        }
+    };
+
+    const onReconnected = () => {
+        if (!isLiveGraphNode(node)) return;
+        recoverLatestPreview(false, false);
+    };
+
+    const onStatus = (ev) => {
+        if (!isLiveGraphNode(node)) return;
+        const rem = Number(ev?.detail?.exec_info?.queue_remaining ?? 0);
+        if (lastQueueRemaining > 0 && rem === 0) {
+            // Prompt finished; recover in case 'executed' was dropped during long run
+            setTimeout(() => {
+                if (isLiveGraphNode(node)) recoverLatestPreview(false, false);
+            }, 250);
+        }
+        lastQueueRemaining = Number.isFinite(rem) ? rem : 0;
+    };
+
+    const onVisibilityChange = () => {
+        if (document.visibilityState === "visible" && isLiveGraphNode(node)) {
+            recoverLatestPreview(false, false);
+        }
+    };
+
+    api?.addEventListener?.("jvx_preview_video_ready", onPreviewReady);
+    api?.addEventListener?.("reconnected", onReconnected);
+    api?.addEventListener?.("status", onStatus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
     const prevOnExecuted = node.onExecuted;
     node.onExecuted = function (message) {
         const res = prevOnExecuted ? prevOnExecuted.apply(this, arguments) : undefined;
         const item = message?.jvx_preview_video?.[0];
         if (item && item.cache_id) {
-            loadSequence(item, true);
+            loadSequence(item, true, false);
         }
         return res;
     };
@@ -767,7 +909,11 @@ function attachPreviewVideoUI(node) {
         });
         syncAudioControls();
         if (state.videoInfo?.cache_id) {
-            loadSequence(state.videoInfo, false);
+            loadSequence(state.videoInfo, false, true).then(() => {
+                if (isCacheExpired && isLiveGraphNode(node)) {
+                    recoverLatestPreview(false, true);
+                }
+            });
         } else {
             syncReadout();
         }
@@ -782,6 +928,10 @@ function attachPreviewVideoUI(node) {
         loadSessionId++;
         stopPlayback();
         releaseBitmaps();
+        api?.removeEventListener?.("jvx_preview_video_ready", onPreviewReady);
+        api?.removeEventListener?.("reconnected", onReconnected);
+        api?.removeEventListener?.("status", onStatus);
+        document.removeEventListener("visibilitychange", onVisibilityChange);
         try {
             audioEl.removeAttribute("src");
             audioEl.load();
