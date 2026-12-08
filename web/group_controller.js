@@ -260,6 +260,20 @@ function resolveBooleanInput(node, inputSlot, depth = 0, visited = new Set()) {
         return evalSimpleBoolExpression(exprStr, vars);
     }
 
+    // 4.5 Another jvX_GroupController output -> resolve its live active boolean for that slot
+    if (oType === TARGET_NODE) {
+        const slotIdx = Number(lk.origin_slot) || 0;
+        const originInp = originNode.inputs?.[slotIdx];
+        const originProps = originNode.properties?.[PROP_KEY];
+        const originCtrl = Array.isArray(originProps?.controls) ? originProps.controls[slotIdx] : null;
+        let rawVal = originCtrl?.enabled !== undefined ? Boolean(originCtrl.enabled) : true;
+        if (originInp && originInp.link != null) {
+            const upstream = resolveBooleanInput(originNode, originInp, depth + 1, visited);
+            if (upstream !== null) rawVal = upstream;
+        }
+        return originCtrl?.invert ? !rawVal : rawVal;
+    }
+
     // 5. ComfySwitchNode
     if (oType === "ComfySwitchNode") {
         const swInp = originNode.inputs?.find((i) => i && i.name === "switch");
@@ -353,9 +367,19 @@ function serializeControls(controls) {
     }));
 }
 
+function cleanseNullMetaProps(node) {
+    if (!node || !node.properties || typeof node.properties !== "object") return;
+    for (const k of ["aux_id", "cnr_id", "ver"]) {
+        if (node.properties[k] === null) {
+            delete node.properties[k];
+        }
+    }
+}
+
 function persistState(node, state) {
     const cleanControls = serializeControls(state.controls);
     node.properties = node.properties || {};
+    cleanseNullMetaProps(node);
     node.properties[PROP_KEY] = {
         size: [...state.size],
         slotsCollapsed: Boolean(state.slotsCollapsed),
@@ -514,7 +538,7 @@ function attachGroupControllerUI(node) {
 
     const toggleSlotsBtn = document.createElement("button");
     toggleSlotsBtn.type = "button";
-    toggleSlotsBtn.title = "Collapse / expand BOOLEAN input slots";
+    toggleSlotsBtn.title = "Collapse / expand BOOLEAN I/O slots";
     toggleSlotsBtn.style.cssText = `
         height: 22px;
         padding: 0 6px;
@@ -658,38 +682,72 @@ function attachGroupControllerUI(node) {
         }
     }
 
-    function syncInputSlotsToControls() {
+    function syncSlotsToControls() {
         if (!Array.isArray(node.inputs)) {
             node.inputs = [];
         }
-        // Ensure node.inputs has exactly state.controls.length BOOLEAN slots matching controls in order
-        while (node.inputs.length < state.controls.length) {
+        if (!Array.isArray(node.outputs)) {
+            node.outputs = [];
+        }
+        const targetCount = Math.min(32, state.controls.length);
+
+        // 1. Ensure node.inputs has exactly targetCount BOOLEAN slots matching controls in order
+        while (node.inputs.length < targetCount) {
             const idx = node.inputs.length;
             const ctrl = state.controls[idx];
             const label = ctrl.groupTitle || `Group ${idx + 1}`;
             node.addInput(label, "BOOLEAN");
         }
-        while (node.inputs.length > state.controls.length) {
+        while (node.inputs.length > targetCount) {
             node.removeInput(node.inputs.length - 1);
         }
 
+        // 2. Ensure node.outputs has exactly targetCount BOOLEAN slots matching controls in order
+        while (node.outputs.length < targetCount) {
+            const idx = node.outputs.length;
+            const ctrl = state.controls[idx];
+            const label = ctrl.groupTitle || `Group ${idx + 1}`;
+            node.addOutput(label, "BOOLEAN");
+        }
+        while (node.outputs.length > targetCount) {
+            node.removeOutput(node.outputs.length - 1);
+        }
+
         let slotMetaChanged = false;
-        for (let i = 0; i < state.controls.length; i++) {
+        const allowLabelWrite = !node.__jvxSlotsCollapsed || (window.LiteGraph && window.LiteGraph.vueNodesMode);
+
+        for (let i = 0; i < targetCount; i++) {
             const ctrl = state.controls[i];
-            const slot = node.inputs[i];
-            if (!slot) continue;
             const desiredName = ctrl.groupTitle || `Group ${i + 1}`;
             const desiredLabel = ctrl.invert ? `${desiredName} (INV)` : desiredName;
-            if (slot.name !== desiredName) {
-                slot.name = desiredName;
-                slotMetaChanged = true;
+
+            const inSlot = node.inputs[i];
+            if (inSlot) {
+                if (inSlot.name !== desiredName) {
+                    inSlot.name = desiredName;
+                    slotMetaChanged = true;
+                }
+                if (inSlot.label !== desiredLabel && allowLabelWrite) {
+                    inSlot.label = desiredLabel;
+                    slotMetaChanged = true;
+                }
+                inSlot.type = "BOOLEAN";
+                inSlot.__jvxOrigLabel = desiredLabel;
             }
-            if (slot.label !== desiredLabel && (!node.__jvxSlotsCollapsed || (window.LiteGraph && window.LiteGraph.vueNodesMode))) {
-                slot.label = desiredLabel;
-                slotMetaChanged = true;
+
+            const outSlot = node.outputs[i];
+            if (outSlot) {
+                if (outSlot.name !== desiredName) {
+                    outSlot.name = desiredName;
+                    slotMetaChanged = true;
+                }
+                if (outSlot.label !== desiredLabel && allowLabelWrite) {
+                    outSlot.label = desiredLabel;
+                    slotMetaChanged = true;
+                }
+                outSlot.type = "BOOLEAN";
+                outSlot.__jvxOrigLabel = desiredLabel;
             }
-            slot.type = "BOOLEAN";
-            slot.__jvxOrigLabel = desiredLabel;
         }
         return slotMetaChanged;
     }
@@ -896,9 +954,12 @@ function attachGroupControllerUI(node) {
             delBtn.addEventListener("mousedown", (e) => e.stopPropagation());
             delBtn.addEventListener("click", (e) => {
                 e.stopPropagation();
-                // Remove corresponding input slot cleanly via LiteGraph API so other links stay intact
+                // Remove corresponding input & output slots cleanly via LiteGraph API so other links stay intact
                 if (Array.isArray(node.inputs) && idx < node.inputs.length) {
                     node.removeInput(idx);
+                }
+                if (Array.isArray(node.outputs) && idx < node.outputs.length) {
+                    node.removeOutput(idx);
                 }
                 state.controls.splice(idx, 1);
                 syncAll(true);
@@ -935,8 +996,8 @@ function attachGroupControllerUI(node) {
             }
         }
 
-        // 2. Keep input slots synchronized with controls (including renamed titles!)
-        const slotChanged = syncInputSlotsToControls();
+        // 2. Keep input & output slots synchronized with controls (including renamed titles!)
+        const slotChanged = syncSlotsToControls();
 
         // 3. Evaluate BOOLEAN inputs & apply Bypass/Mute/Active mode to nodes inside each group
         for (let i = 0; i < state.controls.length; i++) {
@@ -1005,6 +1066,8 @@ function attachGroupControllerUI(node) {
 
         const title = getGroupTitle(grp) || `Group #${selIdx + 1}`;
         const gid = getGroupId(grp);
+
+        if (state.controls.length >= 32) return;
 
         // Prevent exact duplicate registration of the same group object
         const already = state.controls.some(
@@ -1108,6 +1171,8 @@ function attachGroupControllerUI(node) {
             ...(node.properties?.[PROP_KEY] || {}),
             ...(parsed && typeof parsed === "object" ? parsed : {}),
         });
+        cleanseNullMetaProps(node);
+        syncSlotsToControls();
         populateGroupSelect();
         sizing.syncNow(true);
         ioCtrl.applyCollapse(true);

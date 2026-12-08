@@ -1506,7 +1506,6 @@ class MultiSwitchNode:
 
 _PREVIEW_VIDEO_CACHE: dict[str, dict] = {}
 _PREVIEW_VIDEO_CACHE_ORDER: list[str] = []
-_PREVIEW_VIDEO_LAST_BY_NODE: dict[str, dict] = {}
 _PREVIEW_VIDEO_MAX_CACHE = 6
 _PREVIEW_VIDEO_MAX_RAW_CACHE = 2
 _PREVIEW_VIDEO_MAX_DIM = 1280
@@ -1603,8 +1602,6 @@ def _store_preview_cache(cache_id: str, entry: dict) -> None:
         oldest = _PREVIEW_VIDEO_CACHE_ORDER.pop(0)
         old_entry = _PREVIEW_VIDEO_CACHE.pop(oldest, None)
         _cleanup_preview_mp4(old_entry)
-        for nk in [k for k, v in _PREVIEW_VIDEO_LAST_BY_NODE.items() if isinstance(v, dict) and v.get("cache_id") == oldest]:
-            _PREVIEW_VIDEO_LAST_BY_NODE.pop(nk, None)
     # Free uncompressed raw_frames on older entries beyond _PREVIEW_VIDEO_MAX_RAW_CACHE to bound RAM usage
     if len(_PREVIEW_VIDEO_CACHE_ORDER) > _PREVIEW_VIDEO_MAX_RAW_CACHE:
         for older_id in _PREVIEW_VIDEO_CACHE_ORDER[:-_PREVIEW_VIDEO_MAX_RAW_CACHE]:
@@ -1960,30 +1957,6 @@ def _register_preview_video_routes():
             },
         )
 
-    @routes.get("/jvx_preview_latest")
-    async def jvx_preview_latest(request):
-        req_nid = request.query.get("node_id", "").strip()
-        info = None
-        if req_nid:
-            cand = _PREVIEW_VIDEO_LAST_BY_NODE.get(req_nid)
-            if isinstance(cand, dict) and cand.get("cache_id") in _PREVIEW_VIDEO_CACHE:
-                info = cand
-            else:
-                suffix = f":{req_nid}"
-                for k, v in reversed(list(_PREVIEW_VIDEO_LAST_BY_NODE.items())):
-                    if (k == req_nid or k.endswith(suffix)) and isinstance(v, dict) and v.get("cache_id") in _PREVIEW_VIDEO_CACHE:
-                        info = v
-                        break
-        elif _PREVIEW_VIDEO_CACHE_ORDER:
-            latest_cid = _PREVIEW_VIDEO_CACHE_ORDER[-1]
-            for v in reversed(list(_PREVIEW_VIDEO_LAST_BY_NODE.values())):
-                if isinstance(v, dict) and v.get("cache_id") == latest_cid:
-                    info = v
-                    break
-        if info is None:
-            return web.json_response({"ok": False, "info": None})
-        return web.json_response({"ok": True, "info": info})
-
     routes.__jvx_preview_video_routes_registered = True
 
 
@@ -2009,11 +1982,10 @@ class PreviewVideoNode:
             "hidden": {
                 "prompt": "PROMPT",
                 "extra_pnginfo": "EXTRA_PNGINFO",
-                "unique_id": "UNIQUE_ID",
             },
         }
 
-    def preview_video(self, images: torch.Tensor, fps: float = 24.0, audio=None, prompt=None, extra_pnginfo=None, unique_id=None):
+    def preview_video(self, images: torch.Tensor, fps: float = 24.0, audio=None, prompt=None, extra_pnginfo=None):
         import uuid
 
         safe_fps = max(1.0, min(120.0, float(fps or 24.0)))
@@ -2081,39 +2053,19 @@ class PreviewVideoNode:
             },
         )
 
-        ui_info = {
-            "cache_id": cache_id,
-            "fps": float(safe_fps),
-            "frame_count": frame_count,
-            "width": int(orig_w),
-            "height": int(orig_h),
-            "has_audio": bool(wav_bytes is not None),
-            "audio_duration": round(audio_duration, 4),
-        }
-
-        nid_str = str(unique_id).strip() if unique_id is not None else ""
-        if nid_str:
-            _PREVIEW_VIDEO_LAST_BY_NODE[nid_str] = dict(ui_info)
-        else:
-            _PREVIEW_VIDEO_LAST_BY_NODE["__latest__"] = dict(ui_info)
-
-        if HAS_SERVER and PromptServer is not None:
-            try:
-                srv = getattr(PromptServer, "instance", None)
-                if srv is not None:
-                    srv.send_sync(
-                        "jvx_preview_video_ready",
-                        {
-                            "node_id": nid_str,
-                            "info": ui_info,
-                        },
-                    )
-            except Exception:
-                pass
-
         return {
             "ui": {
-                "jvx_preview_video": [ui_info]
+                "jvx_preview_video": [
+                    {
+                        "cache_id": cache_id,
+                        "fps": float(safe_fps),
+                        "frame_count": frame_count,
+                        "width": int(orig_w),
+                        "height": int(orig_h),
+                        "has_audio": bool(wav_bytes is not None),
+                        "audio_duration": round(audio_duration, 4),
+                    }
+                ]
             }
         }
 
@@ -2141,10 +2093,14 @@ class _GroupControllerOptionalDict(dict):
         return default
 
 
+MAX_GROUP_CONTROLLER_SLOTS = 32
+
+
 class GroupControllerNode:
     CATEGORY = "jvX / Logic"
-    FUNCTION = "noop"
-    RETURN_TYPES = ()
+    FUNCTION = "evaluate_groups"
+    RETURN_TYPES = tuple(["BOOLEAN"] * MAX_GROUP_CONTROLLER_SLOTS)
+    RETURN_NAMES = tuple([f"group_{i + 1}" for i in range(MAX_GROUP_CONTROLLER_SLOTS)])
     OUTPUT_NODE = False
 
     @classmethod
@@ -2160,8 +2116,42 @@ class GroupControllerNode:
     def VALIDATE_INPUTS(cls, **kwargs):
         return True
 
-    def noop(self, controller_state: str = "{}", **kwargs):
-        return ()
+    @classmethod
+    def IS_CHANGED(cls, controller_state: str = "{}", **kwargs):
+        dyn_items = [f"{k}={kwargs[k]!r}" for k in sorted(kwargs.keys()) if k != "controller_state"]
+        return f"{controller_state or '{}'}::{'|'.join(dyn_items)}"
+
+    def evaluate_groups(self, controller_state: str = "{}", **kwargs):
+        try:
+            parsed = json.loads(controller_state) if controller_state else {}
+        except Exception:
+            parsed = {}
+
+        raw_controls = parsed.get("controls") if isinstance(parsed, dict) else []
+        if not isinstance(raw_controls, list):
+            raw_controls = []
+
+        results = []
+        for idx, ctrl in enumerate(raw_controls[:MAX_GROUP_CONTROLLER_SLOTS]):
+            if not isinstance(ctrl, dict):
+                results.append(False)
+                continue
+            slot_name = str(ctrl.get("groupTitle") or ctrl.get("label") or ctrl.get("key") or "").strip()
+            if not slot_name:
+                slot_name = f"Group {idx + 1}"
+
+            if slot_name in kwargs and kwargs[slot_name] is not None:
+                raw_bool = _coerce_switch_bool(kwargs[slot_name])
+            else:
+                raw_bool = bool(ctrl.get("enabled", True))
+
+            is_active = (not raw_bool) if bool(ctrl.get("invert", False)) else raw_bool
+            results.append(bool(is_active))
+
+        while len(results) < MAX_GROUP_CONTROLLER_SLOTS:
+            results.append(False)
+
+        return tuple(results[:MAX_GROUP_CONTROLLER_SLOTS])
 
 
 
