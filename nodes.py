@@ -1581,12 +1581,13 @@ def _encode_frame_jpeg(frame_rgb_u8: np.ndarray, quality: int = 82) -> bytes:
 def _cleanup_preview_mp4(entry: dict | None) -> None:
     if not isinstance(entry, dict):
         return
-    mp4_path = entry.get("mp4_path")
-    if mp4_path and os.path.isfile(mp4_path):
-        try:
-            os.remove(mp4_path)
-        except Exception:
-            pass
+    for key in ("mp4_path", "thumb_path"):
+        p = entry.get(key)
+        if p and os.path.isfile(p):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
 
 
 def _store_preview_cache(cache_id: str, entry: dict) -> None:
@@ -2037,6 +2038,20 @@ class PreviewVideoNode:
                 saved_metadata = meta_dict
 
         cache_id = uuid.uuid4().hex[:12]
+        thumb_filename = ""
+        thumb_path = None
+        if jpeg_frames:
+            try:
+                temp_dir = folder_paths.get_temp_directory()
+                os.makedirs(temp_dir, exist_ok=True)
+                thumb_filename = f"jvx_preview_thumb_{cache_id}.jpg"
+                thumb_path = os.path.join(temp_dir, thumb_filename)
+                with open(thumb_path, "wb") as tf:
+                    tf.write(jpeg_frames[0])
+            except Exception:
+                thumb_filename = ""
+                thumb_path = None
+
         _store_preview_cache(
             cache_id,
             {
@@ -2050,24 +2065,40 @@ class PreviewVideoNode:
                 "height": int(orig_h),
                 "metadata": saved_metadata,
                 "mp4_path": None,
+                "thumb_path": thumb_path,
             },
         )
 
-        return {
-            "ui": {
-                "jvx_preview_video": [
-                    {
-                        "cache_id": cache_id,
-                        "fps": float(safe_fps),
-                        "frame_count": frame_count,
-                        "width": int(orig_w),
-                        "height": int(orig_h),
-                        "has_audio": bool(wav_bytes is not None),
-                        "audio_duration": round(audio_duration, 4),
-                    }
-                ]
-            }
+        if HAS_COMFY_UTILS and comfy is not None and hasattr(comfy.utils, "ProgressBar"):
+            try:
+                _pbar = comfy.utils.ProgressBar(1)
+                _pbar.update_absolute(1, 1)
+            except Exception:
+                pass
+
+        ui_payload = {
+            "jvx_preview_video": [
+                {
+                    "cache_id": cache_id,
+                    "fps": float(safe_fps),
+                    "frame_count": frame_count,
+                    "width": int(orig_w),
+                    "height": int(orig_h),
+                    "has_audio": bool(wav_bytes is not None),
+                    "audio_duration": round(audio_duration, 4),
+                }
+            ]
         }
+        if thumb_filename:
+            ui_payload["images"] = [
+                {
+                    "filename": thumb_filename,
+                    "subfolder": "",
+                    "type": "temp",
+                }
+            ]
+
+        return {"ui": ui_payload}
 
 
 
@@ -2826,8 +2857,23 @@ class VideoSaverNode:
         if not saved_ok:
             raise RuntimeError(f"[jvX-Video Saver] Failed to save video to: {full_path}")
 
+        if HAS_COMFY_UTILS and comfy is not None and hasattr(comfy.utils, "ProgressBar"):
+            try:
+                _pbar = comfy.utils.ProgressBar(1)
+                _pbar.update_absolute(1, 1)
+            except Exception:
+                pass
+
         return {
             "ui": {
+                "images": [
+                    {
+                        "filename": file_name,
+                        "subfolder": subfolder,
+                        "type": "output",
+                    }
+                ],
+                "animated": (True,),
                 "jvx_video_saver": [
                     {
                         "filename": file_name,
@@ -2841,7 +2887,7 @@ class VideoSaverNode:
                         "format": str(format),
                         "codec": str(codec),
                     }
-                ]
+                ],
             }
         }
 

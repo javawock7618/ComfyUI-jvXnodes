@@ -32,6 +32,44 @@ const COMPACT_SAVER_WIDGETS = [
     "chroma_subsampling",
 ];
 
+function ensureHideNativePreviewStyle() {
+    if (typeof document === "undefined") return;
+    if (document.getElementById("jvx-hide-native-preview-styles")) return;
+    const style = document.createElement("style");
+    style.id = "jvx-hide-native-preview-styles";
+    style.textContent = `
+        /* Hide Nodes 2.0 duplicate native image/video preview rendered after .lg-node-widgets */
+        .lg-node-widgets:has([data-jvx-hide-native-preview="1"]) ~ *:not([class*="resize"]):not([class*="handle"]):not([data-testid*="resize"]) {
+            display: none !important;
+        }
+        /* Hide any duplicate native preview widget rendered inside .lg-node-widgets after our custom DOM widget */
+        .lg-node-widget:has([data-jvx-hide-native-preview="1"]) ~ .lg-node-widget {
+            display: none !important;
+        }
+        /* Fallback selectors for Vue NodePreview containers */
+        :has(> .lg-node-widgets [data-jvx-hide-native-preview="1"]) > [class*="preview"]:not(.lg-node-widgets) {
+            display: none !important;
+        }
+    `;
+    document.head.appendChild(style);
+}
+
+function clearNodeCanvasOutput(node) {
+    if (!node) return;
+    try {
+        if (app && app.nodeOutputs) {
+            delete app.nodeOutputs[node.id];
+            delete app.nodeOutputs[String(node.id)];
+        }
+    } catch {}
+    try {
+        if (app && app.nodePreviewImages) {
+            delete app.nodePreviewImages[node.id];
+            delete app.nodePreviewImages[String(node.id)];
+        }
+    } catch {}
+}
+
 function hideCompactSaverWidget(node, name) {
     const w = hideWidget(node, name);
     if (!w) return null;
@@ -79,8 +117,18 @@ function normalizeState(raw) {
     };
 }
 
+function cleanseNullMetaProps(node) {
+    if (!node || !node.properties || typeof node.properties !== "object") return;
+    for (const k of ["aux_id", "cnr_id", "ver"]) {
+        if (node.properties[k] === null) {
+            delete node.properties[k];
+        }
+    }
+}
+
 function persistState(node, state) {
     node.properties = node.properties || {};
+    cleanseNullMetaProps(node);
     node.properties[PROP_KEY] = {
         ...state,
         size: [...state.size],
@@ -119,6 +167,8 @@ function installFlexibleDomWidgetSizing(domWidget, minHeight, minWidth = 260) {
 }
 
 function attachVideoSaverUI(node) {
+    ensureHideNativePreviewStyle();
+
     if (node && node.__jVideoSaverUI) {
         try {
             node.__jVideoSaverUI.refreshFromNode?.();
@@ -147,6 +197,7 @@ function attachVideoSaverUI(node) {
 
     const root = document.createElement("div");
     root.dataset.jvxDomRoot = "1";
+    root.dataset.jvxHideNativePreview = "1";
     root.style.cssText = `
         box-sizing: border-box;
         width: 100%;
@@ -684,8 +735,7 @@ function attachVideoSaverUI(node) {
         videoLoadFailed = true;
         videoEl.style.display = "none";
         placeholder.style.display = "block";
-        placeholder.textContent = `Saved: ${state.videoInfo.filename}
-Browser cannot preview this codec — click 🎬 to open in external player`;
+        placeholder.textContent = `Saved: ${state.videoInfo.filename}\nBrowser cannot preview this codec — click 🎬 to open in external player`;
         placeholder.style.whiteSpace = "pre-line";
         syncReadout();
     });
@@ -791,18 +841,46 @@ Browser cannot preview this codec — click 🎬 to open in external player`;
         return res;
     };
 
+    const stripDuplicateNativeVideoPreview = () => {
+        clearNodeCanvasOutput(node);
+        if (!Array.isArray(node.widgets)) return;
+        for (let i = node.widgets.length - 1; i >= 0; i--) {
+            const w = node.widgets[i];
+            if (!w || w.name === "jvx_video_saver_ui") continue;
+            const wName = String(w.name || "").toLowerCase();
+            if (wName === "videopreview" || wName === "audiopreview" || w.type === "video") {
+                try {
+                    w.onRemove?.();
+                    w.element?.remove?.();
+                } catch {}
+                node.widgets.splice(i, 1);
+            }
+        }
+    };
+
     const prevOnExecuted = node.onExecuted;
     node.onExecuted = function (message) {
-        const res = prevOnExecuted ? prevOnExecuted.apply(this, arguments) : undefined;
+        let forwardedMsg = message;
+        if (message && typeof message === "object" && (message.images || message.animated)) {
+            forwardedMsg = { ...message };
+            delete forwardedMsg.images;
+            delete forwardedMsg.animated;
+        }
+        const res = prevOnExecuted ? prevOnExecuted.call(this, forwardedMsg) : undefined;
+        stripDuplicateNativeVideoPreview();
         const item = message?.jvx_video_saver?.[0];
         if (item && item.filename) {
             loadSavedVideo(item, true);
         }
+        requestAnimationFrame(stripDuplicateNativeVideoPreview);
+        setTimeout(stripDuplicateNativeVideoPreview, 80);
         return res;
     };
 
     const refreshFromNode = (data = null) => {
+        cleanseNullMetaProps(node);
         hideAllNativeWidgets();
+        stripDuplicateNativeVideoPreview();
         const fallbackNodeSize = isSizePair(data?.size) ? [data.size[0], data.size[1]] : undefined;
         state = normalizeState({
             ...(fallbackNodeSize ? { size: fallbackNodeSize } : {}),
@@ -852,6 +930,7 @@ Browser cannot preview this codec — click 🎬 to open in external player`;
         if (root && !root.isConnected && domWidget) {
             domWidget.element = root;
         }
+        stripDuplicateNativeVideoPreview();
         sizing.syncNow(true);
         app.graph?.setDirtyCanvas(true, true);
     });
