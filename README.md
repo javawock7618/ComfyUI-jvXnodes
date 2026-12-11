@@ -20,7 +20,7 @@ All interactive nodes in this pack are built on a shared frontend foundation (`w
 
 ---
 
-## Included Nodes (13 Nodes)
+## Included Nodes (14 Nodes)
 
 ### Loaders (`jvX / Loaders`)
 
@@ -117,10 +117,23 @@ Receives `result_prompts` (list) from an LLM or downstream processor, pushes the
 ### Output (`jvX / Output`)
 
 #### 13. `jvX-Video Saver` (`jvX_VideoSaver`)
-Combines ComfyUI's native `Create Video` and `Save Video` into a single node.
+Combines ComfyUI's native `Create Video` and `Save Video` into a single node with GPU-accelerated encoding.
 * **Direct `IMAGE` + `AUDIO` Input:** Accepts `images`, optional `audio`, `fps`, and `filename_prefix` directly—no intermediate `Create Video` node required.
-* **Full Native Encoding Options:** Dynamically exposes ComfyUI's native `format` (container) and `codec` options alongside `bit_depth` (`auto` / `8` / `10`), `color_space` (`sRGB` / `HDR` / `HDR PQ`), and `chroma_subsampling` (`auto` / `444` / `422` / `420`).
-* **Metadata & Fallback:** Uses ComfyUI's native video saver with embedded workflow metadata when available, with automatic PyAV / ffmpeg / OpenCV fallback and inline preview.
+* **GPU Hardware-Accelerated Fast Path:** Automatically detects and prioritizes GPU hardware encoders (**NVENC / AMF / QSV / VideoToolbox / Media Foundation**) with 16-frame chunked streaming for fast, low-memory exports on long videos (sRGB 8-bit 4:2:0 MP4 / MKV / MOV), while preserving workflow metadata and AAC audio.
+* **Full Native Encoding Options & Fallback:** Dynamically exposes ComfyUI's native `format` (container) and `codec` options alongside `bit_depth` (`auto` / `8` / `10`), `color_space` (`sRGB` / `HDR` / `HDR PQ`), and `chroma_subsampling` (`auto` / `444` / `422` / `420`), automatically falling back to native `save_to` (for HDR / 10-bit / 4:4:4 / ProRes / VP9 / WebM / CPU) and PyAV / ffmpeg / OpenCV.
+* **Inline Preview & Quick Open:** Plays saved videos directly inside the node with one-click buttons to open in the OS external player or reveal the file in its folder.
+
+---
+
+### Video (`jvX / Video`)
+
+#### 14. `jvX-Video Studio` (`jvX_VideoStudio`)
+An interactive multi-layer non-linear video & audio timeline editor directly inside a ComfyUI node.
+* **Multi-Track Video/Image & Audio Timeline:** Freely arrange video and image clips across `V1` (Base) and dynamic `V2 / V3...` overlay tracks (`+ V-Layer`), alongside original video audio (`A0 Orig`) and custom BGM / SFX / voiceover layers (`A1 / A2...`, `+ Audio`) with real-time audio waveform rendering.
+* **Live Multi-Layer Canvas Compositor:** Real-time preview monitor supporting **14 blend modes** (`Normal`, `Multiply`, `Screen`, `Add`, `Overlay`, `Soft Light`, `Hard Light`, `Darken`, `Lighten`, `Color Dodge`, `Color Burn`, `Difference`, `Exclusion`, `Subtract`), plus per-clip opacity, scale, and X/Y positioning.
+* **Precision Editing & Frame-Accurate Snapping:** Magnetic edge snapping with hard non-overlapping collision, intentional gap support (rendered as black frames), per-video-clip filmstrip toggle (`🎞`), gray-out trim handles, `[In` / `Out]` / `↺Trim` buttons next to transport controls, and `Dur` numeric/drag Out-point trimming.
+* **Timeline Zoom & Keyboard Shortcuts:** Top-right timeline zoom bar (`−` / `Fit` / `+`), `Ctrl + Wheel` zoom, `Shift + Wheel` horizontal scroll, `Space` play/pause, and `←` / `→` frame stepping (`Shift` for ±5 frames).
+* **Outputs:** `images`, `audio`, `fps`.
 
 ---
 

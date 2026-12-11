@@ -414,6 +414,15 @@ def _register_routes():
             return web.FileResponse(target)
         return web.Response(status=404, text="Video not found")
 
+    _ALLOWED_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
+
+    @routes.get("/jvx_image_view")
+    async def jvx_image_view(request):
+        target = request.query.get("path", "").strip()
+        if target and os.path.isfile(target) and target.lower().endswith(_ALLOWED_IMAGE_EXTS):
+            return web.FileResponse(target)
+        return web.Response(status=404, text="Image not found")
+
     @routes.post("/jvx_video_chunk")
     async def jvx_video_chunk(request):
         form = await request.post()
@@ -1093,6 +1102,114 @@ def _list_input_audio_files() -> list[str]:
     return files
 
 
+_MEDIA_PEAKS_CACHE: dict[tuple[str, float, int], dict] = {}
+_MEDIA_PEAKS_CACHE_ORDER: list[tuple[str, float, int]] = []
+
+
+def _compute_media_audio_peaks(raw_path: str, bins: int = 240) -> dict:
+    """Extract lightweight downsampled audio peak envelope [0..1] for video or audio files."""
+    n_bins = max(32, min(1024, int(bins or 240)))
+    src_path = _resolve_audio_source_path(raw_path) or _resolve_video_source_path(raw_path)
+    if not src_path or not os.path.isfile(src_path):
+        return {"has_audio": False, "duration": 0.0, "peaks": []}
+
+    try:
+        mtime = float(os.path.getmtime(src_path))
+    except OSError:
+        mtime = 0.0
+
+    cache_key = (src_path, mtime, n_bins)
+    cached = _MEDIA_PEAKS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    result = {"has_audio": False, "duration": 0.0, "peaks": []}
+
+    # Fast path: PyAV streaming mono 8kHz downsample (fast & tiny RAM even on large MP4s)
+    if HAS_AV and av is not None:
+        container = None
+        try:
+            container = av.open(src_path)
+            if len(container.streams.audio) > 0:
+                stream = container.streams.audio[0]
+                stream.thread_type = "AUTO"
+                target_sr = 8000
+                resampler = av.AudioResampler(format="fltp", layout="mono", rate=target_sr)
+                chunks = []
+                for frame in container.decode(stream):
+                    for r_frame in resampler.resample(frame):
+                        arr = r_frame.to_ndarray()
+                        if arr.ndim == 2:
+                            arr = arr[0]
+                        if arr.size > 0:
+                            chunks.append(np.abs(arr.astype(np.float32, copy=False)))
+                if chunks:
+                    mono_abs = np.concatenate(chunks)
+                    total_samples = int(mono_abs.size)
+                    dur = float(total_samples) / float(target_sr)
+                    if total_samples > 0:
+                        edges = np.linspace(0, total_samples, n_bins + 1, dtype=np.int64)
+                        peaks = []
+                        for i in range(n_bins):
+                            s0 = int(edges[i])
+                            s1 = max(s0 + 1, int(edges[i + 1]))
+                            seg = mono_abs[s0:min(total_samples, s1)]
+                            val = float(np.max(seg)) if seg.size > 0 else 0.0
+                            if not math.isfinite(val):
+                                val = 0.0
+                            peaks.append(round(min(1.0, max(0.0, val)), 3))
+                        result = {
+                            "has_audio": True,
+                            "duration": round(dur, 4),
+                            "peaks": peaks,
+                        }
+        except Exception:
+            pass
+        finally:
+            if container is not None:
+                try:
+                    container.close()
+                except Exception:
+                    pass
+
+    # Fallback path: _load_audio_waveform for audio files if PyAV failed or unavailable
+    if not result["has_audio"]:
+        try:
+            wf, sr = _load_audio_waveform(src_path)
+            if isinstance(wf, torch.Tensor) and wf.numel() > 1 and wf.shape[-1] > 1:
+                t = wf.detach().to(torch.float32).cpu()
+                if t.ndim == 3:
+                    t = t[0]
+                mono_abs = torch.max(torch.abs(t), dim=0).values.numpy() if t.ndim == 2 else np.abs(t.numpy())
+                total_samples = int(mono_abs.size)
+                dur = float(total_samples) / float(max(1, int(sr or 44100)))
+                if total_samples > 0 and float(np.max(mono_abs)) > 0.0:
+                    edges = np.linspace(0, total_samples, n_bins + 1, dtype=np.int64)
+                    peaks = []
+                    for i in range(n_bins):
+                        s0 = int(edges[i])
+                        s1 = max(s0 + 1, int(edges[i + 1]))
+                        seg = mono_abs[s0:min(total_samples, s1)]
+                        val = float(np.max(seg)) if seg.size > 0 else 0.0
+                        if not math.isfinite(val):
+                            val = 0.0
+                        peaks.append(round(min(1.0, max(0.0, val)), 3))
+                    result = {
+                        "has_audio": True,
+                        "duration": round(dur, 4),
+                        "peaks": peaks,
+                    }
+        except Exception:
+            pass
+
+    _MEDIA_PEAKS_CACHE[cache_key] = result
+    _MEDIA_PEAKS_CACHE_ORDER.append(cache_key)
+    while len(_MEDIA_PEAKS_CACHE_ORDER) > 64:
+        old_k = _MEDIA_PEAKS_CACHE_ORDER.pop(0)
+        _MEDIA_PEAKS_CACHE.pop(old_k, None)
+    return result
+
+
 def _register_audio_routes():
     if not HAS_AIOHTTP or web is None or not HAS_SERVER or PromptServer is None:
         return
@@ -1106,6 +1223,19 @@ def _register_audio_routes():
     @routes.get("/jvx_audio_list")
     async def jvx_audio_list(request):
         return web.json_response({"files": _list_input_audio_files()})
+
+    @routes.get("/jvx_media_peaks")
+    async def jvx_media_peaks(request):
+        target = request.query.get("path", "").strip()
+        try:
+            bins = int(request.query.get("bins", "240"))
+        except ValueError:
+            bins = 240
+        if not target:
+            return web.json_response({"has_audio": False, "duration": 0.0, "peaks": []})
+        loop = asyncio.get_running_loop()
+        data = await loop.run_in_executor(None, _compute_media_audio_peaks, target, bins)
+        return web.json_response(data)
 
     _ALLOWED_AUDIO_EXTS = (".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".opus")
 
@@ -2645,6 +2775,373 @@ def _register_video_saver_routes():
 _register_video_saver_routes()
 
 
+
+_GPU_FFMPEG_EXE_CACHE: list = []  # [exe_or_None]
+_GPU_FFMPEG_ENCODERS_CACHE: dict[str, set[str]] = {}
+
+
+def _find_ffmpeg_executable() -> str | None:
+    import shutil
+
+    if _GPU_FFMPEG_EXE_CACHE:
+        return _GPU_FFMPEG_EXE_CACHE[0]
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        try:
+            import imageio_ffmpeg
+            exe = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            exe = None
+    _GPU_FFMPEG_EXE_CACHE.append(exe)
+    return exe
+
+
+def _get_ffmpeg_encoders(ffmpeg_exe: str) -> set[str]:
+    import re
+    import subprocess
+
+    cached = _GPU_FFMPEG_ENCODERS_CACHE.get(ffmpeg_exe)
+    if cached is not None:
+        return cached
+    found: set[str] = set()
+    try:
+        res = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-encoders"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+        )
+        if res.returncode == 0 and res.stdout:
+            for line in res.stdout.splitlines():
+                m = re.match(r"^\s*[A-Z\.]{6}\s+([a-zA-Z0-9_]+)\s+", line)
+                if m:
+                    found.add(m.group(1))
+    except Exception:
+        pass
+    _GPU_FFMPEG_ENCODERS_CACHE[ffmpeg_exe] = found
+    return found
+
+
+def _normalize_saver_codec_family(codec_name: str) -> str:
+    c = str(codec_name or "auto").strip().lower()
+    if c in ("auto", "h264", "avc", "x264", "libx264"):
+        return "h264"
+    if c in ("hevc", "h265", "x265", "libx265"):
+        return "hevc"
+    if c in ("av1", "libaom-av1", "libsvtav1"):
+        return "av1"
+    return c
+
+
+def _get_gpu_encoder_candidates(codec_family: str) -> list[str]:
+    if codec_family == "h264":
+        return ["h264_nvenc", "h264_amf", "h264_qsv", "h264_videotoolbox", "h264_mf"]
+    if codec_family == "hevc":
+        return ["hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_videotoolbox", "hevc_mf"]
+    if codec_family == "av1":
+        return ["av1_nvenc", "av1_amf", "av1_qsv"]
+    return []
+
+
+def _gpu_encoder_ffmpeg_args(encoder: str) -> list[str]:
+    if encoder.endswith("_nvenc"):
+        return ["-c:v", encoder, "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0", "-pix_fmt", "yuv420p"]
+    if encoder.endswith("_amf"):
+        return ["-c:v", encoder, "-quality", "balanced", "-rc", "cqp", "-qp_i", "19", "-qp_p", "19", "-pix_fmt", "yuv420p"]
+    if encoder.endswith("_qsv"):
+        return ["-c:v", encoder, "-preset", "fast", "-global_quality", "19", "-pix_fmt", "yuv420p"]
+    if encoder.endswith("_videotoolbox"):
+        return ["-c:v", encoder, "-q:v", "65", "-pix_fmt", "yuv420p"]
+    if encoder.endswith("_mf"):
+        return ["-c:v", encoder, "-rate_control", "quality", "-quality", "80", "-pix_fmt", "yuv420p"]
+    return ["-c:v", encoder, "-pix_fmt", "yuv420p"]
+
+
+def _gpu_encoder_pyav_options(encoder: str) -> dict[str, str]:
+    if encoder.endswith("_nvenc"):
+        return {"preset": "p4", "rc": "vbr", "cq": "19"}
+    if encoder.endswith("_amf"):
+        return {"quality": "balanced", "rc": "cqp", "qp_i": "19", "qp_p": "19"}
+    if encoder.endswith("_qsv"):
+        return {"preset": "fast", "global_quality": "19"}
+    if encoder.endswith("_mf"):
+        return {"rate_control": "quality", "quality": "80"}
+    return {}
+
+
+def _encode_video_gpu_ffmpeg(
+    frames_bhwc: torch.Tensor,
+    audio_np,
+    audio_sr: int,
+    fps: float,
+    out_path: str,
+    ext: str,
+    codec_family: str,
+    metadata: dict | None = None,
+    pbar=None,
+) -> tuple[bool, str]:
+    import subprocess
+    import threading
+
+    ffmpeg_exe = _find_ffmpeg_executable()
+    if not ffmpeg_exe:
+        return False, ""
+
+    available = _get_ffmpeg_encoders(ffmpeg_exe)
+    candidates = [enc for enc in _get_gpu_encoder_candidates(codec_family) if enc in available]
+    if not candidates:
+        return False, ""
+
+    frame_count, orig_h, orig_w, _ = frames_bhwc.shape
+    ew = orig_w - (orig_w % 2) if orig_w > 2 else max(2, orig_w)
+    eh = orig_h - (orig_h % 2) if orig_h > 2 else max(2, orig_h)
+
+    tmp_wav = None
+    tmp_meta = None
+    try:
+        if audio_np is not None and audio_np.shape[1] > 0:
+            tmp_wav = out_path + ".gpu_tmp.wav"
+            with open(tmp_wav, "wb") as wf:
+                wf.write(_build_wav_bytes(audio_np, audio_sr))
+
+        if isinstance(metadata, dict) and metadata:
+            try:
+                comment_json = json.dumps(metadata, ensure_ascii=False)
+                esc = (
+                    comment_json
+                    .replace("\\", "\\\\")
+                    .replace("=", "\\=")
+                    .replace(";", "\\;")
+                    .replace("#", "\\#")
+                    .replace("\n", "\\\n")
+                )
+                tmp_meta = out_path + ".gpu_tmp.ffmeta"
+                with open(tmp_meta, "w", encoding="utf-8") as mf:
+                    mf.write(";FFMETADATA1\n")
+                    mf.write(f"comment={esc}\n")
+            except Exception:
+                tmp_meta = None
+
+        chunk_size = 16
+        for encoder in candidates:
+            cmd = [
+                ffmpeg_exe,
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-f", "rawvideo",
+                "-vcodec", "rawvideo",
+                "-s", f"{ew}x{eh}",
+                "-pix_fmt", "rgb24",
+                "-r", f"{float(fps):.6f}",
+                "-i", "-",
+            ]
+            next_idx = 1
+            meta_input_idx = None
+            if tmp_wav is not None:
+                cmd.extend(["-i", tmp_wav])
+                next_idx += 1
+            if tmp_meta is not None:
+                cmd.extend(["-f", "ffmetadata", "-i", tmp_meta])
+                meta_input_idx = next_idx
+                next_idx += 1
+
+            cmd.extend(_gpu_encoder_ffmpeg_args(encoder))
+            if ext in ("mp4", "mov"):
+                cmd.extend(["-movflags", "+faststart"])
+            if tmp_wav is not None:
+                cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+            if meta_input_idx is not None:
+                cmd.extend(["-map_metadata", str(meta_input_idx)])
+            cmd.append(out_path)
+
+            proc = None
+            stderr_chunks: list[bytes] = []
+            try:
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+                def _drain_stderr(pipe):
+                    try:
+                        data = pipe.read()
+                        if data:
+                            stderr_chunks.append(data)
+                    except Exception:
+                        pass
+
+                t_err = threading.Thread(target=_drain_stderr, args=(proc.stderr,), daemon=True)
+                t_err.start()
+
+                assert proc.stdin is not None
+                for start_i in range(0, frame_count, chunk_size):
+                    end_i = min(frame_count, start_i + chunk_size)
+                    chunk = frames_bhwc[start_i:end_i, :eh, :ew, :3]
+                    if chunk.dtype != torch.uint8:
+                        chunk_u8 = (torch.clamp(chunk.to(torch.float32), 0.0, 1.0) * 255.0).round().to(torch.uint8)
+                    else:
+                        chunk_u8 = chunk
+                    raw_bytes = np.ascontiguousarray(chunk_u8.cpu().numpy()).tobytes()
+                    proc.stdin.write(raw_bytes)
+                    if pbar is not None:
+                        try:
+                            pbar.update_absolute(end_i, frame_count)
+                        except Exception:
+                            pass
+
+                proc.stdin.close()
+                proc.wait(timeout=300)
+                t_err.join(timeout=5)
+                if proc.returncode == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+                    return True, f"{encoder} / ffmpeg"
+            except Exception:
+                if proc is not None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            try:
+                if os.path.isfile(out_path):
+                    os.remove(out_path)
+            except Exception:
+                pass
+    finally:
+        for tmp_p in (tmp_wav, tmp_meta):
+            if tmp_p and os.path.isfile(tmp_p):
+                try:
+                    os.remove(tmp_p)
+                except Exception:
+                    pass
+
+    return False, ""
+
+
+def _encode_video_gpu_pyav(
+    frames_bhwc: torch.Tensor,
+    audio_np,
+    audio_sr: int,
+    fps: float,
+    out_path: str,
+    ext: str,
+    codec_family: str,
+    metadata: dict | None = None,
+    pbar=None,
+) -> tuple[bool, str]:
+    if not HAS_AV or av is None:
+        return False, ""
+    from fractions import Fraction
+
+    av_codecs = getattr(av, "codecs_available", set()) or set()
+    candidates = [enc for enc in _get_gpu_encoder_candidates(codec_family) if enc in av_codecs]
+    if not candidates:
+        return False, ""
+
+    frame_count, orig_h, orig_w, _ = frames_bhwc.shape
+    ew = orig_w - (orig_w % 2) if orig_w > 2 else max(2, orig_w)
+    eh = orig_h - (orig_h % 2) if orig_h > 2 else max(2, orig_h)
+    rate_frac = Fraction(float(fps)).limit_denominator(10000)
+    fmt_name = "matroska" if ext == "mkv" else ("mov" if ext == "mov" else "mp4")
+    chunk_size = 16
+
+    for encoder in candidates:
+        container = None
+        try:
+            open_opts = {"movflags": "faststart"} if fmt_name in ("mp4", "mov") else {}
+            try:
+                container = av.open(out_path, mode="w", format=fmt_name, options=open_opts)
+            except TypeError:
+                container = av.open(out_path, mode="w", format=fmt_name)
+
+            if isinstance(metadata, dict) and metadata:
+                try:
+                    container.metadata["comment"] = json.dumps(metadata, ensure_ascii=False)
+                except Exception:
+                    pass
+
+            v_stream = container.add_stream(encoder, rate=rate_frac)
+            v_stream.width = int(ew)
+            v_stream.height = int(eh)
+            v_stream.pix_fmt = "yuv420p"
+            opts = _gpu_encoder_pyav_options(encoder)
+            if opts:
+                v_stream.options = opts
+
+            a_stream = None
+            resampler = None
+            target_sr = int(audio_sr)
+            if audio_np is not None and audio_np.shape[1] > 0:
+                ch = int(audio_np.shape[0])
+                layout = "mono" if ch == 1 else "stereo"
+                try:
+                    a_stream = container.add_stream("aac", rate=target_sr)
+                except Exception:
+                    target_sr = 44100
+                    a_stream = container.add_stream("aac", rate=target_sr)
+                try:
+                    a_stream.layout = layout
+                except Exception:
+                    pass
+                resampler = av.AudioResampler(format="fltp", layout=layout, rate=target_sr)
+
+            for start_i in range(0, frame_count, chunk_size):
+                end_i = min(frame_count, start_i + chunk_size)
+                chunk = frames_bhwc[start_i:end_i, :eh, :ew, :3]
+                if chunk.dtype != torch.uint8:
+                    chunk_u8 = (torch.clamp(chunk.to(torch.float32), 0.0, 1.0) * 255.0).round().to(torch.uint8)
+                else:
+                    chunk_u8 = chunk
+                chunk_np = np.ascontiguousarray(chunk_u8.cpu().numpy())
+                for j in range(chunk_np.shape[0]):
+                    vf = av.VideoFrame.from_ndarray(chunk_np[j], format="rgb24")
+                    for pkt in v_stream.encode(vf):
+                        container.mux(pkt)
+                if pbar is not None:
+                    try:
+                        pbar.update_absolute(end_i, frame_count)
+                    except Exception:
+                        pass
+
+            for pkt in v_stream.encode(None):
+                container.mux(pkt)
+
+            if a_stream is not None and resampler is not None and audio_np is not None:
+                ch = int(audio_np.shape[0])
+                layout = "mono" if ch == 1 else "stereo"
+                total_samples = int(audio_np.shape[1])
+                a_chunk = max(1024, int(audio_sr // 4))
+                pts_cursor = 0
+                for s_i in range(0, total_samples, a_chunk):
+                    seg = np.ascontiguousarray(audio_np[:, s_i : s_i + a_chunk], dtype=np.float32)
+                    af = av.AudioFrame.from_ndarray(seg, format="fltp", layout=layout)
+                    af.sample_rate = int(audio_sr)
+                    af.pts = pts_cursor
+                    pts_cursor += int(seg.shape[1])
+                    for r_af in resampler.resample(af):
+                        for pkt in a_stream.encode(r_af):
+                            container.mux(pkt)
+                for r_af in resampler.resample(None):
+                    for pkt in a_stream.encode(r_af):
+                        container.mux(pkt)
+                for pkt in a_stream.encode(None):
+                    container.mux(pkt)
+
+            container.close()
+            container = None
+            if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+                return True, f"{encoder} / PyAV"
+        except Exception:
+            if container is not None:
+                try:
+                    container.close()
+                except Exception:
+                    pass
+            try:
+                if os.path.isfile(out_path):
+                    os.remove(out_path)
+            except Exception:
+                pass
+
+    return False, ""
+
 class VideoSaverNode:
     CATEGORY = "jvX / Output"
     FUNCTION = "save_video"
@@ -2765,79 +3262,113 @@ class VideoSaverNode:
             if meta_dict:
                 saved_metadata = meta_dict
 
+        import time as _time
+
+        t_save_start = _time.perf_counter()
         saved_ok = False
-
-        # 1. Try ComfyUI native VideoFromComponents + save_to (supports all native containers/codecs/bit_depth/color_space/chroma_subsampling/metadata)
-        try:
+        used_encoder_label = ""
+        pbar = None
+        if HAS_COMFY_UTILS and comfy is not None and hasattr(comfy.utils, "ProgressBar"):
             try:
-                from comfy_api.latest import InputImpl, Types
-                VideoFromComponents = InputImpl.VideoFromComponents
-                VideoComponents = Types.VideoComponents
-                VideoContainer = Types.VideoContainer
-                VideoCodec = Types.VideoCodec
+                pbar = comfy.utils.ProgressBar(int(frame_count))
             except Exception:
-                from comfy_api.input_impl import VideoFromComponents
-                from comfy_api.util import VideoComponents, VideoContainer, VideoCodec
+                pbar = None
 
-            audio_payload = None
-            if has_audio:
-                clean_wf = torch.nan_to_num(audio["waveform"].to(torch.float32), nan=0.0, posinf=1.0, neginf=-1.0)
-                audio_payload = {
-                    "waveform": torch.clamp(clean_wf, -1.0, 1.0),
-                    "sample_rate": int(audio.get("sample_rate") or 44100),
-                }
+        # 0. GPU hardware-accelerated fast path (NVENC / AMF / QSV / VideoToolbox / MF) with chunked streaming
+        codec_family = _normalize_saver_codec_family(codec)
+        gpu_eligible = (
+            cs_val == "sRGB"
+            and bd_int in (None, 8)
+            and sub_opt in (None, "420")
+            and ext in ("mp4", "mkv", "mov")
+            and codec_family in ("h264", "hevc", "av1")
+            and int(orig_w) >= 64
+            and int(orig_h) >= 64
+        )
+        if gpu_eligible:
+            audio_np, audio_sr = _extract_audio_numpy(audio) if has_audio else (None, 44100)
+            saved_ok, used_encoder_label = _encode_video_gpu_ffmpeg(
+                frames, audio_np, audio_sr, safe_fps, full_path, ext, codec_family, metadata=saved_metadata, pbar=pbar
+            )
+            if not saved_ok:
+                saved_ok, used_encoder_label = _encode_video_gpu_pyav(
+                    frames, audio_np, audio_sr, safe_fps, full_path, ext, codec_family, metadata=saved_metadata, pbar=pbar
+                )
+            if saved_ok:
+                elapsed = _time.perf_counter() - t_save_start
+                print(f"[jvX-Video Saver] Saved {int(frame_count)} frames via GPU ({used_encoder_label}) in {elapsed:.2f}s")
 
-            comp_kwargs = {
-                "images": frames.to(torch.float32),
-                "audio": audio_payload,
-                "frame_rate": Fraction(safe_fps).limit_denominator(10000),
-            }
-            comp_params = set(inspect.signature(VideoComponents).parameters.keys())
-            if "bit_depth" in comp_params and bd_int is not None:
-                comp_kwargs["bit_depth"] = bd_int
-            if "color_space" in comp_params and cs_val != "sRGB":
-                comp_kwargs["color_space"] = cs_val
-            if "chroma_subsampling" in comp_params and sub_opt is not None:
-                comp_kwargs["chroma_subsampling"] = sub_opt
-
-            comp = VideoComponents(**comp_kwargs)
-
-            vfc_kwargs = {}
-            vfc_params = set(inspect.signature(VideoFromComponents).parameters.keys())
-            if "bit_depth" in vfc_params and bd_int is not None:
-                vfc_kwargs["bit_depth"] = bd_int
-            if "color_space" in vfc_params:
-                vfc_kwargs["color_space"] = cs_val
-            if "chroma_subsampling" in vfc_params and sub_opt is not None:
-                vfc_kwargs["chroma_subsampling"] = sub_opt
-            vid = VideoFromComponents(comp, **vfc_kwargs)
-
-            fmt_enum = VideoContainer(format) if format != "auto" else VideoContainer.AUTO
-            codec_enum = VideoCodec(codec) if codec != "auto" else VideoCodec.AUTO
-
-            save_kwargs = {
-                "format": fmt_enum,
-                "codec": codec_enum,
-                "metadata": saved_metadata,
-            }
-            save_params = set(inspect.signature(vid.save_to).parameters.keys())
-            if "bit_depth" in save_params and bd_int is not None:
-                save_kwargs["bit_depth"] = bd_int
-            if "color_space" in save_params and cs_val != "sRGB":
-                save_kwargs["color_space"] = cs_val
-            if "chroma_subsampling" in save_params and sub_opt is not None:
-                save_kwargs["chroma_subsampling"] = sub_opt
-
+        # 1. Try ComfyUI native VideoFromComponents + save_to (HDR / 10-bit / 4:4:4 / ProRes / VP9 / WebM / CPU fallback)
+        if not saved_ok:
             try:
-                vid.save_to(full_path, **save_kwargs)
-            except TypeError:
-                # Retry with minimal native signature while preserving metadata
-                vid.save_to(full_path, format=fmt_enum, codec=codec_enum, metadata=saved_metadata)
-            saved_ok = os.path.isfile(full_path) and os.path.getsize(full_path) > 0
-        except Exception as e:
-            print(f"[jvX-Video Saver] Native save_to fallback triggered: {e}")
-            saved_ok = False
+                try:
+                    from comfy_api.latest import InputImpl, Types
+                    VideoFromComponents = InputImpl.VideoFromComponents
+                    VideoComponents = Types.VideoComponents
+                    VideoContainer = Types.VideoContainer
+                    VideoCodec = Types.VideoCodec
+                except Exception:
+                    from comfy_api.input_impl import VideoFromComponents
+                    from comfy_api.util import VideoComponents, VideoContainer, VideoCodec
 
+                audio_payload = None
+                if has_audio:
+                    clean_wf = torch.nan_to_num(audio["waveform"].to(torch.float32), nan=0.0, posinf=1.0, neginf=-1.0)
+                    audio_payload = {
+                        "waveform": torch.clamp(clean_wf, -1.0, 1.0),
+                        "sample_rate": int(audio.get("sample_rate") or 44100),
+                    }
+
+                comp_kwargs = {
+                    "images": frames.to(torch.float32),
+                    "audio": audio_payload,
+                    "frame_rate": Fraction(safe_fps).limit_denominator(10000),
+                }
+                comp_params = set(inspect.signature(VideoComponents).parameters.keys())
+                if "bit_depth" in comp_params and bd_int is not None:
+                    comp_kwargs["bit_depth"] = bd_int
+                if "color_space" in comp_params and cs_val != "sRGB":
+                    comp_kwargs["color_space"] = cs_val
+                if "chroma_subsampling" in comp_params and sub_opt is not None:
+                    comp_kwargs["chroma_subsampling"] = sub_opt
+
+                comp = VideoComponents(**comp_kwargs)
+
+                vfc_kwargs = {}
+                vfc_params = set(inspect.signature(VideoFromComponents).parameters.keys())
+                if "bit_depth" in vfc_params and bd_int is not None:
+                    vfc_kwargs["bit_depth"] = bd_int
+                if "color_space" in vfc_params:
+                    vfc_kwargs["color_space"] = cs_val
+                if "chroma_subsampling" in vfc_params and sub_opt is not None:
+                    vfc_kwargs["chroma_subsampling"] = sub_opt
+                vid = VideoFromComponents(comp, **vfc_kwargs)
+
+                fmt_enum = VideoContainer(format) if format != "auto" else VideoContainer.AUTO
+                codec_enum = VideoCodec(codec) if codec != "auto" else VideoCodec.AUTO
+
+                save_kwargs = {
+                    "format": fmt_enum,
+                    "codec": codec_enum,
+                    "metadata": saved_metadata,
+                }
+                save_params = set(inspect.signature(vid.save_to).parameters.keys())
+                if "bit_depth" in save_params and bd_int is not None:
+                    save_kwargs["bit_depth"] = bd_int
+                if "color_space" in save_params and cs_val != "sRGB":
+                    save_kwargs["color_space"] = cs_val
+                if "chroma_subsampling" in save_params and sub_opt is not None:
+                    save_kwargs["chroma_subsampling"] = sub_opt
+
+                try:
+                    vid.save_to(full_path, **save_kwargs)
+                except TypeError:
+                    # Retry with minimal native signature while preserving metadata
+                    vid.save_to(full_path, format=fmt_enum, codec=codec_enum, metadata=saved_metadata)
+                saved_ok = os.path.isfile(full_path) and os.path.getsize(full_path) > 0
+            except Exception as e:
+                print(f"[jvX-Video Saver] Native save_to fallback triggered: {e}")
+                saved_ok = False
         # 2. Fallback to PyAV / ffmpeg / OpenCV encoder (MP4/H.264) with workflow metadata embedded
         if not saved_ok:
             rgb_frames = frames[..., :3] if frames.shape[-1] > 3 else frames
@@ -2857,10 +3388,9 @@ class VideoSaverNode:
         if not saved_ok:
             raise RuntimeError(f"[jvX-Video Saver] Failed to save video to: {full_path}")
 
-        if HAS_COMFY_UTILS and comfy is not None and hasattr(comfy.utils, "ProgressBar"):
+        if pbar is not None:
             try:
-                _pbar = comfy.utils.ProgressBar(1)
-                _pbar.update_absolute(1, 1)
+                pbar.update_absolute(int(frame_count), int(frame_count))
             except Exception:
                 pass
 
@@ -2892,6 +3422,643 @@ class VideoSaverNode:
         }
 
 
+
+
+def _resample_and_stereo_audio(wf_bcs: torch.Tensor, src_sr: int, target_sr: int) -> torch.Tensor:
+    """Normalize [B, C, S] or [C, S] waveform to [2, S_out] float32 at target_sr."""
+    if not isinstance(wf_bcs, torch.Tensor) or wf_bcs.numel() == 0:
+        return torch.zeros((2, 0), dtype=torch.float32)
+    t = torch.nan_to_num(wf_bcs.detach().to(torch.float32).cpu(), nan=0.0, posinf=1.0, neginf=-1.0)
+    if t.ndim == 3:
+        t = t[0]
+    elif t.ndim == 1:
+        t = t.unsqueeze(0)
+    if t.ndim != 2 or t.shape[1] <= 0:
+        return torch.zeros((2, 0), dtype=torch.float32)
+
+    ch = int(t.shape[0])
+    if ch == 1:
+        t = t.repeat(2, 1)
+    elif ch > 2:
+        t = t[:2, :]
+
+    s_in = max(1, int(src_sr or target_sr))
+    s_out = max(1, int(target_sr))
+    if s_in != s_out and t.shape[1] > 1:
+        new_len = max(1, int(round(t.shape[1] * (float(s_out) / float(s_in)))))
+        t = torch.nn.functional.interpolate(t.unsqueeze(0), size=new_len, mode="linear", align_corners=False).squeeze(0)
+
+    return t.contiguous()
+
+
+def _load_image_rgba_tensor(full_path: str) -> torch.Tensor | None:
+    if not full_path or not os.path.isfile(full_path):
+        return None
+    try:
+        with Image.open(full_path) as im:
+            im = ImageOps.exif_transpose(im).convert("RGBA")
+            arr = np.asarray(im, dtype=np.float32) * (1.0 / 255.0)
+            return torch.from_numpy(arr).unsqueeze(0).contiguous()
+    except Exception:
+        return None
+
+
+def _scale_bhwc_any_channels(frames_bhwc: torch.Tensor, width: int, height: int, resample: str, crop: str = "disabled") -> torch.Tensor:
+    """Scale [B, H, W, 3] or [B, H, W, 4] preserving alpha channel cleanly."""
+    c = int(frames_bhwc.shape[-1])
+    if c <= 3:
+        return _comfy_scale_bhwc(frames_bhwc[..., :3], width, height, resample, crop=crop)
+    rgb = _comfy_scale_bhwc(frames_bhwc[..., :3], width, height, resample, crop=crop)
+    alpha_3 = frames_bhwc[..., 3:4].repeat(1, 1, 1, 3)
+    alpha_scaled = _comfy_scale_bhwc(alpha_3, width, height, "bilinear", crop=crop)[..., :1]
+    return torch.cat([rgb, torch.clamp(alpha_scaled, 0.0, 1.0)], dim=-1).contiguous()
+
+
+def _apply_media_size_method_rgba(
+    frames_bhwc: torch.Tensor,
+    target_w: int,
+    target_h: int,
+    method: str,
+    resample: str,
+) -> torch.Tensor:
+    """Fit RGB or RGBA frames to (target_w, target_h). Pad mode emits transparent alpha outside content."""
+    tw = max(1, int(target_w))
+    th = max(1, int(target_h))
+    _, cur_h, cur_w, c = frames_bhwc.shape
+    mode = (method or "crop").lower()
+
+    if cur_w == tw and cur_h == th:
+        return frames_bhwc
+
+    if mode in ("resize", "stretch"):
+        return _scale_bhwc_any_channels(frames_bhwc, tw, th, resample, crop="disabled")
+
+    if mode == "pad":
+        scale = min(tw / max(1, cur_w), th / max(1, cur_h))
+        nw = max(1, int(round(cur_w * scale)))
+        nh = max(1, int(round(cur_h * scale)))
+        resized = _scale_bhwc_any_channels(frames_bhwc, nw, nh, resample, crop="disabled")
+        # Always produce 4-channel RGBA in pad mode so transparent padding lets lower layers show through
+        canvas = torch.zeros((resized.shape[0], th, tw, 4), dtype=torch.float32, device=resized.device)
+        ox = (tw - nw) // 2
+        oy = (th - nh) // 2
+        canvas[:, oy : oy + nh, ox : ox + nw, :3] = resized[:, :nh, :nw, :3]
+        if resized.shape[-1] == 4:
+            canvas[:, oy : oy + nh, ox : ox + nw, 3:4] = resized[:, :nh, :nw, 3:4]
+        else:
+            canvas[:, oy : oy + nh, ox : ox + nw, 3:4] = 1.0
+        return canvas
+
+    return _scale_bhwc_any_channels(frames_bhwc, tw, th, resample, crop="center")
+
+
+_STUDIO_BLEND_MODES = {
+    "normal",
+    "multiply",
+    "screen",
+    "add",
+    "overlay",
+    "soft_light",
+    "hard_light",
+    "darken",
+    "lighten",
+    "color_dodge",
+    "color_burn",
+    "difference",
+    "exclusion",
+    "subtract",
+}
+
+
+def _apply_blend_rgb(dst: torch.Tensor, src: torch.Tensor, alpha, blend_mode: str) -> torch.Tensor:
+    """Blend src [..., 3] over dst [..., 3] with scalar or [..., 1] alpha using standard blend_mode."""
+    mode = str(blend_mode or "normal").strip().lower()
+    if mode not in _STUDIO_BLEND_MODES:
+        mode = "normal"
+
+    if mode == "add":
+        return torch.clamp(dst + src * alpha, 0.0, 1.0)
+    if mode == "subtract":
+        return torch.clamp(dst - src * alpha, 0.0, 1.0)
+
+    if mode == "normal":
+        blended = src
+    elif mode == "multiply":
+        blended = dst * src
+    elif mode == "screen":
+        blended = 1.0 - (1.0 - dst) * (1.0 - src)
+    elif mode == "overlay":
+        blended = torch.where(
+            dst < 0.5,
+            2.0 * dst * src,
+            1.0 - 2.0 * (1.0 - dst) * (1.0 - src),
+        )
+    elif mode == "hard_light":
+        blended = torch.where(
+            src < 0.5,
+            2.0 * dst * src,
+            1.0 - 2.0 * (1.0 - dst) * (1.0 - src),
+        )
+    elif mode == "soft_light":
+        # W3C Compositing & Blending Level 1 formula (matches HTML5 Canvas soft-light)
+        d_b = torch.where(
+            dst <= 0.25,
+            ((16.0 * dst - 12.0) * dst + 4.0) * dst,
+            torch.sqrt(torch.clamp(dst, min=0.0)),
+        )
+        blended = torch.where(
+            src <= 0.5,
+            dst - (1.0 - 2.0 * src) * dst * (1.0 - dst),
+            dst + (2.0 * src - 1.0) * (d_b - dst),
+        )
+    elif mode == "darken":
+        blended = torch.minimum(dst, src)
+    elif mode == "lighten":
+        blended = torch.maximum(dst, src)
+    elif mode == "color_dodge":
+        denom = torch.clamp(1.0 - src, min=1e-6)
+        dodged = torch.clamp(dst / denom, 0.0, 1.0)
+        blended = torch.where(dst <= 0.0, torch.zeros_like(dst), torch.where(src >= 1.0, torch.ones_like(dst), dodged))
+    elif mode == "color_burn":
+        denom = torch.clamp(src, min=1e-6)
+        burned = 1.0 - torch.clamp((1.0 - dst) / denom, 0.0, 1.0)
+        blended = torch.where(dst >= 1.0, torch.ones_like(dst), torch.where(src <= 0.0, torch.zeros_like(dst), burned))
+    elif mode == "difference":
+        blended = torch.abs(dst - src)
+    elif mode == "exclusion":
+        blended = dst + src - 2.0 * dst * src
+    else:
+        blended = src
+
+    return torch.clamp(dst * (1.0 - alpha) + blended * alpha, 0.0, 1.0)
+
+
+def _composite_clip_onto_canvas(
+    canvas_thw3: torch.Tensor,
+    frames_nhwc: torch.Tensor,
+    dst_start: int,
+    dst_end: int,
+    opacity: float = 1.0,
+    scale: float = 1.0,
+    pos_x: float = 0.0,
+    pos_y: float = 0.0,
+    resample: str = "lanczos",
+    blend_mode: str = "normal",
+) -> None:
+    """Alpha-composite [N, H, W, 3|4] frames onto canvas_thw3[dst_start:dst_end] in-place."""
+    actual_count = int(dst_end - dst_start)
+    if actual_count <= 0 or frames_nhwc is None or frames_nhwc.numel() == 0:
+        return
+
+    op = max(0.0, min(1.0, float(opacity)))
+    if op <= 1e-5:
+        return
+
+    mode = str(blend_mode or "normal").strip().lower()
+    if mode not in _STUDIO_BLEND_MODES:
+        mode = "normal"
+
+    _, out_h, out_w, _ = canvas_thw3.shape
+    src = frames_nhwc
+    n_src = int(src.shape[0])
+    if n_src > 1:
+        if n_src < actual_count:
+            pad_tail = src[-1:].repeat(actual_count - n_src, 1, 1, 1)
+            src = torch.cat([src, pad_tail], dim=0)
+        elif n_src > actual_count:
+            src = src[:actual_count]
+
+    sc = max(0.05, min(4.0, float(scale)))
+    px = max(-2.0, min(2.0, float(pos_x)))
+    py = max(-2.0, min(2.0, float(pos_y)))
+
+    if abs(sc - 1.0) < 1e-4 and abs(px) < 1e-4 and abs(py) < 1e-4:
+        c = int(src.shape[-1])
+        if mode == "normal" and c == 3 and op >= 0.9999:
+            canvas_thw3[dst_start:dst_end] = src
+            return
+        rgb = src[..., :3]
+        alpha = (src[..., 3:4] * op) if c == 4 else op
+        dst_slice = canvas_thw3[dst_start:dst_end]
+        canvas_thw3[dst_start:dst_end] = _apply_blend_rgb(dst_slice, rgb, alpha, mode)
+        return
+
+    sw = max(1, int(round(out_w * sc)))
+    sh = max(1, int(round(out_h * sc)))
+    scaled = _scale_bhwc_any_channels(src, sw, sh, resample, crop="disabled")
+
+    left = int(round((out_w - sw) * 0.5 + px * out_w))
+    top = int(round((out_h - sh) * 0.5 + py * out_h))
+
+    dst_x0 = max(0, left)
+    dst_y0 = max(0, top)
+    dst_x1 = min(out_w, left + sw)
+    dst_y1 = min(out_h, top + sh)
+    if dst_x1 <= dst_x0 or dst_y1 <= dst_y0:
+        return
+
+    src_x0 = dst_x0 - left
+    src_y0 = dst_y0 - top
+    src_x1 = src_x0 + (dst_x1 - dst_x0)
+    src_y1 = src_y0 + (dst_y1 - dst_y0)
+
+    patch = scaled[:, src_y0:src_y1, src_x0:src_x1, :]
+    c = int(patch.shape[-1])
+    rgb = patch[..., :3]
+    alpha = (patch[..., 3:4] * op) if c == 4 else op
+    dst_slice = canvas_thw3[dst_start:dst_end, dst_y0:dst_y1, dst_x0:dst_x1, :]
+    canvas_thw3[dst_start:dst_end, dst_y0:dst_y1, dst_x0:dst_x1, :] = _apply_blend_rgb(dst_slice, rgb, alpha, mode)
+
+
+def _decode_video_clip_frames(src_path: str, trim_s: float, trim_e: float, target_fps: float) -> tuple[torch.Tensor | None, float, float]:
+    """Decode trimmed frames from src_path resampled to target_fps.
+    Returns (frames_bhwc, clip_duration_sec, full_native_duration_sec).
+    """
+    ts = max(0.0, min(0.995, float(trim_s)))
+    te = max(ts + 0.005, min(1.0, float(trim_e)))
+
+    if HAS_CV2 and cv2 is not None:
+        cap = cv2.VideoCapture(src_path)
+        if cap.isOpened():
+            try:
+                native_fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+                if native_fps <= 0.0:
+                    native_fps = 24.0
+                total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                full_duration = (total_frames / native_fps) if total_frames > 0 else 0.0
+
+                start_sec = ts * full_duration
+                end_sec = te * full_duration if full_duration > 0 else start_sec
+
+                f_start = int(round(start_sec * native_fps))
+                f_end = max(f_start + 1, int(round(end_sec * native_fps)))
+                if total_frames > 0:
+                    f_start = max(0, min(total_frames - 1, f_start))
+                    f_end = max(f_start + 1, min(total_frames, f_end))
+
+                span_frames = max(1, f_end - f_start)
+                span_seconds = span_frames / native_fps
+                out_count = max(1, int(round(span_seconds * target_fps)))
+
+                sample_indices = [
+                    min(f_end - 1, f_start + int(round((idx / max(1, out_count)) * span_frames)))
+                    for idx in range(out_count)
+                ]
+
+                if f_start > 0:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, f_start)
+                next_read_pos = f_start
+                last_decoded_idx = -1
+                last_rgb = None
+                collected = []
+
+                for target_idx in sample_indices:
+                    if target_idx == last_decoded_idx and last_rgb is not None:
+                        collected.append(last_rgb.copy())
+                        continue
+
+                    skip = target_idx - next_read_pos
+                    if skip < 0 or skip > 16:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, target_idx)
+                        next_read_pos = target_idx
+                    elif skip > 0:
+                        for _ in range(skip):
+                            if not cap.grab():
+                                break
+                            next_read_pos += 1
+
+                    ok, bgr = cap.read()
+                    next_read_pos += 1
+                    if not ok or bgr is None:
+                        if last_rgb is not None:
+                            collected.append(last_rgb.copy())
+                        continue
+                    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
+                    last_decoded_idx = target_idx
+                    last_rgb = rgb
+                    collected.append(rgb)
+
+                if collected:
+                    tensor = torch.from_numpy(np.stack(collected, axis=0))
+                    clip_dur = float(tensor.shape[0]) / float(target_fps)
+                    return tensor, clip_dur, (full_duration if full_duration > 0 else clip_dur / max(0.005, te - ts))
+            finally:
+                cap.release()
+
+    if HAS_AV and av is not None:
+        container = None
+        try:
+            container = av.open(src_path)
+            if len(container.streams.video) > 0:
+                vstream = container.streams.video[0]
+                vstream.thread_type = "AUTO"
+                rate = float(vstream.average_rate) if vstream.average_rate else 24.0
+                if rate <= 0.0:
+                    rate = 24.0
+                raw_rgb = []
+                for frame in container.decode(vstream):
+                    raw_rgb.append(frame.to_ndarray(format="rgb24").astype(np.float32) * (1.0 / 255.0))
+                if raw_rgb:
+                    total_f = len(raw_rgb)
+                    full_dur = total_f / rate
+                    f_s = max(0, min(total_f - 1, int(round(ts * total_f))))
+                    f_e = max(f_s + 1, min(total_f, int(round(te * total_f))))
+                    span_f = max(1, f_e - f_s)
+                    span_sec = span_f / rate
+                    out_count = max(1, int(round(span_sec * target_fps)))
+                    sampled = [
+                        raw_rgb[min(f_e - 1, f_s + int(round((idx / max(1, out_count)) * span_f)))]
+                        for idx in range(out_count)
+                    ]
+                    tensor = torch.from_numpy(np.stack(sampled, axis=0))
+                    return tensor, float(tensor.shape[0]) / float(target_fps), full_dur
+        except Exception:
+            pass
+        finally:
+            if container is not None:
+                try:
+                    container.close()
+                except Exception:
+                    pass
+
+    return None, 0.0, 0.0
+
+
+class VideoStudioNode:
+    CATEGORY = "jvX / Video"
+    FUNCTION = "render_timeline"
+    RETURN_TYPES = ("IMAGE", "AUDIO", "FLOAT")
+    RETURN_NAMES = ("images", "audio", "fps")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "width": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 8}),
+                "height": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 8}),
+                "method": (VIDEO_TRANSFORM_METHODS, {"default": "crop"}),
+                "resample": (UPSCALE_METHODS, {"default": "lanczos"}),
+                "multiple": ("INT", {"default": 32, "min": 1, "max": 4096, "step": 1}),
+                "fps": ("FLOAT", {"default": 24.0, "min": 1.0, "max": 120.0, "step": 0.5}),
+                "studio_state": ("STRING", {"default": "{}", "multiline": False}),
+            },
+        }
+
+    @classmethod
+    def IS_CHANGED(
+        cls,
+        width=0,
+        height=0,
+        method="crop",
+        resample="lanczos",
+        multiple=32,
+        fps=24.0,
+        studio_state="{}",
+        **kwargs,
+    ):
+        return f"{width}|{height}|{method}|{resample}|{multiple}|{fps}|{studio_state}"
+
+    def render_timeline(
+        self,
+        width: int = 0,
+        height: int = 0,
+        method: str = "crop",
+        resample: str = "lanczos",
+        multiple: int = 32,
+        fps: float = 24.0,
+        studio_state: str = "{}",
+        **kwargs,
+    ):
+        try:
+            state = json.loads(studio_state) if studio_state else {}
+        except Exception:
+            state = {}
+
+        target_fps = max(1.0, min(120.0, float(fps or 24.0)))
+        target_sr = 44100
+        mult = max(1, int(multiple or 32))
+
+        raw_tracks = state.get("videoTracks") if isinstance(state, dict) else []
+        if not isinstance(raw_tracks, list) or len(raw_tracks) == 0:
+            raw_tracks = [{"id": "v1", "name": "V1", "visible": True, "muted": False}]
+
+        raw_clips = state.get("clips") if isinstance(state, dict) else []
+        if not isinstance(raw_clips, list):
+            raw_clips = []
+
+        orig_audio_enabled = bool(state.get("origAudioEnabled", True)) if isinstance(state, dict) else True
+        orig_audio_gain = max(0.0, min(3.0, float(state.get("origAudioGain", 1.0)))) if isinstance(state, dict) else 1.0
+
+        raw_layers = state.get("audioLayers") if isinstance(state, dict) else []
+        if not isinstance(raw_layers, list):
+            raw_layers = []
+
+        _IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
+
+        # 1. Decode all active visual clips (videos and images)
+        prepared_clips = []
+        target_w = int(width or 0)
+        target_h = int(height or 0)
+
+        for order_idx, clip in enumerate(raw_clips):
+            if not isinstance(clip, dict) or bool(clip.get("bypass", False)):
+                continue
+
+            track_idx = max(0, int(clip.get("trackIndex", 0) or 0))
+            track_cfg = raw_tracks[track_idx] if track_idx < len(raw_tracks) and isinstance(raw_tracks[track_idx], dict) else {}
+            track_visible = bool(track_cfg.get("visible", True))
+            track_muted = bool(track_cfg.get("muted", False))
+            if not track_visible:
+                continue
+
+            raw_path = str(clip.get("videoPath") or clip.get("videoName") or "").strip()
+            src_path = _resolve_video_source_path(raw_path)
+            if not src_path:
+                continue
+
+            media_type = str(clip.get("mediaType") or "").strip().lower()
+            if media_type not in ("video", "image"):
+                media_type = "image" if src_path.lower().endswith(_IMG_EXTS) else "video"
+
+            start_sec = max(0.0, float(clip.get("startSec", 0.0) or 0.0))
+            opacity = max(0.0, min(1.0, float(clip.get("opacity", 1.0))))
+            scale = max(0.05, min(4.0, float(clip.get("scale", 1.0))))
+            pos_x = max(-2.0, min(2.0, float(clip.get("posX", 0.0))))
+            pos_y = max(-2.0, min(2.0, float(clip.get("posY", 0.0))))
+            blend_mode = str(clip.get("blendMode") or "normal").strip().lower()
+            if blend_mode not in _STUDIO_BLEND_MODES:
+                blend_mode = "normal"
+
+            if media_type == "image":
+                img_rgba = _load_image_rgba_tensor(src_path)
+                if img_rgba is None or img_rgba.numel() == 0:
+                    continue
+                clip_dur = max(1.0 / target_fps, float(clip.get("displayDuration", 3.0) or 3.0))
+                frames_raw = img_rgba
+                ts = 0.0
+                te = 1.0
+                full_dur = clip_dur
+            else:
+                ts = max(0.0, min(0.995, float(clip.get("trimStart", 0.0))))
+                te = max(ts + 0.005, min(1.0, float(clip.get("trimEnd", 1.0))))
+                frames_raw, clip_dur, full_dur = _decode_video_clip_frames(src_path, ts, te, target_fps)
+                if frames_raw is None or frames_raw.numel() == 0:
+                    continue
+
+            _, ch_h, ch_w, _ = frames_raw.shape
+            if target_w <= 0 and target_h <= 0:
+                target_w = _snap_to_multiple(ch_w, mult)
+                target_h = _snap_to_multiple(ch_h, mult)
+            elif target_w > 0 and target_h <= 0:
+                target_w = _snap_to_multiple(target_w, mult)
+                target_h = _snap_to_multiple(max(1, int(round(ch_h * (target_w / max(1, ch_w))))), mult)
+            elif target_h > 0 and target_w <= 0:
+                target_h = _snap_to_multiple(target_h, mult)
+                target_w = _snap_to_multiple(max(1, int(round(ch_w * (target_h / max(1, ch_h))))), mult)
+            else:
+                target_w = _snap_to_multiple(target_w, mult)
+                target_h = _snap_to_multiple(target_h, mult)
+
+            prepared_clips.append({
+                "order_idx": order_idx,
+                "track_idx": track_idx,
+                "media_type": media_type,
+                "src_path": src_path,
+                "frames_raw": frames_raw,
+                "start_sec": start_sec,
+                "clip_dur": clip_dur,
+                "full_dur": full_dur,
+                "trim_s": ts,
+                "trim_e": te,
+                "opacity": opacity,
+                "scale": scale,
+                "pos_x": pos_x,
+                "pos_y": pos_y,
+                "blend_mode": blend_mode,
+                "audio_muted": bool(clip.get("audioMuted", False)) or track_muted,
+                "audio_gain": max(0.0, min(3.0, float(clip.get("audioGain", 1.0)))),
+            })
+
+        if not prepared_clips:
+            blank = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
+            empty_audio = {
+                "waveform": torch.zeros((1, 2, target_sr), dtype=torch.float32),
+                "sample_rate": target_sr,
+            }
+            return (blank, empty_audio, float(target_fps))
+
+        # 2. Compute total timeline span (including any leading/middle gaps)
+        total_video_sec = max(c["start_sec"] + c["clip_dur"] for c in prepared_clips)
+        total_frames = max(1, int(round(total_video_sec * target_fps)))
+
+        # Black canvas — gaps between clips automatically remain pure black
+        canvas = torch.zeros((total_frames, target_h, target_w, 3), dtype=torch.float32)
+
+        # Sort bottom-to-top by track_idx (V1 -> V2 -> V3...), then by start_sec & order_idx
+        prepared_clips.sort(key=lambda c: (c["track_idx"], c["start_sec"], c["order_idx"]))
+
+        # 3. Composite each clip onto its exact timeline range [dst_start : dst_end]
+        # Use round((start_sec + clip_dur) * fps) instead of dst_start + round(clip_dur * fps)
+        # so abutting clips never suffer a 1-frame black gap from independent rounding.
+        for c in prepared_clips:
+            dst_start = max(0, int(round(c["start_sec"] * target_fps)))
+            dst_end = min(
+                total_frames,
+                max(dst_start + 1, int(round((c["start_sec"] + c["clip_dur"]) * target_fps))),
+            )
+            if dst_end <= dst_start:
+                continue
+
+            fitted = _apply_media_size_method_rgba(c["frames_raw"], target_w, target_h, method, resample)
+            _composite_clip_onto_canvas(
+                canvas,
+                fitted,
+                dst_start,
+                dst_end,
+                opacity=c["opacity"],
+                scale=c["scale"],
+                pos_x=c["pos_x"],
+                pos_y=c["pos_y"],
+                resample=resample,
+                blend_mode=c["blend_mode"],
+            )
+
+        # 4. Mix audio tracks synced to exact clip start_sec positions
+        total_samples = max(1, int(round((float(total_frames) / float(target_fps)) * target_sr)))
+        mix_buffer = torch.zeros((2, total_samples), dtype=torch.float32)
+
+        # 4a. Original audio from all non-muted video clips at their exact start_sec
+        if orig_audio_enabled and orig_audio_gain > 0.0:
+            for c in prepared_clips:
+                if c["media_type"] != "video" or c["audio_muted"] or c["audio_gain"] <= 0.0:
+                    continue
+                s_sec = c["trim_s"] * c["full_dur"]
+                e_sec = max(s_sec + 0.01, c["trim_e"] * c["full_dur"])
+                aud_dict = _extract_audio_av(c["src_path"], s_sec, e_sec)
+                wf_stereo = _resample_and_stereo_audio(
+                    aud_dict.get("waveform"),
+                    int(aud_dict.get("sample_rate") or target_sr),
+                    target_sr,
+                )
+                if wf_stereo.shape[1] <= 0:
+                    continue
+
+                dst_sample = max(0, int(round(c["start_sec"] * target_sr)))
+                if dst_sample >= total_samples:
+                    continue
+                clip_samples = max(1, int(round(c["clip_dur"] * target_sr)))
+                max_len = min(wf_stereo.shape[1], clip_samples, total_samples - dst_sample)
+                if max_len > 0:
+                    gain = float(c["audio_gain"]) * float(orig_audio_gain)
+                    mix_buffer[:, dst_sample : dst_sample + max_len] += wf_stereo[:, :max_len] * gain
+
+        # 4b. Custom audio layers from UI
+        for layer in raw_layers:
+            if not isinstance(layer, dict) or not bool(layer.get("enabled", True)):
+                continue
+            gain = max(0.0, min(3.0, float(layer.get("gain", 1.0))))
+            if gain <= 0.0:
+                continue
+            a_path = _resolve_audio_source_path(layer.get("audioPath") or layer.get("audioName") or "")
+            if not a_path:
+                continue
+
+            wf_raw, src_sr = _load_audio_waveform(a_path)
+            wf_stereo = _resample_and_stereo_audio(wf_raw, src_sr, target_sr)
+            if wf_stereo.shape[1] <= 1:
+                continue
+
+            a_ts = max(0.0, min(0.995, float(layer.get("trimStart", 0.0))))
+            a_te = max(a_ts + 0.005, min(1.0, float(layer.get("trimEnd", 1.0))))
+            s_idx = max(0, min(wf_stereo.shape[1] - 1, int(round(a_ts * wf_stereo.shape[1]))))
+            e_idx = max(s_idx + 1, min(wf_stereo.shape[1], int(round(a_te * wf_stereo.shape[1]))))
+            seg = wf_stereo[:, s_idx:e_idx]
+            if seg.shape[1] <= 0:
+                continue
+
+            offset_sec = max(0.0, float(layer.get("offsetSec", 0.0)))
+            offset_samples = int(round(offset_sec * target_sr))
+            if offset_samples >= total_samples:
+                continue
+
+            avail = total_samples - offset_samples
+            if bool(layer.get("loop", False)) and seg.shape[1] < avail:
+                reps = math.ceil(avail / max(1, seg.shape[1]))
+                seg = seg.repeat(1, reps)[:, :avail]
+
+            use_len = min(seg.shape[1], avail)
+            if use_len > 0:
+                mix_buffer[:, offset_samples : offset_samples + use_len] += seg[:, :use_len] * gain
+
+        mix_buffer = torch.clamp(torch.nan_to_num(mix_buffer, nan=0.0, posinf=1.0, neginf=-1.0), -1.0, 1.0)
+        canvas = torch.clamp(torch.nan_to_num(canvas, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+        audio_out = {
+            "waveform": mix_buffer.unsqueeze(0).contiguous(),
+            "sample_rate": target_sr,
+        }
+        return (canvas.contiguous(), audio_out, float(target_fps))
+
+
 NODE_CLASS_MAPPINGS = {
     "jvX_MultiImageLoader": MultiImageLoaderNode,
     "jvX_VideoLoader": VideoLoaderNode,
@@ -2906,6 +4073,7 @@ NODE_CLASS_MAPPINGS = {
     "jvX_PromptListHub": PromptListHubNode,
     "jvX_PromptListReceiver": PromptListReceiverNode,
     "jvX_VideoSaver": VideoSaverNode,
+    "jvX_VideoStudio": VideoStudioNode,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -2922,4 +4090,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "jvX_PromptListHub": "jvX-Prompt List Hub",
     "jvX_PromptListReceiver": "jvX-Prompt List Receiver",
     "jvX_VideoSaver": "jvX-Video Saver",
+    "jvX_VideoStudio": "jvX-Video Studio",
 }

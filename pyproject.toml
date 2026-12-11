@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-jvxnodes"
 description = "A ComfyUI custom node pack that scratches every tiny, oddly specific UI/UX and workflow itch — compatible with both Nodes 1.0 and Nodes 2.0."
-version = "0.2.6"
+version = "0.2.3"
 license = { file = "LICENSE" }
 dependencies = [
     "numpy",
@@ -18,3 +18,4 @@ Repository = "https://github.com/javawock7618/ComfyUI-jvXnodes"
 PublisherId = "javawock7618"
 DisplayName = "ComfyUI-jvXnodes"
 Icon = ""
+includes = ["web"]

@@ -20,7 +20,7 @@
 
 ---
 
-## 収録ノード一覧（全 13 ノード）
+## 収録ノード一覧（全 14 ノード）
 
 ### Loaders（`jvX / Loaders`）
 
@@ -117,10 +117,23 @@ LLM 等で処理された `result_prompts`（リスト）を受け取り、対�
 ### Output（`jvX / Output`）
 
 #### 13. `jvX-Video Saver`（`jvX_VideoSaver`）
-ComfyUI ネイティブの `Create Video` と `Save Video` を 1 ノードに統合した動画保存ノードです。
+ComfyUI ネイティブの `Create Video` と `Save Video` を 1 ノードに統合し、GPU ハードウェアエンコードに対応した動画保存ノードです。
 * **`IMAGE` ＋ `AUDIO` を直接入力：** 中間に `Create Video` を挟まず、`images`・`audio`（任意）・`fps`・`filename_prefix` をそのまま繋いで保存できます。
-* **ネイティブ準拠の各種エンコード設定：** 実行環境の ComfyUI ネイティブの `format`（コンテナ）・`codec` 一覧を動的取得し、`bit_depth`（`auto` / `8` / `10`）、`color_space`（`sRGB` / `HDR` / `HDR PQ`）、`chroma_subsampling`（`auto` / `444` / `422` / `420`）にも対応します。
-* **ワークフロー埋め込み＆自動フォールバック：** ネイティブの保存 API によるワークフローメタデータ埋め込みとノード内プレビューに対応し、未対応環境では PyAV / ffmpeg / OpenCV へ自動フォールバックします。
+* **GPU ハードウェアエンコード高速化：** `sRGB` / 8-bit / 4:2:0 の MP4・MKV・MOV 保存時に利用可能な GPU エンコーダ（**NVENC / AMF / QSV / VideoToolbox / Media Foundation**）を自動検出して最優先で使用します。16 フレーム単位のストリーミング変換により、500 フレーム超の長尺動画も省メモリかつ高速に書き出せます（ワークフローメタデータ埋め込み・AAC 音声合成を維持）。
+* **ネイティブ準拠の各種エンコード設定＆自動フォールバック：** 実行環境の ComfyUI ネイティブの `format`（コンテナ）・`codec` 一覧を動的取得し、`bit_depth`（`auto` / `8` / `10`）、`color_space`（`sRGB` / `HDR` / `HDR PQ`）、`chroma_subsampling`（`auto` / `444` / `422` / `420`）に対応。HDR・10-bit・4:4:4・ProRes・VP9・WebM や GPU 非対応環境ではネイティブ `save_to` や PyAV / ffmpeg / OpenCV へ自動フォールバックします。
+* **ノード内プレビュー＆クイック起動：** 保存した動画をノード内でそのまま再生でき、外部プレイヤー起動や保存先フォルダを開くボタンも備えています。
+
+---
+
+### Video（`jvX / Video`）
+
+#### 14. `jvX-Video Studio`（`jvX_VideoStudio`）
+ComfyUI ノード内で完結する、マルチレイヤー対応のノンリニア動画・音声タイムライン編集ノードです。
+* **マルチトラック映像・画像＆音声タイムライン：** `V1`（ベース）および動的に追加できる `V2 / V3...`（オーバーレイ：`+ V-Layer`）トラックへ動画・画像を自由に配置でき、元動画音声（`A0 Orig`）に加えて BGM・効果音・ボイスなどのカスタム音声レイヤー（`A1 / A2...`：`+ Audio`）を波形表示付きでミキシングできます。
+* **リアルタイム・マルチレイヤー合成プレビュー：** **14 種類のブレンドモード**（`Normal`, `Multiply`, `Screen`, `Add`, `Overlay`, `Soft Light`, `Hard Light`, `Darken`, `Lighten`, `Color Dodge`, `Color Burn`, `Difference`, `Exclusion`, `Subtract`）と、クリップごとの不透明度（`Op%`）・拡大縮小（`Sc%`）・位置調整（`X%` / `Y%`）をプレビューモニターに即時反映します。
+* **直感的な配置・吸着・トリミング：** 同一トラック上の非重複マグネット吸着と意図的なギャップ配置（黒フレーム出力）、ビデオクリップごとのフィルムストリップ表示切替（`🎞`）、グレーアウト付きエッジトリム、再生バー横の `[In` / `Out]` / `↺Trim` ボタン、`Dur` 欄の数値入力／横ドラッグによる Out 点トリミングに対応。
+* **ズーム操作＆キーボードショートカット：** タイムライン右上のズームバー（`−` / `Fit` / `+`）、`Ctrl + ホイール` ズーム、`Shift + ホイール` 横スクロール、`Space` で再生／停止、`←` / `→` で 1 フレーム送り（`Shift` 併用で ±5 フレーム）に対応しています。
+* **出力：** `images`, `audio`, `fps`。
 
 ---
 
