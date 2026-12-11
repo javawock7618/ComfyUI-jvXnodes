@@ -328,6 +328,12 @@ function attachPreviewVideoUI(node) {
     volSlider.title = "Volume";
     volSlider.style.cssText = "width:64px;height:14px;cursor:pointer;accent-color:#38bdf8;flex-shrink:0;";
 
+    const reloadBtn = document.createElement("button");
+    reloadBtn.type = "button";
+    reloadBtn.textContent = "↻";
+    reloadBtn.title = "Reload preview frames (also checks latest /history output for this node)";
+    reloadBtn.style.cssText = btnCss;
+
     const downloadBtn = document.createElement("button");
     downloadBtn.type = "button";
     downloadBtn.textContent = "⬇";
@@ -336,10 +342,63 @@ function attachPreviewVideoUI(node) {
     downloadBtn.disabled = !state.videoInfo?.cache_id;
     downloadBtn.style.opacity = downloadBtn.disabled ? "0.45" : "1";
 
-    for (const el of [playBtn, seekSlider, muteBtn, volSlider, downloadBtn]) {
+    for (const el of [playBtn, seekSlider, muteBtn, volSlider, reloadBtn, downloadBtn]) {
         el.addEventListener("pointerdown", (e) => e.stopPropagation());
         el.addEventListener("mousedown", (e) => e.stopPropagation());
     }
+
+    async function findLatestHistoryPreviewInfo() {
+        try {
+            const resp = await api.fetchApi("/history?max_items=5");
+            if (!resp.ok) return null;
+            const hist = await resp.json();
+            if (!hist || typeof hist !== "object") return null;
+            const nodeIdStr = String(node.id);
+            const entries = Object.values(hist).reverse();
+            for (const entry of entries) {
+                const outs = entry?.outputs;
+                if (!outs || typeof outs !== "object") continue;
+                const direct = outs[nodeIdStr]?.jvx_preview_video?.[0];
+                if (direct && direct.cache_id) return direct;
+                for (const [k, v] of Object.entries(outs)) {
+                    if (k === nodeIdStr || k.endsWith(`:${nodeIdStr}`)) {
+                        const hit = v?.jvx_preview_video?.[0];
+                        if (hit && hit.cache_id) return hit;
+                    }
+                }
+            }
+        } catch {}
+        return null;
+    }
+
+    let isReloading = false;
+    reloadBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        if (isReloading) return;
+        isReloading = true;
+        reloadBtn.disabled = true;
+        reloadBtn.textContent = "⏳";
+        reloadBtn.style.opacity = "0.7";
+        try {
+            const latestInfo = await findLatestHistoryPreviewInfo();
+            const targetInfo = latestInfo || state.videoInfo;
+            if (targetInfo && targetInfo.cache_id) {
+                await loadSequence(targetInfo, false);
+            } else {
+                placeholder.textContent = "No preview found in cache/history";
+                placeholder.style.display = "block";
+                canvasEl.style.display = "none";
+                syncReadout();
+            }
+        } catch (err) {
+            console.warn("[jvX-Preview Video] Reload failed:", err);
+        } finally {
+            isReloading = false;
+            reloadBtn.disabled = false;
+            reloadBtn.textContent = "↻";
+            reloadBtn.style.opacity = "1";
+        }
+    });
 
     let isDownloading = false;
     downloadBtn.addEventListener("click", async (e) => {
@@ -378,7 +437,7 @@ function attachPreviewVideoUI(node) {
         }
     });
 
-    controlsBar.append(playBtn, seekSlider, muteBtn, volSlider, downloadBtn);
+    controlsBar.append(playBtn, seekSlider, muteBtn, volSlider, reloadBtn, downloadBtn);
     panel.append(infoLine, controlsBar);
     root.append(stage, panel);
 
