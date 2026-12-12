@@ -62,8 +62,9 @@ function formatTime(sec) {
     return m > 0 ? `${m}:${s.toFixed(2).padStart(5, "0")}` : `${v.toFixed(2)}s`;
 }
 
-function buildAudioUrl(cacheId) {
-    return api.apiURL(`/jvx_preview_audio?id=${encodeURIComponent(cacheId)}`);
+function buildAudioUrl(cacheId, bustToken = "") {
+    const q = bustToken ? `&_t=${encodeURIComponent(bustToken)}` : "";
+    return api.apiURL(`/jvx_preview_audio?id=${encodeURIComponent(cacheId)}${q}`);
 }
 
 function defaultState() {
@@ -158,6 +159,7 @@ async function decodeBlobToDrawable(blob) {
 
 function attachPreviewVideoUI(node) {
     ensureHideNativePreviewStyle();
+    cleanseNullMetaProps(node);
 
     try {
         Object.defineProperty(node, "imgs", {
@@ -172,6 +174,7 @@ function attachPreviewVideoUI(node) {
 
     // Runtime playback state
     let loadSessionId = 0;
+    let activeBustToken = "";
     let frameDrawables = [];
     let loadedFrameCount = 0;
     let currentFrameIdx = 0;
@@ -331,8 +334,10 @@ function attachPreviewVideoUI(node) {
     const reloadBtn = document.createElement("button");
     reloadBtn.type = "button";
     reloadBtn.textContent = "↻";
-    reloadBtn.title = "Reload preview frames (also checks latest /history output for this node)";
+    reloadBtn.title = "Reload preview frames & audio";
     reloadBtn.style.cssText = btnCss;
+    reloadBtn.disabled = !state.videoInfo?.cache_id;
+    reloadBtn.style.opacity = reloadBtn.disabled ? "0.45" : "1";
 
     const downloadBtn = document.createElement("button");
     downloadBtn.type = "button";
@@ -347,57 +352,10 @@ function attachPreviewVideoUI(node) {
         el.addEventListener("mousedown", (e) => e.stopPropagation());
     }
 
-    async function findLatestHistoryPreviewInfo() {
-        try {
-            const resp = await api.fetchApi("/history?max_items=5");
-            if (!resp.ok) return null;
-            const hist = await resp.json();
-            if (!hist || typeof hist !== "object") return null;
-            const nodeIdStr = String(node.id);
-            const entries = Object.values(hist).reverse();
-            for (const entry of entries) {
-                const outs = entry?.outputs;
-                if (!outs || typeof outs !== "object") continue;
-                const direct = outs[nodeIdStr]?.jvx_preview_video?.[0];
-                if (direct && direct.cache_id) return direct;
-                for (const [k, v] of Object.entries(outs)) {
-                    if (k === nodeIdStr || k.endsWith(`:${nodeIdStr}`)) {
-                        const hit = v?.jvx_preview_video?.[0];
-                        if (hit && hit.cache_id) return hit;
-                    }
-                }
-            }
-        } catch {}
-        return null;
-    }
-
-    let isReloading = false;
-    reloadBtn.addEventListener("click", async (e) => {
+    reloadBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        if (isReloading) return;
-        isReloading = true;
-        reloadBtn.disabled = true;
-        reloadBtn.textContent = "⏳";
-        reloadBtn.style.opacity = "0.7";
-        try {
-            const latestInfo = await findLatestHistoryPreviewInfo();
-            const targetInfo = latestInfo || state.videoInfo;
-            if (targetInfo && targetInfo.cache_id) {
-                await loadSequence(targetInfo, false);
-            } else {
-                placeholder.textContent = "No preview found in cache/history";
-                placeholder.style.display = "block";
-                canvasEl.style.display = "none";
-                syncReadout();
-            }
-        } catch (err) {
-            console.warn("[jvX-Preview Video] Reload failed:", err);
-        } finally {
-            isReloading = false;
-            reloadBtn.disabled = false;
-            reloadBtn.textContent = "↻";
-            reloadBtn.style.opacity = "1";
-        }
+        if (!state.videoInfo?.cache_id) return;
+        loadSequence(state.videoInfo, true, { bustCache: true });
     });
 
     let isDownloading = false;
@@ -513,6 +471,8 @@ function attachPreviewVideoUI(node) {
             infoLeft.textContent = "0.00s / 0.00s";
             infoRight.textContent = "No video";
             playBtn.textContent = "▶";
+            reloadBtn.disabled = true;
+            reloadBtn.style.opacity = "0.45";
             if (!isDownloading) {
                 downloadBtn.disabled = true;
                 downloadBtn.style.opacity = "0.45";
@@ -520,6 +480,8 @@ function attachPreviewVideoUI(node) {
             if (!isSeeking) seekSlider.value = "0";
             return;
         }
+        reloadBtn.disabled = !info.cache_id;
+        reloadBtn.style.opacity = info.cache_id ? "1" : "0.45";
         if (!isDownloading) {
             downloadBtn.disabled = !info.cache_id;
             downloadBtn.style.opacity = info.cache_id ? "1" : "0.45";
@@ -647,7 +609,8 @@ function attachPreviewVideoUI(node) {
         if (sessionId !== loadSessionId) return null;
         if (frameDrawables[idx]) return frameDrawables[idx];
         try {
-            const resp = await api.fetchApi(`/jvx_preview_frame?id=${encodeURIComponent(cacheId)}&idx=${idx}`);
+            const q = activeBustToken ? `&_t=${encodeURIComponent(activeBustToken)}` : "";
+            const resp = await api.fetchApi(`/jvx_preview_frame?id=${encodeURIComponent(cacheId)}&idx=${idx}${q}`);
             if (!resp.ok || sessionId !== loadSessionId) return null;
             const blob = await resp.blob();
             if (sessionId !== loadSessionId) return null;
@@ -670,12 +633,13 @@ function attachPreviewVideoUI(node) {
         }
     }
 
-    async function loadSequence(info, autoPlay = true) {
+    async function loadSequence(info, autoPlay = true, opts = {}) {
         if (!info || !info.cache_id || !info.frame_count) return;
 
         stopPlayback();
         loadSessionId++;
         const sessionId = loadSessionId;
+        activeBustToken = opts?.bustCache ? String(Date.now()) : "";
         releaseBitmaps();
 
         state.videoInfo = info;
@@ -692,7 +656,7 @@ function attachPreviewVideoUI(node) {
         canvasEl.style.display = "block";
 
         if (info.has_audio) {
-            audioEl.src = buildAudioUrl(info.cache_id);
+            audioEl.src = buildAudioUrl(info.cache_id, activeBustToken);
             audioEl.load();
             syncAudioControls();
         } else {
@@ -879,6 +843,7 @@ function attachPreviewVideoUI(node) {
     const prevOnConfigure = node.onConfigure;
     node.onConfigure = function (data) {
         const res = prevOnConfigure ? prevOnConfigure.apply(this, arguments) : undefined;
+        cleanseNullMetaProps(node);
         clearNodeCanvasOutput(node);
         const fallbackNodeSize = isSizePair(data?.size) ? [data.size[0], data.size[1]] : undefined;
         state = normalizeState({
@@ -895,6 +860,13 @@ function attachPreviewVideoUI(node) {
         persistState(node, state);
         app.graph?.setDirtyCanvas(true, true);
         return res;
+    };
+
+    const prevOnSerialize = node.onSerialize;
+    node.onSerialize = function (o) {
+        cleanseNullMetaProps(this);
+        persistState(this, state);
+        if (prevOnSerialize) return prevOnSerialize.apply(this, arguments);
     };
 
     const prevOnRemoved = node.onRemoved;

@@ -85,7 +85,7 @@ An execution gate built on `ExecutionBlocker`.
 
 #### 8. `jvX-Preview Video` (`jvX_PreviewVideo`)
 A lightweight inline video + audio preview player with on-demand MP4 download.
-* Streams JPEG frames and WAV audio from an in-memory cache with parallel prefetching for smooth playback and seeking.
+* Streams JPEG frames and WAV audio from an in-memory cache with parallel prefetching for smooth playback and seeking, with a one-click reload button (`↻`) to force-refresh frames & audio.
 * **On-Demand Full-Resolution MP4 Download (`⬇`):** Encodes and downloads a full-resolution H.264 + AAC MP4 only when clicked, keeping normal preview execution fast.
 
 ---
