@@ -56,6 +56,66 @@ const BLEND_MODES = [
 ];
 const BLEND_MODE_MAP = new Map(BLEND_MODES.map((m) => [m.value, m]));
 
+// OS Installed Fonts Cache & Dynamic FontFace Loader
+let _systemFontsCache = null;
+let _systemFontsPromise = null;
+const _loadedFontFamilies = new Map(); // fontPath -> cssFamily
+
+async function fetchSystemFonts(force = false) {
+    if (!force && Array.isArray(_systemFontsCache)) return _systemFontsCache;
+    if (!force && _systemFontsPromise) return _systemFontsPromise;
+    _systemFontsPromise = (async () => {
+        try {
+            const resp = await api.fetchApi(`/jvx_font_list${force ? "?refresh=1" : ""}`);
+            if (resp.ok) {
+                const data = await resp.json();
+                if (Array.isArray(data.fonts)) {
+                    _systemFontsCache = data.fonts;
+                    return _systemFontsCache;
+                }
+            }
+        } catch {}
+        _systemFontsCache = _systemFontsCache || [];
+        return _systemFontsCache;
+    })();
+    return _systemFontsPromise;
+}
+
+function getCanvasFontFamily(fontPath, fontFamilyFallback, onReady) {
+    const cleanPath = String(fontPath || "").trim();
+    const fallbackQuoted = fontFamilyFallback ? `"${String(fontFamilyFallback).replace(/"/g, "")}", ` : "";
+    if (!cleanPath) {
+        return `${fallbackQuoted}sans-serif`;
+    }
+    const existing = _loadedFontFamilies.get(cleanPath);
+    if (existing) {
+        return existing.loaded
+            ? `"${existing.cssName}", ${fallbackQuoted}sans-serif`
+            : `${fallbackQuoted}sans-serif`;
+    }
+    const cssName = `jvxFont_${Math.abs(cleanPath.split("").reduce((a, c) => ((a << 5) - a + c.charCodeAt(0)) | 0, 0)).toString(36)}`;
+    const entry = { cssName, loaded: false };
+    _loadedFontFamilies.set(cleanPath, entry);
+
+    if (typeof FontFace !== "undefined" && document?.fonts) {
+        try {
+            const url = api.apiURL(`/jvx_font_file?path=${encodeURIComponent(cleanPath)}`);
+            const ff = new FontFace(cssName, `url("${url}")`);
+            ff.load()
+                .then((loadedFace) => {
+                    document.fonts.add(loadedFace);
+                    entry.loaded = true;
+                    if (typeof onReady === "function") onReady();
+                })
+                .catch(() => {
+                    // Fallback to OS local family name (e.g. .ttc collections)
+                });
+        } catch {}
+    }
+    return `${fallbackQuoted}sans-serif`;
+}
+
+
 function normalizeBlendMode(raw) {
     const k = String(raw || "normal").trim().toLowerCase();
     return BLEND_MODE_MAP.has(k) ? k : "normal";
@@ -121,14 +181,14 @@ function isNodeSelectedInCanvas(node) {
     return Boolean(sel[node.id] === node);
 }
 
-function pickActiveStudioInstance() {
+function pickActiveStudioInstance(forHistory = false) {
     const live = [];
     for (const inst of _studioInstances) {
         if (!isLiveGraphNode(inst.node) || !inst.root?.isConnected) {
             _studioInstances.delete(inst);
             continue;
         }
-        if (inst.hasClips()) {
+        if (forHistory ? (inst.canUndo?.() || inst.canRedo?.() || inst.hasClips()) : inst.hasClips()) {
             live.push(inst);
         }
     }
@@ -157,7 +217,29 @@ function ensureStudioKeyboardShortcuts() {
     window.addEventListener(
         "keydown",
         (e) => {
-            if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+            if (e.altKey || e.isComposing) return;
+
+            // Undo / Redo shortcuts (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z)
+            if (e.ctrlKey || e.metaKey) {
+                const k = String(e.key || "").toLowerCase();
+                const isUndo = k === "z" && !e.shiftKey;
+                const isRedo = k === "y" || (k === "z" && e.shiftKey);
+                if (!isUndo && !isRedo) return;
+                if (isEditableElement(document.activeElement)) return;
+
+                const inst = pickActiveStudioInstance(true);
+                if (!inst) return;
+                if (isUndo && !inst.canUndo?.()) return;
+                if (isRedo && !inst.canRedo?.()) return;
+
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                if (isUndo) inst.undo?.();
+                else inst.redo?.();
+                return;
+            }
+
             const isSpace = e.code === "Space" || e.key === " ";
             const isLeft = e.key === "ArrowLeft";
             const isRight = e.key === "ArrowRight";
@@ -165,7 +247,7 @@ function ensureStudioKeyboardShortcuts() {
 
             if (isEditableElement(document.activeElement)) return;
 
-            const inst = pickActiveStudioInstance();
+            const inst = pickActiveStudioInstance(false);
             if (!inst) return;
 
             e.preventDefault();
@@ -308,19 +390,21 @@ function normalizeClip(raw, idx = 0, maxTrackIdx = 1, defaultFilmstrip = true) {
     const src = raw && typeof raw === "object" ? raw : {};
     const vPath = typeof src.videoPath === "string" ? src.videoPath : "";
     const vName = typeof src.videoName === "string" ? src.videoName : "";
-    let mediaType = src.mediaType === "image" || src.mediaType === "video" ? src.mediaType : "";
+    let mediaType = src.mediaType === "image" || src.mediaType === "video" || src.mediaType === "text" ? src.mediaType : "";
     if (!mediaType) {
         mediaType = IMG_EXT_RE.test(vPath || vName) ? "image" : "video";
     }
     const trimStart = clampNum(src.trimStart, 0.0, 0.99, 0.0);
     const trimEnd = clampNum(src.trimEnd, trimStart + 0.01, 1.0, 1.0);
+    const rawAlign = String(src.textAlign || "center").toLowerCase();
+    const textAlign = rawAlign === "left" || rawAlign === "right" ? rawAlign : "center";
     return {
         uid: typeof src.uid === "string" && src.uid ? src.uid : makeUid(`clip${idx}`),
         mediaType,
         trackIndex: Math.max(0, Math.min(maxTrackIdx, Math.round(Number(src.trackIndex) || 0))),
         startSec: Math.max(0, Number(src.startSec) || 0),
         videoPath: vPath,
-        videoName: vName,
+        videoName: vName || (mediaType === "text" ? "Text" : ""),
         duration: Math.max(0, Number(src.duration) || 0),
         displayDuration: clampNum(src.displayDuration, 0.05, 600.0, 3.0),
         fps: Math.max(1, Number(src.fps) || 24),
@@ -337,6 +421,18 @@ function normalizeClip(raw, idx = 0, maxTrackIdx = 1, defaultFilmstrip = true) {
         audioGain: clampNum(src.audioGain, 0.0, 3.0, 1.0),
         filmstrip: src.filmstrip !== undefined ? Boolean(src.filmstrip) : Boolean(defaultFilmstrip),
         bypass: Boolean(src.bypass),
+        // Text clip properties
+        text: typeof src.text === "string" ? src.text : (mediaType === "text" ? "Text" : ""),
+        fontPath: typeof src.fontPath === "string" ? src.fontPath : "",
+        fontName: typeof src.fontName === "string" ? src.fontName : "",
+        fontFamily: typeof src.fontFamily === "string" ? src.fontFamily : "",
+        fontSize: clampNum(src.fontSize, 8, 600, 64),
+        textColor: typeof src.textColor === "string" && src.textColor ? src.textColor : "#ffffff",
+        strokeColor: typeof src.strokeColor === "string" && src.strokeColor ? src.strokeColor : "#000000",
+        strokeWidth: clampNum(src.strokeWidth, 0, 40, 3),
+        textAlign,
+        bgColor: typeof src.bgColor === "string" && src.bgColor ? src.bgColor : "#000000",
+        bgOpacity: clampNum(src.bgOpacity, 0, 1, 0),
     };
 }
 
@@ -454,6 +550,19 @@ function serializeForBackend(state) {
             audioGain: c.audioGain,
             filmstrip: c.filmstrip !== false,
             bypass: Boolean(c.bypass),
+            ...(c.mediaType === "text" ? {
+                text: String(c.text || ""),
+                fontPath: String(c.fontPath || ""),
+                fontName: String(c.fontName || ""),
+                fontFamily: String(c.fontFamily || ""),
+                fontSize: clampNum(c.fontSize, 8, 600, 64),
+                textColor: String(c.textColor || "#ffffff"),
+                strokeColor: String(c.strokeColor || "#000000"),
+                strokeWidth: clampNum(c.strokeWidth, 0, 40, 3),
+                textAlign: String(c.textAlign || "center"),
+                bgColor: String(c.bgColor || "#000000"),
+                bgOpacity: clampNum(c.bgOpacity, 0, 1, 0),
+            } : {}),
         })),
         audioLayers: state.audioLayers.map((a) => ({
             uid: a.uid,
@@ -685,7 +794,7 @@ function drawWaveformCanvas(canvasEl, peaks, opts) {
 
 function getClipEffectiveDuration(clip) {
     if (!clip) return 0;
-    if (clip.mediaType === "image") {
+    if (clip.mediaType === "image" || clip.mediaType === "text") {
         return Math.max(0.05, Number(clip.displayDuration) || 3.0);
     }
     const base = clip.duration > 0 ? clip.duration : 2.0;
@@ -927,6 +1036,7 @@ function attachVideoStudioUI(node) {
     const audioBlobUrls = new Map(); // uid -> blobUrl
     const mediaElements = new Map(); // uid -> HTMLVideoElement | HTMLImageElement
     const filmstripJobIds = new Map(); // uid -> jobId
+    const filmstripCanvasCache = new Map(); // url|ts|te|count -> HTMLCanvasElement
     let inputAudioFiles = [];
 
     // Unified playback clock state
@@ -948,7 +1058,7 @@ function attachVideoStudioUI(node) {
     };
 
     function getClipPreviewUrl(clip) {
-        if (!clip) return "";
+        if (!clip || clip.mediaType === "text") return "";
         if (clipBlobUrls.has(clip.uid)) return clipBlobUrls.get(clip.uid);
         return resolveMediaUrl(clip.videoPath || clip.videoName, clip.mediaType);
     }
@@ -965,7 +1075,7 @@ function attachVideoStudioUI(node) {
     }
 
     function ensureMediaElement(clip) {
-        if (!clip) return null;
+        if (!clip || clip.mediaType === "text") return null;
         const url = getClipPreviewUrl(clip);
         if (!url) return null;
         const existing = mediaElements.get(clip.uid);
@@ -983,7 +1093,7 @@ function attachVideoStudioUI(node) {
             mediaElements.delete(clip.uid);
         }
 
-        if (clip.mediaType === "image") {
+        if (clip.mediaType === "image" || clip.mediaType === "text") {
             const img = new Image();
             img.crossOrigin = "anonymous";
             img.dataset.srcUrl = url;
@@ -997,7 +1107,7 @@ function attachVideoStudioUI(node) {
                     clip.height = img.naturalHeight;
                     changed = true;
                 }
-                if (changed) persistState(node, state);
+                if (changed) persistSilent();
                 drawCompositeMonitor();
             };
             img.src = url;
@@ -1026,7 +1136,7 @@ function attachVideoStudioUI(node) {
                 }
                 if (changed) {
                     resolveTrackOverlaps(state.clips, clip.trackIndex);
-                    persistState(node, state);
+                    persistSilent();
                     renderTimeline();
                 }
                 if (!isPlayingTimeline) {
@@ -1046,7 +1156,7 @@ function attachVideoStudioUI(node) {
         }
     }
 
-    function releaseClipMedia(uid) {
+    function releaseClipMedia(uid, keepBlob = false) {
         const el = mediaElements.get(uid);
         if (el) {
             try {
@@ -1058,10 +1168,12 @@ function attachVideoStudioUI(node) {
             } catch {}
             mediaElements.delete(uid);
         }
-        const blob = clipBlobUrls.get(uid);
-        if (blob) {
-            try { URL.revokeObjectURL(blob); } catch {}
-            clipBlobUrls.delete(uid);
+        if (!keepBlob) {
+            const blob = clipBlobUrls.get(uid);
+            if (blob) {
+                try { URL.revokeObjectURL(blob); } catch {}
+                clipBlobUrls.delete(uid);
+            }
         }
     }
 
@@ -1333,7 +1445,56 @@ function attachVideoStudioUI(node) {
     stageHudRight.style.cssText = "padding:1px 6px;background:rgba(9,12,17,0.82);border:1px solid #334155;border-radius:3px;font-size:9.5px;color:#facc15;font-variant-numeric:tabular-nums;white-space:nowrap;flex-shrink:0;";
     stageHud.append(stageHudLeft, stageHudRight);
 
-    stage.append(stagePlaceholder, monitorCanvas, stageHud);
+    const transformOverlay = document.createElement("div");
+    transformOverlay.style.cssText = `
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        z-index: 5;
+        overflow: hidden;
+    `;
+
+    const selBoxEl = document.createElement("div");
+    selBoxEl.style.cssText = `
+        position: absolute;
+        display: none;
+        border: 1.5px solid #38bdf8;
+        box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.72), inset 0 0 0 1px rgba(56, 189, 248, 0.28);
+        pointer-events: none;
+        box-sizing: border-box;
+    `;
+
+    const makeCornerHandle = (corner, cursor) => {
+        const h = document.createElement("div");
+        h.dataset.corner = corner;
+        h.title = "Drag corner to resize";
+        const isTop = corner.includes("n");
+        const isLeft = corner.includes("w");
+        h.style.cssText = `
+            position: absolute;
+            width: 9px;
+            height: 9px;
+            ${isTop ? "top: -5px;" : "bottom: -5px;"}
+            ${isLeft ? "left: -5px;" : "right: -5px;"}
+            background: #e0f2fe;
+            border: 1.5px solid #0284c7;
+            border-radius: 2px;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.75);
+            cursor: ${cursor};
+            pointer-events: auto;
+            box-sizing: border-box;
+        `;
+        return h;
+    };
+
+    const handleNW = makeCornerHandle("nw", "nwse-resize");
+    const handleNE = makeCornerHandle("ne", "nesw-resize");
+    const handleSW = makeCornerHandle("sw", "nesw-resize");
+    const handleSE = makeCornerHandle("se", "nwse-resize");
+    selBoxEl.append(handleNW, handleNE, handleSW, handleSE);
+    transformOverlay.appendChild(selBoxEl);
+
+    stage.append(stagePlaceholder, monitorCanvas, transformOverlay, stageHud);
 
     // Slim transport bar directly below monitor: [⏮][◀|][▶][|▶][⏭] | [[In][Out]][↺Trim] | <time> | [🔊][vol]
     const transportBar = document.createElement("div");
@@ -1467,11 +1628,21 @@ function attachVideoStudioUI(node) {
     // --- Side Section 1: Media & Layer Add Buttons ---
     const actionsSection = makeSideSection("");
 
+    const mediaBtnRow = document.createElement("div");
+    mediaBtnRow.style.cssText = "display:grid;grid-template-columns:1.25fr 1fr;gap:4px;";
+
     const addMediaBtn = document.createElement("button");
     addMediaBtn.type = "button";
-    addMediaBtn.textContent = "+ Media (Video / Image)";
+    addMediaBtn.textContent = "+ Media";
     addMediaBtn.title = "Add videos or images onto the timeline";
     addMediaBtn.style.cssText = flatBtnCss + "width:100%;background:#1e3a5f;border-color:#38bdf8;color:#bae6fd;";
+
+    const addTextBtn = document.createElement("button");
+    addTextBtn.type = "button";
+    addTextBtn.textContent = "+ Text";
+    addTextBtn.title = "Add a text clip (supports OS installed fonts)";
+    addTextBtn.style.cssText = flatBtnCss + "width:100%;background:#12352f;border-color:#14b8a6;color:#99f6e4;";
+    mediaBtnRow.append(addMediaBtn, addTextBtn);
 
     const layerBtnRow = document.createElement("div");
     layerBtnRow.style.cssText = "display:grid;grid-template-columns:1fr 1fr;gap:4px;";
@@ -1479,7 +1650,7 @@ function attachVideoStudioUI(node) {
     const addVTrackBtn = document.createElement("button");
     addVTrackBtn.type = "button";
     addVTrackBtn.textContent = "+ V-Layer";
-    addVTrackBtn.title = "Add an upper video/image overlay track (V3, V4...)";
+    addVTrackBtn.title = "Add a foreground overlay track below existing layers (V3, V4...)";
     addVTrackBtn.style.cssText = flatBtnCss + "width:100%;background:#222444;border-color:#818cf8;color:#c7d2fe;";
 
     const addAudioBtn = document.createElement("button");
@@ -1489,18 +1660,46 @@ function attachVideoStudioUI(node) {
     addAudioBtn.style.cssText = flatBtnCss + "width:100%;background:#2c2416;border-color:#f59e0b;color:#fcd34d;";
     layerBtnRow.append(addVTrackBtn, addAudioBtn);
 
+    const projectBtnRow = document.createElement("div");
+    projectBtnRow.style.cssText = "display:grid;grid-template-columns:1fr 1fr 1fr;gap:3px;";
+
+    const newProjBtn = document.createElement("button");
+    newProjBtn.type = "button";
+    newProjBtn.textContent = "📄 New";
+    newProjBtn.title = "New project — clear timeline & reset output settings (confirmation dialog)";
+    newProjBtn.style.cssText = flatBtnCss + "width:100%;height:20px;padding:0 3px;background:#261a22;border-color:#64404d;color:#fecdd3;font-size:9px;";
+
+    const saveProjBtn = document.createElement("button");
+    saveProjBtn.type = "button";
+    saveProjBtn.textContent = "💾 Save";
+    saveProjBtn.title = "Save timeline & settings as a lightweight .jvxstudio.json project file";
+    saveProjBtn.style.cssText = flatBtnCss + "width:100%;height:20px;padding:0 3px;background:#192536;border-color:#475569;color:#cbd5e1;font-size:9px;";
+
+    const loadProjBtn = document.createElement("button");
+    loadProjBtn.type = "button";
+    loadProjBtn.textContent = "📂 Load";
+    loadProjBtn.title = "Load a .jvxstudio.json project file (or drag & drop onto node)";
+    loadProjBtn.style.cssText = flatBtnCss + "width:100%;height:20px;padding:0 3px;background:#192536;border-color:#475569;color:#cbd5e1;font-size:9px;";
+    projectBtnRow.append(newProjBtn, saveProjBtn, loadProjBtn);
+
     const hiddenMediaPicker = document.createElement("input");
     hiddenMediaPicker.type = "file";
     hiddenMediaPicker.multiple = true;
     hiddenMediaPicker.accept = "video/*,image/*,.mp4,.mov,.webm,.mkv,.avi,.m4v,.png,.jpg,.jpeg,.webp,.bmp,.gif";
     hiddenMediaPicker.style.display = "none";
 
-    for (const b of [addMediaBtn, addVTrackBtn, addAudioBtn]) {
+    const hiddenProjectPicker = document.createElement("input");
+    hiddenProjectPicker.type = "file";
+    hiddenProjectPicker.multiple = false;
+    hiddenProjectPicker.accept = ".jvxstudio.json,.json,application/json";
+    hiddenProjectPicker.style.display = "none";
+
+    for (const b of [addMediaBtn, addTextBtn, addVTrackBtn, addAudioBtn, newProjBtn, saveProjBtn, loadProjBtn]) {
         b.addEventListener("pointerdown", (e) => e.stopPropagation());
         b.addEventListener("mousedown", (e) => e.stopPropagation());
     }
 
-    actionsSection.append(addMediaBtn, layerBtnRow, hiddenMediaPicker);
+    actionsSection.append(mediaBtnRow, layerBtnRow, projectBtnRow, hiddenMediaPicker, hiddenProjectPicker);
 
     // --- Side Section 2: Output Settings (2-Column Grid) ---
     const settingsPanel = makeSideSection("Output");
@@ -1584,7 +1783,140 @@ function attachVideoStudioUI(node) {
     inspGrid.style.cssText = "display:grid;grid-template-columns:1fr 1fr;gap:3px;";
     inspGrid.append(fClipBlend, fClipStart, fClipDur, fClipOp, fClipScale, fClipX, fClipY);
 
-    inspectorBar.append(inspHeader, inspGrid);
+    // Text-specific inspector controls (visible only when a text clip is selected)
+    const textInspBox = document.createElement("div");
+    textInspBox.style.cssText = "display:none;flex-direction:column;gap:3px;padding-top:3px;border-top:1px solid #263144;";
+
+    const inpClipText = document.createElement("textarea");
+    inpClipText.rows = 2;
+    inpClipText.placeholder = "Enter text...";
+    inpClipText.style.cssText = `
+        width: 100%;
+        min-height: 36px;
+        max-height: 90px;
+        resize: vertical;
+        box-sizing: border-box;
+        background: #0f141d;
+        color: #e6ecf5;
+        border: 1px solid #2c374c;
+        border-radius: 4px;
+        padding: 3px 5px;
+        font-size: 10px;
+        font-family: system-ui, -apple-system, sans-serif;
+        outline: none;
+    `;
+    inpClipText.addEventListener("pointerdown", (e) => e.stopPropagation());
+    inpClipText.addEventListener("mousedown", (e) => e.stopPropagation());
+    inpClipText.addEventListener("keydown", (e) => e.stopPropagation());
+
+    const inpFontSearch = document.createElement("input");
+    inpFontSearch.type = "text";
+    inpFontSearch.placeholder = "Filter OS fonts...";
+    const fFontSearch = makeField("🔍", inpFontSearch, "", "Filter installed OS fonts by name");
+
+    const selClipFont = document.createElement("select");
+    selClipFont.style.cursor = "pointer";
+    const fClipFont = makeField("Font", selClipFont, "", "OS installed font");
+
+    const textStyleGrid = document.createElement("div");
+    textStyleGrid.style.cssText = "display:grid;grid-template-columns:1fr 1fr;gap:3px;";
+
+    const inpTextSize = makeNum(8, 600, 1, 64);
+    const selTextAlign = makeSelect(["center", "left", "right"], "center");
+
+    const inpTextColor = document.createElement("input");
+    inpTextColor.type = "color";
+    inpTextColor.value = "#ffffff";
+    inpTextColor.style.cssText = "flex:1 1 0%;min-width:0;height:18px;background:transparent;border:none;padding:0;cursor:pointer;";
+    inpTextColor.addEventListener("pointerdown", (e) => e.stopPropagation());
+    inpTextColor.addEventListener("mousedown", (e) => e.stopPropagation());
+
+    const inpStrokeColor = document.createElement("input");
+    inpStrokeColor.type = "color";
+    inpStrokeColor.value = "#000000";
+    inpStrokeColor.style.cssText = "width:18px;height:16px;background:transparent;border:none;padding:0;cursor:pointer;flex-shrink:0;";
+    inpStrokeColor.addEventListener("pointerdown", (e) => e.stopPropagation());
+    inpStrokeColor.addEventListener("mousedown", (e) => e.stopPropagation());
+
+    const inpStrokeWidth = makeNum(0, 40, 1, 3);
+    const fStrokeWrap = makeField("Strk", inpStrokeWidth, "", "Outline color & width (px)");
+    fStrokeWrap.insertBefore(inpStrokeColor, inpStrokeWidth);
+
+    const inpBgColor = document.createElement("input");
+    inpBgColor.type = "color";
+    inpBgColor.value = "#000000";
+    inpBgColor.style.cssText = "width:18px;height:16px;background:transparent;border:none;padding:0;cursor:pointer;flex-shrink:0;";
+    inpBgColor.addEventListener("pointerdown", (e) => e.stopPropagation());
+    inpBgColor.addEventListener("mousedown", (e) => e.stopPropagation());
+
+    const inpBgOp = makeNum(0, 100, 5, 0);
+    const fBgWrap = makeField("BG%", inpBgOp, "", "Background box color & opacity (0–100%)");
+    fBgWrap.insertBefore(inpBgColor, inpBgOp);
+
+    const fTextSize = makeField("Size", inpTextSize, "", "Font size in px at output resolution (drag horizontally)");
+    const fTextAlign = makeField("Aln", selTextAlign, "", "Text alignment");
+    const fTextColor = document.createElement("div");
+    fTextColor.style.cssText = fieldStyle;
+    fTextColor.title = "Text color";
+    const lblTextCol = document.createElement("span");
+    lblTextCol.textContent = "Col";
+    lblTextCol.style.cssText = labelStyle;
+    fTextColor.append(lblTextCol, inpTextColor);
+
+    textStyleGrid.append(fTextSize, fTextAlign, fTextColor, fStrokeWrap, fBgWrap);
+    fBgWrap.style.gridColumn = "1 / -1";
+
+    textInspBox.append(inpClipText, fFontSearch, fClipFont, textStyleGrid);
+
+    let lastFontSelectKey = "";
+    function populateFontSelect(filterStr = "", selectedPath = "") {
+        const fonts = Array.isArray(_systemFontsCache) ? _systemFontsCache : [];
+        const q = String(filterStr || "").trim().toLowerCase();
+        const selKey = `${fonts.length}|${q}|${selectedPath || ""}`;
+        if (selKey === lastFontSelectKey && selClipFont.options.length > 0) {
+            if (selClipFont.value !== (selectedPath || "")) {
+                selClipFont.value = selectedPath || "";
+            }
+            return;
+        }
+        lastFontSelectKey = selKey;
+
+        const terms = q ? q.split(/\s+/).filter(Boolean) : [];
+        const frag = document.createDocumentFragment();
+        const defOpt = document.createElement("option");
+        defOpt.value = "";
+        defOpt.textContent = "(Default System Font)";
+        defOpt.style.background = "#141820";
+        defOpt.style.color = "#e6ecf5";
+        frag.appendChild(defOpt);
+
+        let matchedSelected = !selectedPath;
+        for (const f of fonts) {
+            const hay = `${f.name} ${f.family} ${f.file}`.toLowerCase();
+            if (terms.length && !terms.every((t) => hay.includes(t)) && f.path !== selectedPath) continue;
+            const o = document.createElement("option");
+            o.value = f.path;
+            o.textContent = f.name;
+            o.dataset.family = f.family || "";
+            o.style.background = "#141820";
+            o.style.color = "#e6ecf5";
+            frag.appendChild(o);
+            if (f.path === selectedPath) matchedSelected = true;
+        }
+        if (selectedPath && !matchedSelected) {
+            const o = document.createElement("option");
+            o.value = selectedPath;
+            o.textContent = selectedPath.split(/[\\/]/).pop() || selectedPath;
+            o.style.background = "#141820";
+            o.style.color = "#e6ecf5";
+            frag.appendChild(o);
+        }
+        selClipFont.innerHTML = "";
+        selClipFont.appendChild(frag);
+        selClipFont.value = selectedPath || "";
+    }
+
+    inspectorBar.append(inspHeader, inspGrid, textInspBox);
 
     sidePanel.append(actionsSection, settingsPanel, inspectorBar);
     workspaceRow.append(previewWrap, sidePanel);
@@ -1640,6 +1972,23 @@ function attachVideoStudioUI(node) {
     zoomInBtn.title = "Zoom in timeline";
     zoomInBtn.style.cssText = tBtnCss + "height:18px;min-width:22px;padding:0 4px;";
 
+    const undoBtn = document.createElement("button");
+    undoBtn.type = "button";
+    undoBtn.textContent = "↶";
+    undoBtn.title = "Undo (Ctrl+Z)";
+    undoBtn.disabled = true;
+    undoBtn.style.cssText = tBtnCss + "height:18px;min-width:22px;padding:0 5px;font-size:11px;opacity:0.4;cursor:default;";
+
+    const redoBtn = document.createElement("button");
+    redoBtn.type = "button";
+    redoBtn.textContent = "↷";
+    redoBtn.title = "Redo (Ctrl+Y / Ctrl+Shift+Z)";
+    redoBtn.disabled = true;
+    redoBtn.style.cssText = tBtnCss + "height:18px;min-width:22px;padding:0 5px;font-size:11px;opacity:0.4;cursor:default;";
+
+    const histDivider = document.createElement("span");
+    histDivider.style.cssText = "width:1px;height:12px;background:#2d3a4f;margin:0 2px;flex-shrink:0;";
+
     const totalSummarySpan = document.createElement("span");
     totalSummarySpan.style.cssText = `
         flex: 1 1 0%;
@@ -1653,12 +2002,197 @@ function attachVideoStudioUI(node) {
         text-overflow: ellipsis;
     `;
 
-    for (const b of [zoomOutBtn, zoomFitBtn, zoomInBtn]) {
+    for (const b of [undoBtn, redoBtn, zoomOutBtn, zoomFitBtn, zoomInBtn]) {
         b.addEventListener("pointerdown", (e) => e.stopPropagation());
         b.addEventListener("mousedown", (e) => e.stopPropagation());
     }
 
-    timelineToolbar.append(totalSummarySpan, zoomLbl, zoomOutBtn, zoomFitBtn, zoomInBtn);
+    timelineToolbar.append(totalSummarySpan, undoBtn, redoBtn, histDivider, zoomLbl, zoomOutBtn, zoomFitBtn, zoomInBtn);
+
+    // =========================================================================
+    // Undo / Redo History Manager (Up to 50 steps, smart coalescing for drags/typing)
+    // =========================================================================
+    const MAX_HISTORY = 50;
+    const undoStack = [];
+    const redoStack = [];
+    let currentHistoryJson = "";
+    let lastHistoryKey = "";
+    let lastHistoryTs = 0;
+
+    function updateHistoryButtons() {
+        const canU = undoStack.length > 0;
+        const canR = redoStack.length > 0;
+        undoBtn.disabled = !canU;
+        undoBtn.style.opacity = canU ? "1" : "0.4";
+        undoBtn.style.cursor = canU ? "pointer" : "default";
+        undoBtn.style.borderColor = canU ? "#38465e" : "#253044";
+        undoBtn.title = canU ? `Undo (${undoStack.length}) • Ctrl+Z` : "Undo (Ctrl+Z)";
+
+        redoBtn.disabled = !canR;
+        redoBtn.style.opacity = canR ? "1" : "0.4";
+        redoBtn.style.cursor = canR ? "pointer" : "default";
+        redoBtn.style.borderColor = canR ? "#38465e" : "#253044";
+        redoBtn.title = canR ? `Redo (${redoStack.length}) • Ctrl+Y` : "Redo (Ctrl+Y / Ctrl+Shift+Z)";
+    }
+
+    function captureHistorySnapshot() {
+        const ser = serializeForBackend(state);
+        return JSON.stringify({
+            origAudioEnabled: ser.origAudioEnabled,
+            origAudioGain: ser.origAudioGain,
+            videoTracks: ser.videoTracks,
+            clips: ser.clips,
+            audioLayers: ser.audioLayers,
+            selectedClipUid: ser.selectedClipUid,
+            output: {
+                width: Math.max(0, Math.round(Number(wWidth?.value ?? 0))),
+                height: Math.max(0, Math.round(Number(wHeight?.value ?? 0))),
+                multiple: Math.max(1, Math.round(Number(wMult?.value ?? 32))),
+                fps: clampNum(Number(wFps?.value ?? 24.0), 1, 120, 24.0),
+                method: String(wMethod?.value ?? "crop"),
+                resample: String(wResample?.value ?? "lanczos"),
+            },
+        });
+    }
+
+    function syncHistoryBaseline() {
+        currentHistoryJson = captureHistorySnapshot();
+        updateHistoryButtons();
+    }
+
+    function resetHistory() {
+        undoStack.length = 0;
+        redoStack.length = 0;
+        lastHistoryKey = "";
+        lastHistoryTs = 0;
+        syncHistoryBaseline();
+    }
+
+    function recordHistory(coalesceKey = "") {
+        const nextJson = captureHistorySnapshot();
+        if (!currentHistoryJson) {
+            currentHistoryJson = nextJson;
+            updateHistoryButtons();
+            return;
+        }
+        if (nextJson === currentHistoryJson) return;
+
+        const now = performance.now();
+        const canCoalesce = Boolean(coalesceKey) && coalesceKey === lastHistoryKey && (now - lastHistoryTs) < 500;
+        if (!canCoalesce) {
+            undoStack.push(currentHistoryJson);
+            if (undoStack.length > MAX_HISTORY) undoStack.shift();
+        }
+        redoStack.length = 0;
+        currentHistoryJson = nextJson;
+        lastHistoryKey = coalesceKey;
+        lastHistoryTs = now;
+        updateHistoryButtons();
+    }
+
+    function persistEdit(coalesceKey = "") {
+        persistState(node, state);
+        recordHistory(coalesceKey);
+    }
+
+    function persistSilent() {
+        persistState(node, state);
+        syncHistoryBaseline();
+    }
+
+    function applyHistorySnapshot(snapJson) {
+        if (!snapJson) return;
+        let snap;
+        try {
+            snap = JSON.parse(snapJson);
+        } catch {
+            return;
+        }
+        if (isPlayingTimeline) stopTimelinePlayback();
+
+        const keepSize = isSizePair(state.size) ? [...state.size] : [BOUNDS.defaultW, BOUNDS.defaultH];
+        const keepZoom = state.zoomPxPerSec;
+        const keepVol = state.volume;
+        const keepMuted = state.muted;
+
+        state = normalizeState({
+            ...snap,
+            uiSize: keepSize,
+            size: keepSize,
+            zoomPxPerSec: keepZoom,
+            volume: keepVol,
+            muted: keepMuted,
+        });
+
+        const out = snap.output && typeof snap.output === "object" ? snap.output : null;
+        if (out) {
+            const setWVal = (widget, val) => {
+                if (!widget) return;
+                widget.value = val;
+                if (typeof widget.callback === "function") {
+                    try { widget.callback(val); } catch {}
+                }
+            };
+            if (Number.isFinite(Number(out.width))) setWVal(wWidth, Math.max(0, Math.round(Number(out.width))));
+            if (Number.isFinite(Number(out.height))) setWVal(wHeight, Math.max(0, Math.round(Number(out.height))));
+            if (Number.isFinite(Number(out.multiple))) setWVal(wMult, Math.max(1, Math.round(Number(out.multiple))));
+            if (Number.isFinite(Number(out.fps))) setWVal(wFps, clampNum(Number(out.fps), 1, 120, 24.0));
+            if (typeof out.method === "string" && methodOpts.includes(out.method)) setWVal(wMethod, out.method);
+            if (typeof out.resample === "string" && resampleOpts.includes(out.resample)) setWVal(wResample, out.resample);
+        }
+
+        const validUids = new Set(state.clips.map((c) => c.uid));
+        for (const uid of [...mediaElements.keys()]) {
+            if (!validUids.has(uid)) {
+                releaseClipMedia(uid, true);
+            }
+        }
+        for (const c of state.clips) {
+            ensureMediaElement(c);
+        }
+
+        persistState(node, state);
+        renderTimeline();
+        syncVideosToTime(globalTimeSec, false);
+        syncHeaderAndPlayhead();
+        drawCompositeMonitor();
+        node.setDirtyCanvas?.(true, true);
+    }
+
+    function performUndo() {
+        if (!undoStack.length) return;
+        const prevJson = undoStack.pop();
+        if (currentHistoryJson) {
+            redoStack.push(currentHistoryJson);
+            if (redoStack.length > MAX_HISTORY) redoStack.shift();
+        }
+        currentHistoryJson = prevJson;
+        lastHistoryKey = "";
+        applyHistorySnapshot(prevJson);
+        updateHistoryButtons();
+    }
+
+    function performRedo() {
+        if (!redoStack.length) return;
+        const nextJson = redoStack.pop();
+        if (currentHistoryJson) {
+            undoStack.push(currentHistoryJson);
+            if (undoStack.length > MAX_HISTORY) undoStack.shift();
+        }
+        currentHistoryJson = nextJson;
+        lastHistoryKey = "";
+        applyHistorySnapshot(nextJson);
+        updateHistoryButtons();
+    }
+
+    undoBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        performUndo();
+    });
+    redoBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        performRedo();
+    });
 
     const timelineViewport = document.createElement("div");
     timelineViewport.style.cssText = `
@@ -1750,8 +2284,8 @@ function attachVideoStudioUI(node) {
         const mult = Math.max(1, Math.round(Number(wMult?.value ?? 32)));
         const snap = (v) => Math.max(mult, Math.round(v / mult) * mult);
 
-        let refW = 960;
-        let refH = 540;
+        let refW = 1280;
+        let refH = 720;
         for (const c of state.clips) {
             if (!c.bypass && c.width > 0 && c.height > 0) {
                 refW = c.width;
@@ -1783,7 +2317,8 @@ function attachVideoStudioUI(node) {
 
         for (const c of state.clips) {
             const tr = state.videoTracks[c.trackIndex];
-            if (c.bypass || (tr && !tr.visible) || !(c.videoPath || c.videoName)) continue;
+            const hasContent = c.mediaType === "text" ? Boolean(String(c.text || "").trim()) : Boolean(c.videoPath || c.videoName);
+            if (c.bypass || (tr && !tr.visible) || !hasContent) continue;
             const dur = getClipEffectiveDuration(c);
             const endS = c.startSec + dur;
             if (endS > totalSec) totalSec = endS;
@@ -1839,7 +2374,8 @@ function attachVideoStudioUI(node) {
         const hits = [];
         for (let orderIdx = 0; orderIdx < state.clips.length; orderIdx++) {
             const c = state.clips[orderIdx];
-            if (c.bypass || !(c.videoPath || c.videoName)) continue;
+            const hasContent = c.mediaType === "text" ? Boolean(String(c.text || "").trim()) : Boolean(c.videoPath || c.videoName);
+            if (c.bypass || !hasContent) continue;
             const tr = state.videoTracks[c.trackIndex];
             if (tr && !tr.visible) continue;
             const dur = getClipEffectiveDuration(c);
@@ -1856,15 +2392,143 @@ function attachVideoStudioUI(node) {
     }
 
     // =========================================================================
-    // Multi-Layer Canvas Compositor & Playback Engine
+    // Multi-Layer Canvas Compositor, Interactive Transform Overlay & Playback
     // =========================================================================
+    let lastRenderedBoxes = []; // [{ clip, x, y, w, h, cx, cy, cw, ch }]
+
+    function getStageCanvasDisplayRect() {
+        const sw = stage.clientWidth || 1;
+        const sh = stage.clientHeight || 1;
+        const cw = monitorCanvas.width || 1;
+        const ch = monitorCanvas.height || 1;
+        const scale = Math.min(sw / cw, sh / ch);
+        const dispW = cw * scale;
+        const dispH = ch * scale;
+        return {
+            left: (sw - dispW) * 0.5,
+            top: (sh - dispH) * 0.5,
+            width: dispW,
+            height: dispH,
+            scale,
+            cw,
+            ch,
+        };
+    }
+
+    function updateTransformOverlay() {
+        if (!state.clips.length || !state.selectedClipUid) {
+            selBoxEl.style.display = "none";
+            return;
+        }
+        const hit = lastRenderedBoxes.find((b) => b.clip.uid === state.selectedClipUid);
+        if (!hit) {
+            selBoxEl.style.display = "none";
+            return;
+        }
+        const disp = getStageCanvasDisplayRect();
+        const x = disp.left + hit.x * disp.scale;
+        const y = disp.top + hit.y * disp.scale;
+        const w = Math.max(12, hit.w * disp.scale);
+        const h = Math.max(12, hit.h * disp.scale);
+        selBoxEl.style.display = "block";
+        selBoxEl.style.left = `${x}px`;
+        selBoxEl.style.top = `${y}px`;
+        selBoxEl.style.width = `${w}px`;
+        selBoxEl.style.height = `${h}px`;
+    }
+
+    function drawTextLayer(ctx2d, clip, cw, ch, previewScale) {
+        const rawText = String(clip.text || "");
+        if (!rawText.trim()) return null;
+        const sc = clampNum(clip.scale, 0.05, 4.0, 1.0);
+        const pxSize = Math.max(6, clampNum(clip.fontSize, 8, 600, 64) * previewScale);
+        const sw = Math.max(0, clampNum(clip.strokeWidth, 0, 40, 3) * previewScale);
+        const align = clip.textAlign === "left" || clip.textAlign === "right" ? clip.textAlign : "center";
+        const bgOp = clampNum(clip.bgOpacity, 0, 1, 0);
+        const fontFam = getCanvasFontFamily(clip.fontPath, clip.fontFamily, () => {
+            drawCompositeMonitor();
+        });
+
+        ctx2d.save();
+        ctx2d.font = `${pxSize}px ${fontFam}`;
+        const lines = rawText.split(/\r?\n/);
+        const lineH = pxSize * 1.22;
+        let maxW = 1;
+        for (const ln of lines) {
+            const m = ctx2d.measureText(ln || " ");
+            if (m.width > maxW) maxW = m.width;
+        }
+        const textBlockH = Math.max(pxSize, lines.length * lineH);
+        const padX = Math.max(6 * previewScale, sw + (bgOp > 0.001 ? pxSize * 0.35 : 4 * previewScale));
+        const padY = Math.max(6 * previewScale, sw + (bgOp > 0.001 ? pxSize * 0.22 : 4 * previewScale));
+        const boxW = maxW + padX * 2;
+        const boxH = textBlockH + padY * 2;
+
+        const cx = cw * 0.5 + (clip.posX || 0) * cw;
+        const cy = ch * 0.5 + (clip.posY || 0) * ch;
+
+        ctx2d.translate(cx, cy);
+        ctx2d.scale(sc, sc);
+
+        if (bgOp > 0.001) {
+            ctx2d.save();
+            ctx2d.globalAlpha *= bgOp;
+            ctx2d.fillStyle = clip.bgColor || "#000000";
+            const rad = Math.min(boxH * 0.25, pxSize * 0.18);
+            const x0 = -boxW * 0.5;
+            const y0 = -boxH * 0.5;
+            if (typeof ctx2d.roundRect === "function") {
+                ctx2d.beginPath();
+                ctx2d.roundRect(x0, y0, boxW, boxH, rad);
+                ctx2d.fill();
+            } else {
+                ctx2d.fillRect(x0, y0, boxW, boxH);
+            }
+            ctx2d.restore();
+        }
+
+        ctx2d.textBaseline = "middle";
+        ctx2d.textAlign = align;
+        ctx2d.lineJoin = "round";
+        const anchorX = align === "left" ? (-boxW * 0.5 + padX) : (align === "right" ? (boxW * 0.5 - padX) : 0);
+        const startY = -textBlockH * 0.5 + lineH * 0.5;
+
+        for (let i = 0; i < lines.length; i++) {
+            const ly = startY + i * lineH;
+            if (sw > 0) {
+                ctx2d.lineWidth = sw * 2;
+                ctx2d.strokeStyle = clip.strokeColor || "#000000";
+                ctx2d.strokeText(lines[i], anchorX, ly);
+            }
+            ctx2d.fillStyle = clip.textColor || "#ffffff";
+            ctx2d.fillText(lines[i], anchorX, ly);
+        }
+        ctx2d.restore();
+
+        const finalW = boxW * sc;
+        const finalH = boxH * sc;
+        return {
+            clip,
+            x: cx - finalW * 0.5,
+            y: cy - finalH * 0.5,
+            w: finalW,
+            h: finalH,
+            cx,
+            cy,
+            cw,
+            ch,
+        };
+    }
+
     function drawCompositeMonitor() {
         const stats = computeTimelineStats();
         const hasAnyClip = state.clips.length > 0;
+        lastRenderedBoxes = [];
         if (!hasAnyClip) {
             stagePlaceholder.style.display = "block";
             monitorCanvas.style.display = "none";
             stageHud.style.display = "none";
+            selBoxEl.style.display = "none";
             return;
         }
 
@@ -1894,43 +2558,65 @@ function attachVideoStudioUI(node) {
             const c = h.clip;
             const op = clampNum(c.opacity, 0, 1, 1);
             if (op <= 0.001) continue;
-            const el = ensureMediaElement(c);
-            if (!el) continue;
-
-            const isImg = c.mediaType === "image";
-            const srcW = isImg ? el.naturalWidth : el.videoWidth;
-            const srcH = isImg ? el.naturalHeight : el.videoHeight;
-            if (!srcW || !srcH) continue;
-            if (!isImg && el.readyState < 2) continue;
-
-            const sc = clampNum(c.scale, 0.05, 4.0, 1.0);
-            const targetW = cw * sc;
-            const targetH = ch * sc;
-            const dstLeft = (cw - targetW) * 0.5 + (c.posX || 0) * cw;
-            const dstTop = (ch - targetH) * 0.5 + (c.posY || 0) * ch;
-
-            const drawFittedTo = (ctx2d) => {
-                if (fitMethod === "resize" || fitMethod === "stretch") {
-                    ctx2d.drawImage(el, 0, 0, srcW, srcH, dstLeft, dstTop, targetW, targetH);
-                } else if (fitMethod === "pad") {
-                    const s = Math.min(targetW / srcW, targetH / srcH);
-                    const dw = srcW * s;
-                    const dh = srcH * s;
-                    const dx = dstLeft + (targetW - dw) * 0.5;
-                    const dy = dstTop + (targetH - dh) * 0.5;
-                    ctx2d.drawImage(el, 0, 0, srcW, srcH, dx, dy, dw, dh);
-                } else {
-                    const s = Math.max(targetW / srcW, targetH / srcH);
-                    const cropW = targetW / s;
-                    const cropH = targetH / s;
-                    const sx = (srcW - cropW) * 0.5;
-                    const sy = (srcH - cropH) * 0.5;
-                    ctx2d.drawImage(el, sx, sy, cropW, cropH, dstLeft, dstTop, targetW, targetH);
-                }
-            };
 
             const bMode = normalizeBlendMode(c.blendMode);
             const bmDef = BLEND_MODE_MAP.get(bMode) || BLEND_MODES[0];
+
+            let drawLayerTo = null;
+            let clipBox = null;
+
+            if (c.mediaType === "text") {
+                drawLayerTo = (ctx2d) => {
+                    const b = drawTextLayer(ctx2d, c, cw, ch, previewScale);
+                    if (b) clipBox = b;
+                };
+            } else {
+                const el = ensureMediaElement(c);
+                if (!el) continue;
+
+                const isImg = c.mediaType === "image";
+                const srcW = isImg ? el.naturalWidth : el.videoWidth;
+                const srcH = isImg ? el.naturalHeight : el.videoHeight;
+                if (!srcW || !srcH) continue;
+                if (!isImg && el.readyState < 2) continue;
+
+                const sc = clampNum(c.scale, 0.05, 4.0, 1.0);
+                const targetW = cw * sc;
+                const targetH = ch * sc;
+                const dstLeft = (cw - targetW) * 0.5 + (c.posX || 0) * cw;
+                const dstTop = (ch - targetH) * 0.5 + (c.posY || 0) * ch;
+                clipBox = {
+                    clip: c,
+                    x: dstLeft,
+                    y: dstTop,
+                    w: targetW,
+                    h: targetH,
+                    cx: dstLeft + targetW * 0.5,
+                    cy: dstTop + targetH * 0.5,
+                    cw,
+                    ch,
+                };
+
+                drawLayerTo = (ctx2d) => {
+                    if (fitMethod === "resize" || fitMethod === "stretch") {
+                        ctx2d.drawImage(el, 0, 0, srcW, srcH, dstLeft, dstTop, targetW, targetH);
+                    } else if (fitMethod === "pad") {
+                        const s = Math.min(targetW / srcW, targetH / srcH);
+                        const dw = srcW * s;
+                        const dh = srcH * s;
+                        const dx = dstLeft + (targetW - dw) * 0.5;
+                        const dy = dstTop + (targetH - dh) * 0.5;
+                        ctx2d.drawImage(el, 0, 0, srcW, srcH, dx, dy, dw, dh);
+                    } else {
+                        const s = Math.max(targetW / srcW, targetH / srcH);
+                        const cropW = targetW / s;
+                        const cropH = targetH / s;
+                        const sx = (srcW - cropW) * 0.5;
+                        const sy = (srcH - cropH) * 0.5;
+                        ctx2d.drawImage(el, sx, sy, cropW, cropH, dstLeft, dstTop, targetW, targetH);
+                    }
+                };
+            }
 
             if (bMode === "subtract" && scratchCtx) {
                 if (scratchCanvas.width !== cw || scratchCanvas.height !== ch) {
@@ -1940,7 +2626,7 @@ function attachVideoStudioUI(node) {
                 scratchCtx.clearRect(0, 0, cw, ch);
                 scratchCtx.save();
                 scratchCtx.globalAlpha = op;
-                drawFittedTo(scratchCtx);
+                drawLayerTo(scratchCtx);
                 scratchCtx.restore();
 
                 try {
@@ -1961,11 +2647,17 @@ function attachVideoStudioUI(node) {
                 monitorCtx.save();
                 monitorCtx.globalAlpha = op;
                 monitorCtx.globalCompositeOperation = bmDef.canvasOp || "source-over";
-                drawFittedTo(monitorCtx);
+                drawLayerTo(monitorCtx);
                 monitorCtx.restore();
+            }
+
+            if (clipBox) {
+                lastRenderedBoxes.push(clipBox);
             }
         }
         monitorCtx.restore();
+
+        updateTransformOverlay();
 
         stageHud.style.display = "flex";
         if (activeHits.length === 0) {
@@ -1975,7 +2667,10 @@ function attachVideoStudioUI(node) {
             const topHit = activeHits[activeHits.length - 1];
             const layersTag = activeHits.length > 1 ? ` [${activeHits.length} layers]` : "";
             const tName = state.videoTracks[topHit.clip.trackIndex]?.name || `V${topHit.clip.trackIndex + 1}`;
-            stageHudLeft.textContent = `${tName} • ${topHit.clip.videoName}${layersTag} (${ow}×${oh})`;
+            const labelName = topHit.clip.mediaType === "text"
+                ? `T: ${(topHit.clip.text || "Text").split(/\r?\n/)[0].slice(0, 22)}`
+                : topHit.clip.videoName;
+            stageHudLeft.textContent = `${tName} • ${labelName}${layersTag} (${ow}×${oh})`;
             stageHudRight.textContent = `${formatClock(globalTimeSec)} / ${formatClock(stats.totalSec)}`;
         }
     }
@@ -2104,6 +2799,23 @@ function attachVideoStudioUI(node) {
         }
     }
 
+    function updatePlayheadOnly(stats = null) {
+        const st = stats || computeTimelineStats();
+        if (st.totalSec > 0) {
+            const curFrame = Math.min(st.totalFrames, Math.floor(globalTimeSec * st.outFps) + 1);
+            timeReadout.textContent = `${formatClock(globalTimeSec)} / ${formatClock(st.totalSec)} (${curFrame}/${st.totalFrames}f)`;
+        } else {
+            timeReadout.textContent = "0.00s / 0.00s";
+        }
+        const metrics = getTimelineLayoutMetrics(st);
+        if (state.clips.length > 0 || state.audioLayers.length > 0) {
+            globalPlayhead.style.display = "block";
+            globalPlayhead.style.left = `${TRACK_HEADER_W + globalTimeSec * metrics.pxPerSec}px`;
+        } else {
+            globalPlayhead.style.display = "none";
+        }
+    }
+
     function playbackTick(nowTs) {
         if (!isPlayingTimeline) return;
         const stats = computeTimelineStats();
@@ -2117,13 +2829,13 @@ function attachVideoStudioUI(node) {
 
         if (globalTimeSec >= stats.totalSec) {
             globalTimeSec = stats.totalSec;
-            syncHeaderAndPlayhead();
+            updatePlayheadOnly(stats);
             stopTimelinePlayback();
             return;
         }
 
         syncVideosToTime(globalTimeSec, true);
-        syncHeaderAndPlayhead();
+        updatePlayheadOnly(stats);
         rafId = requestAnimationFrame(playbackTick);
     }
 
@@ -2173,9 +2885,12 @@ function attachVideoStudioUI(node) {
         }
         inspectorBar.style.display = "flex";
         const tName = state.videoTracks[clip.trackIndex]?.name || `V${clip.trackIndex + 1}`;
-        const icon = clip.mediaType === "image" ? "🖼" : "🎬";
-        inspTag.textContent = `${tName} ${icon} ${clip.videoName || "Clip"}`;
-        inspTag.title = `${tName}: ${clip.videoName}`;
+        const icon = clip.mediaType === "text" ? "T" : (clip.mediaType === "image" ? "🖼" : "🎬");
+        const dispTitle = clip.mediaType === "text"
+            ? ((clip.text || "Text").split(/\r?\n/)[0] || "Text")
+            : (clip.videoName || "Clip");
+        inspTag.textContent = `${tName} ${icon} ${dispTitle}`;
+        inspTag.title = `${tName}: ${dispTitle}`;
 
         selClipBlend.value = normalizeBlendMode(clip.blendMode);
         if (document.activeElement !== inpClipStart) inpClipStart.value = Number(clip.startSec || 0).toFixed(2);
@@ -2183,14 +2898,31 @@ function attachVideoStudioUI(node) {
         if (document.activeElement !== inpClipDur) inpClipDur.value = effDur.toFixed(2);
         inpClipDur.disabled = false;
         fClipDur.style.opacity = "1";
-        fClipDur.title = clip.mediaType === "image"
-            ? "Image display duration in seconds (drag horizontally)"
-            : "Video trimmed duration in seconds — adjusts Out point (drag horizontally)";
+        fClipDur.title = clip.mediaType === "video"
+            ? "Video trimmed duration in seconds — adjusts Out point (drag horizontally)"
+            : "Display duration in seconds (drag horizontally)";
 
         if (document.activeElement !== inpClipOp) inpClipOp.value = String(Math.round((clip.opacity ?? 1) * 100));
         if (document.activeElement !== inpClipScale) inpClipScale.value = String(Math.round((clip.scale ?? 1) * 100));
         if (document.activeElement !== inpClipX) inpClipX.value = String(Math.round((clip.posX ?? 0) * 100));
         if (document.activeElement !== inpClipY) inpClipY.value = String(Math.round((clip.posY ?? 0) * 100));
+
+        if (clip.mediaType === "text") {
+            textInspBox.style.display = "flex";
+            if (document.activeElement !== inpClipText) inpClipText.value = clip.text || "";
+            if (document.activeElement !== selClipFont) {
+                populateFontSelect(inpFontSearch.value, clip.fontPath || "");
+            }
+            if (document.activeElement !== inpTextSize) inpTextSize.value = String(Math.round(clip.fontSize || 64));
+            selTextAlign.value = clip.textAlign || "center";
+            inpTextColor.value = clip.textColor || "#ffffff";
+            inpStrokeColor.value = clip.strokeColor || "#000000";
+            if (document.activeElement !== inpStrokeWidth) inpStrokeWidth.value = String(Math.round(clip.strokeWidth ?? 3));
+            inpBgColor.value = clip.bgColor || "#000000";
+            if (document.activeElement !== inpBgOp) inpBgOp.value = String(Math.round((clip.bgOpacity ?? 0) * 100));
+        } else {
+            textInspBox.style.display = "none";
+        }
     }
 
     function syncHeaderAndPlayhead() {
@@ -2237,10 +2969,11 @@ function attachVideoStudioUI(node) {
             const c = state.clips.find((x) => x.uid === uid);
             if (!c) return;
             const isSel = uid === state.selectedClipUid;
-            const baseCol = c.mediaType === "image" ? "#6d28d9" : "#2f3d56";
+            const baseCol = c.mediaType === "text" ? "#0f766e" : (c.mediaType === "image" ? "#6d28d9" : "#2f3d56");
             b.style.borderColor = isSel ? "#38bdf8" : (c.bypass ? "#334155" : baseCol);
             b.style.zIndex = isSel ? "8" : "4";
         });
+        updateTransformOverlay();
     }
 
     // =========================================================================
@@ -2263,6 +2996,13 @@ function attachVideoStudioUI(node) {
         ctx.scale(dpr, dpr);
         ctx.clearRect(0, 0, cw, ch);
 
+        if (clip.mediaType === "text") {
+            ctx.fillStyle = "#102826";
+            ctx.fillRect(0, 0, cw, ch);
+            ctx.restore();
+            return;
+        }
+
         if (clip.filmstrip === false) {
             ctx.fillStyle = clip.mediaType === "image" ? "#1d1530" : "#121a28";
             ctx.fillRect(0, 0, cw, ch);
@@ -2276,7 +3016,7 @@ function attachVideoStudioUI(node) {
             return;
         }
 
-        if (clip.mediaType === "image") {
+        if (clip.mediaType === "image" || clip.mediaType === "text") {
             const img = ensureMediaElement(clip);
             const drawTiled = () => {
                 if (filmstripJobIds.get(clip.uid) !== jobId || clip.filmstrip === false) return;
@@ -2299,6 +3039,19 @@ function attachVideoStudioUI(node) {
         }
 
         const count = clampNum(Math.ceil(cw / 56), 1, 20, 4);
+        const cacheKey = `${url}|${Number(clip.trimStart || 0).toFixed(4)}|${Number(clip.trimEnd || 1).toFixed(4)}|${count}`;
+        const cachedStrip = filmstripCanvasCache.get(cacheKey);
+        if (cachedStrip) {
+            // Refresh LRU recency
+            filmstripCanvasCache.delete(cacheKey);
+            filmstripCanvasCache.set(cacheKey, cachedStrip);
+            try {
+                ctx.drawImage(cachedStrip, 0, 0, cw, ch);
+            } catch {}
+            ctx.restore();
+            return;
+        }
+
         const cellW = cw / count;
         for (let i = 0; i < count; i++) {
             ctx.fillStyle = i % 2 === 0 ? "#131924" : "#18202e";
@@ -2327,16 +3080,27 @@ function attachVideoStudioUI(node) {
                 clip.width = sampler.videoWidth || clip.width;
                 clip.height = sampler.videoHeight || clip.height;
                 resolveTrackOverlaps(state.clips, clip.trackIndex);
-                persistState(node, state);
+                persistSilent();
                 sampler.removeAttribute("src");
                 ctx.restore();
                 renderTimeline();
                 return;
             }
+            const offCellW = 72;
+            const offH = 56;
+            const offCanvas = document.createElement("canvas");
+            offCanvas.width = count * offCellW;
+            offCanvas.height = offH;
+            const offCtx = offCanvas.getContext("2d");
+            let completedAll = true;
+
             const t0 = dur * clip.trimStart;
             const t1 = Math.max(t0 + 0.01, dur * clip.trimEnd);
             for (let i = 0; i < count; i++) {
-                if (filmstripJobIds.get(clip.uid) !== jobId || clip.filmstrip === false) break;
+                if (filmstripJobIds.get(clip.uid) !== jobId || clip.filmstrip === false) {
+                    completedAll = false;
+                    break;
+                }
                 const ts = clampNum(t0 + ((i + 0.5) / count) * (t1 - t0), 0, Math.max(0, dur - 0.01), 0);
                 sampler.currentTime = ts;
                 await new Promise((resolve) => {
@@ -2344,10 +3108,21 @@ function attachVideoStudioUI(node) {
                     sampler.addEventListener("error", () => resolve(), { once: true });
                     window.setTimeout(resolve, 450);
                 });
-                if (filmstripJobIds.get(clip.uid) !== jobId || clip.filmstrip === false) break;
+                if (filmstripJobIds.get(clip.uid) !== jobId || clip.filmstrip === false) {
+                    completedAll = false;
+                    break;
+                }
                 try {
                     ctx.drawImage(sampler, i * cellW, 0, cellW, ch);
+                    if (offCtx) offCtx.drawImage(sampler, i * offCellW, 0, offCellW, offH);
                 } catch {}
+            }
+            if (completedAll && offCtx) {
+                filmstripCanvasCache.set(cacheKey, offCanvas);
+                if (filmstripCanvasCache.size > 48) {
+                    const oldestKey = filmstripCanvasCache.keys().next().value;
+                    if (oldestKey !== undefined) filmstripCanvasCache.delete(oldestKey);
+                }
             }
         }
         sampler.removeAttribute("src");
@@ -2480,25 +3255,145 @@ function attachVideoStudioUI(node) {
         timelineInner.appendChild(rulerRow);
 
         // ---------------------------------------------------------------------
-        // VIDEO / IMAGE LAYER TRACKS (Top = Vn down to Bottom = V1)
+        // VIDEO / IMAGE / TEXT LAYER TRACKS (Top = V1 Base/最下層 down to Vn Overlay/最前面)
         // ---------------------------------------------------------------------
         const vLaneRefs = []; // { trackIdx, laneEl }
+        const vRowRefs = []; // { trackIdx, rowEl }
         const a0SegByUid = new Map(); // uid -> DOM element for synced trim gray-out
 
-        for (let tIdx = state.videoTracks.length - 1; tIdx >= 0; tIdx--) {
+        const reorderVideoTrack = (fromIdx, toIdx) => {
+            const maxIdx = state.videoTracks.length - 1;
+            const src = Math.max(0, Math.min(maxIdx, fromIdx));
+            const dst = Math.max(0, Math.min(maxIdx, toIdx));
+            if (src === dst) return;
+            if (isPlayingTimeline) stopTimelinePlayback();
+            const [moved] = state.videoTracks.splice(src, 1);
+            state.videoTracks.splice(dst, 0, moved);
+            for (const c of state.clips) {
+                if (c.trackIndex === src) {
+                    c.trackIndex = dst;
+                } else if (src < dst && c.trackIndex > src && c.trackIndex <= dst) {
+                    c.trackIndex -= 1;
+                } else if (src > dst && c.trackIndex >= dst && c.trackIndex < src) {
+                    c.trackIndex += 1;
+                }
+            }
+            state.videoTracks.forEach((tr, i) => { tr.name = `V${i + 1}`; });
+            persistEdit();
+            renderTimeline();
+            drawCompositeMonitor();
+        };
+
+        for (let tIdx = 0; tIdx < state.videoTracks.length; tIdx++) {
             const track = state.videoTracks[tIdx];
             const trackClips = state.clips.filter((c) => c.trackIndex === tIdx);
-            const hasFilmstripOnTrack = trackClips.some((c) => c.filmstrip !== false);
-            const trackH = trackClips.length === 0 ? 34 : (hasFilmstripOnTrack ? 50 : 32);
+            const hasFilmstripOnTrack = trackClips.some((c) => c.mediaType !== "text" && c.filmstrip !== false);
+            const trackH = trackClips.length === 0 ? 34 : (hasFilmstripOnTrack ? 50 : 34);
             const tRow = makeRow(`${trackH}px`);
             const tHdr = makeStickyHeader(tIdx === 0 ? "#131b27" : "#16192a");
+            vRowRefs.push({ trackIdx: tIdx, rowEl: tRow });
 
             const hTop = document.createElement("div");
             hTop.style.cssText = "display:flex;align-items:center;gap:3px;";
 
+            const canReorder = state.videoTracks.length > 1;
+            const dragGrip = document.createElement("span");
+            dragGrip.textContent = "⋮⋮";
+            dragGrip.title = canReorder ? "Drag to reorder layer (top = background, bottom = foreground)" : "Layer grip";
+            dragGrip.style.cssText = `
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                width: 12px;
+                height: 16px;
+                font-size: 10px;
+                line-height: 1;
+                letter-spacing: -1.5px;
+                color: ${canReorder ? "#8fa1bc" : "#3b475e"};
+                cursor: ${canReorder ? "grab" : "default"};
+                flex-shrink: 0;
+                user-select: none;
+            `;
+            dragGrip.addEventListener("pointerdown", (e) => {
+                e.stopPropagation();
+                if (!canReorder || e.button !== 0) return;
+                e.preventDefault();
+                try { dragGrip.setPointerCapture(e.pointerId); } catch {}
+
+                dragGrip.style.cursor = "grabbing";
+                dragGrip.style.color = "#38bdf8";
+                tRow.style.opacity = "0.52";
+                tHdr.style.outline = "1px solid #38bdf8";
+
+                const dropGuide = document.createElement("div");
+                dropGuide.style.cssText = `
+                    position: absolute;
+                    left: 0;
+                    right: 0;
+                    height: 2px;
+                    background: #38bdf8;
+                    box-shadow: 0 0 6px #38bdf8;
+                    pointer-events: none;
+                    z-index: 45;
+                    display: none;
+                `;
+                timelineInner.appendChild(dropGuide);
+
+                let insertSlot = tIdx;
+
+                const updateGuide = (clientY) => {
+                    const innerRect = timelineInner.getBoundingClientRect();
+                    const scale = getElementScale(timelineInner);
+                    let slot = vRowRefs.length;
+                    let guideScreenY = 0;
+
+                    for (let i = 0; i < vRowRefs.length; i++) {
+                        const r = vRowRefs[i].rowEl.getBoundingClientRect();
+                        const midY = (r.top + r.bottom) * 0.5;
+                        if (clientY < midY) {
+                            slot = i;
+                            guideScreenY = r.top;
+                            break;
+                        }
+                        guideScreenY = r.bottom;
+                    }
+                    insertSlot = slot;
+                    const localTop = (guideScreenY - innerRect.top) / Math.max(0.05, scale);
+                    dropGuide.style.top = `${Math.max(0, Math.round(localTop) - 1)}px`;
+                    dropGuide.style.display = "block";
+                };
+
+                updateGuide(e.clientY);
+
+                const onMove = (ev) => {
+                    updateGuide(ev.clientY);
+                };
+
+                const onUp = (ev) => {
+                    dragGrip.style.cursor = "grab";
+                    dragGrip.style.color = "#8fa1bc";
+                    tRow.style.opacity = "1";
+                    tHdr.style.outline = "";
+                    dropGuide.remove();
+                    try { dragGrip.releasePointerCapture(ev.pointerId); } catch {}
+                    dragGrip.removeEventListener("pointermove", onMove);
+                    dragGrip.removeEventListener("pointerup", onUp);
+                    dragGrip.removeEventListener("pointercancel", onUp);
+
+                    const toIdx = insertSlot > tIdx ? insertSlot - 1 : insertSlot;
+                    if (toIdx !== tIdx) {
+                        reorderVideoTrack(tIdx, toIdx);
+                    }
+                };
+
+                dragGrip.addEventListener("pointermove", onMove);
+                dragGrip.addEventListener("pointerup", onUp);
+                dragGrip.addEventListener("pointercancel", onUp);
+            });
+
             const tBadge = document.createElement("span");
             tBadge.textContent = track.name || `V${tIdx + 1}`;
-            tBadge.style.cssText = `font-size:9.5px;font-weight:800;color:${tIdx === 0 ? "#38bdf8" : "#a5b4fc"};min-width:22px;`;
+            tBadge.style.cssText = `font-size:9.5px;font-weight:800;color:${tIdx === 0 ? "#38bdf8" : "#a5b4fc"};min-width:19px;`;
 
             const visBtn = document.createElement("button");
             visBtn.type = "button";
@@ -2519,7 +3414,7 @@ function attachVideoStudioUI(node) {
             visBtn.addEventListener("click", (e) => {
                 e.stopPropagation();
                 track.visible = !track.visible;
-                persistState(node, state);
+                persistEdit();
                 renderTimeline();
                 drawCompositeMonitor();
             });
@@ -2543,11 +3438,11 @@ function attachVideoStudioUI(node) {
             tMuteBtn.addEventListener("click", (e) => {
                 e.stopPropagation();
                 track.muted = !track.muted;
-                persistState(node, state);
+                persistEdit();
                 renderTimeline();
             });
 
-            hTop.append(tBadge, visBtn, tMuteBtn);
+            hTop.append(dragGrip, tBadge, visBtn, tMuteBtn);
 
             if (state.videoTracks.length > 1) {
                 const delTrackBtn = document.createElement("button");
@@ -2567,7 +3462,7 @@ function attachVideoStudioUI(node) {
                     state.videoTracks.splice(tIdx, 1);
                     state.videoTracks.forEach((tr, i) => { tr.name = `V${i + 1}`; });
                     resolveTrackOverlaps(state.clips, targetIdx);
-                    persistState(node, state);
+                    persistEdit();
                     renderTimeline();
                     drawCompositeMonitor();
                 });
@@ -2650,10 +3545,13 @@ function attachVideoStudioUI(node) {
                 const blockW = Math.max(36, Math.round(effDur * pxPerSec));
                 const isSel = clip.uid === state.selectedClipUid;
                 const isImg = clip.mediaType === "image";
+                const isTxt = clip.mediaType === "text";
+                const isStatic = isImg || isTxt;
+                const clipLabel = isTxt ? ((clip.text || "Text").split(/\r?\n/)[0] || "Text") : (clip.videoName || (isImg ? "Image" : "Video"));
 
                 const block = document.createElement("div");
                 block.dataset.clipUid = clip.uid;
-                block.title = `${clip.videoName} • Start: ${clip.startSec.toFixed(2)}s • Dur: ${effDur.toFixed(2)}s\nDrag body to move freely • Drag left/right edges to trim`;
+                block.title = `${clipLabel} • Start: ${clip.startSec.toFixed(2)}s • Dur: ${effDur.toFixed(2)}s\nDrag body to move freely • Drag left/right edges to trim`;
                 block.style.cssText = `
                     position: absolute;
                     top: 3px;
@@ -2661,8 +3559,8 @@ function attachVideoStudioUI(node) {
                     left: ${leftPx}px;
                     width: ${blockW}px;
                     box-sizing: border-box;
-                    background: ${isImg ? "#1c1530" : "#141b27"};
-                    border: 1.5px solid ${isSel ? "#38bdf8" : (clip.bypass ? "#334155" : (isImg ? "#6d28d9" : "#2f3d56"))};
+                    background: ${isTxt ? "#102826" : (isImg ? "#1c1530" : "#141b27")};
+                    border: 1.5px solid ${isSel ? "#38bdf8" : (clip.bypass ? "#334155" : (isTxt ? "#0f766e" : (isImg ? "#6d28d9" : "#2f3d56")))};
                     border-radius: 4px;
                     overflow: hidden;
                     opacity: ${clip.bypass ? "0.42" : "1"};
@@ -2686,11 +3584,12 @@ function attachVideoStudioUI(node) {
                 `;
 
                 const kindIcon = document.createElement("span");
-                kindIcon.textContent = isImg ? "🖼" : "🎬";
-                kindIcon.style.cssText = "font-size:8.5px;flex-shrink:0;";
+                kindIcon.textContent = isTxt ? "T" : (isImg ? "🖼" : "🎬");
+                kindIcon.style.cssText = `font-size:8.5px;font-weight:800;color:${isTxt ? "#5eead4" : "inherit"};flex-shrink:0;`;
 
                 const titleEl = document.createElement("span");
-                titleEl.textContent = clip.videoName || (isImg ? "Image" : "Video");
+                titleEl.dataset.clipTitleUid = clip.uid;
+                titleEl.textContent = clipLabel;
                 titleEl.style.cssText = "flex:1 1 0%;min-width:0;font-size:9px;font-weight:700;color:#e6ecf5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
 
                 const microBtnCss = `
@@ -2709,7 +3608,7 @@ function attachVideoStudioUI(node) {
 
                 topOverlay.append(kindIcon, titleEl);
 
-                if (!isImg) {
+                if (!isStatic) {
                     const fsOn = clip.filmstrip !== false;
                     const fsClipBtn = document.createElement("button");
                     fsClipBtn.type = "button";
@@ -2720,7 +3619,7 @@ function attachVideoStudioUI(node) {
                     fsClipBtn.addEventListener("click", (e) => {
                         e.stopPropagation();
                         clip.filmstrip = clip.filmstrip === false;
-                        persistState(node, state);
+                        persistEdit();
                         renderTimeline();
                     });
 
@@ -2733,7 +3632,7 @@ function attachVideoStudioUI(node) {
                     muteClipBtn.addEventListener("click", (e) => {
                         e.stopPropagation();
                         clip.audioMuted = !clip.audioMuted;
-                        persistState(node, state);
+                        persistEdit();
                         renderTimeline();
                     });
                     topOverlay.append(fsClipBtn, muteClipBtn);
@@ -2748,7 +3647,7 @@ function attachVideoStudioUI(node) {
                 bypClipBtn.addEventListener("click", (e) => {
                     e.stopPropagation();
                     clip.bypass = !clip.bypass;
-                    persistState(node, state);
+                    persistEdit();
                     renderTimeline();
                     drawCompositeMonitor();
                 });
@@ -2762,13 +3661,13 @@ function attachVideoStudioUI(node) {
                 delClipBtn.addEventListener("click", (e) => {
                     e.stopPropagation();
                     if (isPlayingTimeline) stopTimelinePlayback();
-                    releaseClipMedia(clip.uid);
+                    releaseClipMedia(clip.uid, true);
                     const cIdx = state.clips.indexOf(clip);
                     if (cIdx >= 0) state.clips.splice(cIdx, 1);
                     if (state.selectedClipUid === clip.uid) {
                         state.selectedClipUid = state.clips[0]?.uid || "";
                     }
-                    persistState(node, state);
+                    persistEdit();
                     renderTimeline();
                     drawCompositeMonitor();
                 });
@@ -2791,7 +3690,7 @@ function attachVideoStudioUI(node) {
                     background: rgba(8,12,18,0.82);
                     border-radius: 2px;
                     font-size: 8px;
-                    color: ${isImg ? "#d8b4fe" : "#93c5fd"};
+                    color: ${isTxt ? "#5eead4" : (isImg ? "#d8b4fe" : "#93c5fd")};
                     font-variant-numeric: tabular-nums;
                     pointer-events: none;
                 `;
@@ -2799,27 +3698,27 @@ function attachVideoStudioUI(node) {
 
                 // Left & Right Trim Handles
                 const trimL = document.createElement("div");
-                trimL.title = isImg ? "Drag to trim/extend Start & Duration" : "Drag to trim In point (gray-out preview, release to cut)";
+                trimL.title = isStatic ? "Drag to trim/extend Start & Duration" : "Drag to trim In point (gray-out preview, release to cut)";
                 trimL.style.cssText = `
                     position: absolute;
                     top: 0;
                     bottom: 0;
                     left: 0;
                     width: 6px;
-                    background: ${isImg ? "rgba(167,139,250,0.9)" : "rgba(76,201,240,0.88)"};
+                    background: ${isTxt ? "rgba(20,184,166,0.9)" : (isImg ? "rgba(167,139,250,0.9)" : "rgba(76,201,240,0.88)")};
                     cursor: ew-resize;
                     z-index: 9;
                 `;
 
                 const trimR = document.createElement("div");
-                trimR.title = isImg ? "Drag to trim/extend Image duration" : "Drag to trim Out point (gray-out preview, release to cut)";
+                trimR.title = isStatic ? "Drag to trim/extend Duration" : "Drag to trim Out point (gray-out preview, release to cut)";
                 trimR.style.cssText = `
                     position: absolute;
                     top: 0;
                     bottom: 0;
                     right: 0;
                     width: 6px;
-                    background: ${isImg ? "rgba(192,132,252,0.9)" : "rgba(244,114,182,0.88)"};
+                    background: ${isTxt ? "rgba(45,212,191,0.9)" : (isImg ? "rgba(192,132,252,0.9)" : "rgba(244,114,182,0.88)")};
                     cursor: ew-resize;
                     z-index: 9;
                 `;
@@ -2846,8 +3745,8 @@ function attachVideoStudioUI(node) {
                         const { prevEnd, nextStart } = getClipTrackBounds(state.clips, clip);
                         const edgeSnapThresh = Math.min(0.22, 9 / Math.max(6, pxPerSec));
                         const guideColor = isStart
-                            ? (isImg ? "#a78bfa" : "#4cc9f0")
-                            : (isImg ? "#c084fc" : "#f472b6");
+                            ? (isTxt ? "#14b8a6" : (isImg ? "#a78bfa" : "#4cc9f0"))
+                            : (isTxt ? "#2dd4bf" : (isImg ? "#c084fc" : "#f472b6"));
 
                         let pendStartSec = origStartSec;
                         let pendTrimStart = origTrimStart;
@@ -2935,7 +3834,7 @@ function attachVideoStudioUI(node) {
                             let previewGlobalSec = origStartSec;
                             let bumpedEdgeSec = null;
 
-                            if (isImg) {
+                            if (isStatic) {
                                 if (isStart) {
                                     let targetStart = origStartSec + dxSec;
                                     const maxStart = Math.max(prevEnd, origRightEdgeSec - 0.05);
@@ -3017,7 +3916,7 @@ function attachVideoStudioUI(node) {
                                 }
                             }
 
-                            const pendDur = isImg ? pendDispDur : Math.max(0.04, nativeDur * (pendTrimEnd - pendTrimStart));
+                            const pendDur = isStatic ? pendDispDur : Math.max(0.04, nativeDur * (pendTrimEnd - pendTrimStart));
                             botBadge.textContent = `✂ ${pendStartSec.toFixed(2)}s • ${pendDur.toFixed(2)}s`;
 
                             if (bumpedEdgeSec !== null) {
@@ -3051,7 +3950,7 @@ function attachVideoStudioUI(node) {
 
                             // Live preview exact cut frame & track yellow playhead along guide!
                             globalTimeSec = Math.max(0, previewGlobalSec);
-                            if (!isImg) {
+                            if (!isStatic) {
                                 const el = ensureMediaElement(clip);
                                 if (el && el.tagName === "VIDEO") {
                                     const localTarget = isStart ? pendTrimStart * nativeDur : pendTrimEnd * nativeDur;
@@ -3076,7 +3975,7 @@ function attachVideoStudioUI(node) {
                             clip.trimStart = pendTrimStart;
                             clip.trimEnd = pendTrimEnd;
                             clip.displayDuration = pendDispDur;
-                            persistState(node, state);
+                            persistEdit();
                             renderTimeline();
                             seekGlobalTimeline(isStart ? clip.startSec : Math.max(clip.startSec, clip.startSec + getClipEffectiveDuration(clip) - 0.01));
                         };
@@ -3232,7 +4131,7 @@ function attachVideoStudioUI(node) {
                             );
                             clip.trackIndex = hoveredTrackIdx;
                             clip.startSec = finalResolved.startSec;
-                            persistState(node, state);
+                            persistEdit();
                             renderTimeline();
                             drawCompositeMonitor();
                         } else {
@@ -3284,7 +4183,7 @@ function attachVideoStudioUI(node) {
         origMuteBtn.addEventListener("click", (e) => {
             e.stopPropagation();
             state.origAudioEnabled = !state.origAudioEnabled;
-            persistState(node, state);
+            persistEdit();
             renderTimeline();
         });
 
@@ -3306,7 +4205,7 @@ function attachVideoStudioUI(node) {
         a0Gain.addEventListener("input", () => {
             state.origAudioGain = clampNum((parseFloat(a0Gain.value) || 0) / 100, 0, 2, 1);
             a0Gain.title = `Original Audio gain (${Math.round(state.origAudioGain * 100)}%)`;
-            persistState(node, state);
+            persistEdit("a0Gain");
             renderTimeline();
         });
 
@@ -3439,7 +4338,7 @@ function attachVideoStudioUI(node) {
             lMuteBtn.addEventListener("click", (e) => {
                 e.stopPropagation();
                 layer.enabled = !layer.enabled;
-                persistState(node, state);
+                persistEdit();
                 renderTimeline();
             });
 
@@ -3485,7 +4384,7 @@ function attachVideoStudioUI(node) {
             loopBtn.addEventListener("click", (e) => {
                 e.stopPropagation();
                 layer.loop = !layer.loop;
-                persistState(node, state);
+                persistEdit();
                 renderTimeline();
             });
 
@@ -3497,13 +4396,8 @@ function attachVideoStudioUI(node) {
             delLayerBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
             delLayerBtn.addEventListener("click", (e) => {
                 e.stopPropagation();
-                const b = audioBlobUrls.get(layer.uid);
-                if (b) {
-                    try { URL.revokeObjectURL(b); } catch {}
-                    audioBlobUrls.delete(layer.uid);
-                }
                 state.audioLayers.splice(lIdx, 1);
-                persistState(node, state);
+                persistEdit();
                 renderTimeline();
             });
 
@@ -3541,7 +4435,7 @@ function attachVideoStudioUI(node) {
                 layer.audioPath = lSelect.value;
                 layer.audioName = lSelect.value.split(/[\\/]/).pop() || "";
                 layer.duration = 0;
-                persistState(node, state);
+                persistEdit();
                 renderTimeline();
             });
 
@@ -3559,7 +4453,7 @@ function attachVideoStudioUI(node) {
             lGainSlider.addEventListener("input", () => {
                 layer.gain = clampNum((parseFloat(lGainSlider.value) || 0) / 100, 0, 2, 1);
                 lGainSlider.title = `Gain: ${Math.round(layer.gain * 100)}%`;
-                persistState(node, state);
+                persistEdit(`aGain_${layer.uid}`);
                 renderTimeline();
             });
 
@@ -3654,7 +4548,7 @@ function attachVideoStudioUI(node) {
                     aBlock.removeEventListener("pointermove", onMove);
                     aBlock.removeEventListener("pointerup", onUp);
                     aBlock.removeEventListener("pointercancel", onUp);
-                    persistState(node, state);
+                    persistEdit();
                     renderTimeline();
                 };
                 aBlock.addEventListener("pointermove", onMove);
@@ -3740,7 +4634,7 @@ function attachVideoStudioUI(node) {
                         layer.offsetSec = pendOff;
                         layer.trimStart = pendTs;
                         layer.trimEnd = pendTe;
-                        persistState(node, state);
+                        persistEdit();
                         renderTimeline();
                     };
                     handleEl.addEventListener("pointermove", onMove);
@@ -3759,7 +4653,7 @@ function attachVideoStudioUI(node) {
                 if (!info || !aBlock.isConnected) return;
                 if (info.duration > 0 && (!layer.duration || Math.abs(layer.duration - info.duration) > 0.05)) {
                     layer.duration = info.duration;
-                    persistState(node, state);
+                    persistSilent();
                     renderTimeline();
                     return;
                 }
@@ -3858,7 +4752,7 @@ function attachVideoStudioUI(node) {
                     uploadImageFile(file)
                         .then((uploadedName) => {
                             clip.videoPath = uploadedName;
-                            persistState(node, state);
+                            persistSilent();
                         })
                         .catch((err) => console.warn(`[${EXT_NAME}] Image upload failed:`, err));
                 } else {
@@ -3867,12 +4761,12 @@ function attachVideoStudioUI(node) {
                     })
                         .then((uploadedPath) => {
                             clip.videoPath = uploadedPath;
-                            persistState(node, state);
+                            persistSilent();
                             renderTimeline();
                         })
                         .catch((err) => console.warn(`[${EXT_NAME}] Video upload failed:`, err))
                         .finally(() => {
-                            addMediaBtn.textContent = "+ Media (Video / Image)";
+                            addMediaBtn.textContent = "+ Media";
                         });
                 }
             }
@@ -3881,7 +4775,7 @@ function attachVideoStudioUI(node) {
         if (firstNewClip) {
             state.selectedClipUid = firstNewClip.uid;
         }
-        persistState(node, state);
+        persistEdit();
         renderTimeline();
         if (firstNewClip) {
             seekGlobalTimeline(firstNewClip.startSec);
@@ -3909,14 +4803,14 @@ function attachVideoStudioUI(node) {
         }
         const blobUrl = URL.createObjectURL(file);
         audioBlobUrls.set(layer.uid, blobUrl);
-        persistState(node, state);
+        persistEdit();
         renderTimeline();
 
         if (!hasLocalPath) {
             try {
                 const uploadedPath = await sendChunkedFile(file, "/jvx_audio_chunk", "audio.wav");
                 layer.audioPath = uploadedPath;
-                persistState(node, state);
+                persistSilent();
                 renderTimeline();
             } catch (err) {
                 console.warn(`[${EXT_NAME}] Audio upload failed:`, err);
@@ -3924,16 +4818,359 @@ function attachVideoStudioUI(node) {
         }
     }
 
+    function flashButtonLabel(btn, tempText, origText, borderCol = "#10b981", durationMs = 1500) {
+        if (!btn) return;
+        const prevBorder = btn.style.borderColor;
+        btn.textContent = tempText;
+        btn.style.borderColor = borderCol;
+        window.setTimeout(() => {
+            if (!btn.isConnected) return;
+            btn.textContent = origText;
+            btn.style.borderColor = prevBorder || "#475569";
+        }, durationMs);
+    }
+
+    function buildProjectPayload() {
+        return {
+            format: "jvX-VideoStudio-Project",
+            version: 1,
+            savedAt: new Date().toISOString(),
+            output: {
+                width: Math.max(0, Math.round(Number(wWidth?.value ?? 0))),
+                height: Math.max(0, Math.round(Number(wHeight?.value ?? 0))),
+                multiple: Math.max(1, Math.round(Number(wMult?.value ?? 32))),
+                fps: clampNum(Number(wFps?.value ?? 24.0), 1, 120, 24.0),
+                method: String(wMethod?.value ?? "crop"),
+                resample: String(wResample?.value ?? "lanczos"),
+            },
+            state: serializeForBackend(state),
+        };
+    }
+
+    function showInAppConfirmDialog({ title, message, confirmLabel = "Confirm", cancelLabel = "Cancel" }) {
+        // 1. Prefer ComfyUI Frontend native dialog API (app.extensionManager.dialog.confirm)
+        try {
+            const dlg = app?.extensionManager?.dialog;
+            if (dlg && typeof dlg.confirm === "function") {
+                return Promise.resolve(
+                    dlg.confirm({
+                        title: title || "Confirm",
+                        message: message || "",
+                        type: "default",
+                    })
+                ).then((res) => Boolean(res));
+            }
+        } catch {}
+
+        // 2. Fallback: in-app ComfyUI-styled dark modal overlay (no browser window.confirm)
+        return new Promise((resolve) => {
+            const overlay = document.createElement("div");
+            overlay.style.cssText = `
+                position: fixed;
+                inset: 0;
+                z-index: 99999;
+                background: rgba(5, 8, 14, 0.68);
+                backdrop-filter: blur(2px);
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                font-family: system-ui, -apple-system, sans-serif;
+            `;
+
+            const card = document.createElement("div");
+            card.style.cssText = `
+                width: min(380px, calc(100vw - 32px));
+                background: #171d28;
+                border: 1px solid #334155;
+                border-radius: 8px;
+                box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
+                padding: 14px 16px;
+                color: #e6ecf5;
+                display: flex;
+                flex-direction: column;
+                gap: 10px;
+                box-sizing: border-box;
+            `;
+
+            const h = document.createElement("div");
+            h.textContent = title || "Confirm";
+            h.style.cssText = "font-size:13px;font-weight:700;color:#f8fafc;";
+
+            const body = document.createElement("div");
+            body.textContent = message || "";
+            body.style.cssText = "font-size:11.5px;line-height:1.5;color:#cbd5e1;white-space:pre-line;";
+
+            const btnRow = document.createElement("div");
+            btnRow.style.cssText = "display:flex;justify-content:flex-end;gap:8px;margin-top:4px;";
+
+            const btnCancel = document.createElement("button");
+            btnCancel.type = "button";
+            btnCancel.textContent = cancelLabel;
+            btnCancel.style.cssText = `
+                height: 28px;
+                padding: 0 12px;
+                background: #202938;
+                color: #cbd5e1;
+                border: 1px solid #475569;
+                border-radius: 5px;
+                font-size: 11px;
+                font-weight: 600;
+                cursor: pointer;
+            `;
+
+            const btnOk = document.createElement("button");
+            btnOk.type = "button";
+            btnOk.textContent = confirmLabel;
+            btnOk.style.cssText = `
+                height: 28px;
+                padding: 0 12px;
+                background: #1e3a5f;
+                color: #e0f2fe;
+                border: 1px solid #38bdf8;
+                border-radius: 5px;
+                font-size: 11px;
+                font-weight: 700;
+                cursor: pointer;
+            `;
+
+            let settled = false;
+            const cleanup = (val) => {
+                if (settled) return;
+                settled = true;
+                window.removeEventListener("keydown", onKey, true);
+                overlay.remove();
+                resolve(Boolean(val));
+            };
+
+            const onKey = (ev) => {
+                if (ev.key === "Escape") {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    cleanup(false);
+                } else if (ev.key === "Enter") {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    cleanup(true);
+                }
+            };
+
+            overlay.addEventListener("pointerdown", (ev) => {
+                ev.stopPropagation();
+                if (ev.target === overlay) cleanup(false);
+            });
+            card.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+            btnCancel.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                cleanup(false);
+            });
+            btnOk.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                cleanup(true);
+            });
+
+            btnRow.append(btnCancel, btnOk);
+            card.append(h, body, btnRow);
+            overlay.appendChild(card);
+            document.body.appendChild(overlay);
+            window.addEventListener("keydown", onKey, true);
+            try { btnCancel.focus(); } catch {}
+        });
+    }
+
+    async function resetProjectWithConfirm() {
+        const ok = await showInAppConfirmDialog({
+            title: "New Project — jvX-Video Studio",
+            message: "Clear the current timeline and output settings to start a new project?\n(You can still restore them with Undo / Ctrl+Z.)",
+            confirmLabel: "Confirm",
+            cancelLabel: "Cancel",
+        });
+        if (!ok) return false;
+
+        if (isPlayingTimeline) stopTimelinePlayback();
+
+        // Keep blob URLs alive so Undo can immediately restore local clips/audio if needed
+        for (const uid of [...mediaElements.keys()]) {
+            releaseClipMedia(uid, true);
+        }
+
+        const keepSize = isSizePair(state.size) ? [...state.size] : [BOUNDS.defaultW, BOUNDS.defaultH];
+        const keepVol = state.volume;
+        const keepMuted = state.muted;
+
+        state = normalizeState({
+            ...defaultState(),
+            uiSize: keepSize,
+            size: keepSize,
+            volume: keepVol,
+            muted: keepMuted,
+        });
+
+        const setWVal = (widget, val) => {
+            if (!widget) return;
+            widget.value = val;
+            if (typeof widget.callback === "function") {
+                try { widget.callback(val); } catch {}
+            }
+        };
+        setWVal(wWidth, 0);
+        setWVal(wHeight, 0);
+        setWVal(wMult, 32);
+        setWVal(wFps, 24.0);
+        if (methodOpts.includes("crop")) setWVal(wMethod, "crop");
+        if (resampleOpts.includes("lanczos")) setWVal(wResample, "lanczos");
+
+        persistEdit();
+        renderTimeline();
+        seekGlobalTimeline(0);
+        drawCompositeMonitor();
+        node.setDirtyCanvas?.(true, true);
+        flashButtonLabel(newProjBtn, "✓ New", "📄 New", "#10b981");
+        return true;
+    }
+
+    async function saveProjectToFile() {
+        const payload = buildProjectPayload();
+        const jsonStr = JSON.stringify(payload, null, 2);
+        const now = new Date();
+        const pad2 = (n) => String(n).padStart(2, "0");
+        const stamp = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}_${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
+        const suggestedName = `jvx_studio_${stamp}.jvxstudio.json`;
+
+        if (typeof window.showSaveFilePicker === "function") {
+            try {
+                const handle = await window.showSaveFilePicker({
+                    suggestedName,
+                    types: [
+                        {
+                            description: "jvX-Video Studio Project",
+                            accept: { "application/json": [".jvxstudio.json", ".json"] },
+                        },
+                    ],
+                });
+                const writable = await handle.createWritable();
+                await writable.write(jsonStr);
+                await writable.close();
+                flashButtonLabel(saveProjBtn, "✓ Saved", "💾 Save", "#10b981");
+                return;
+            } catch (err) {
+                if (err && err.name === "AbortError") return;
+            }
+        }
+
+        try {
+            const blob = new Blob([jsonStr], { type: "application/json" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = suggestedName;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            window.setTimeout(() => {
+                try { URL.revokeObjectURL(url); } catch {}
+            }, 2000);
+            flashButtonLabel(saveProjBtn, "✓ Saved", "💾 Save", "#10b981");
+        } catch (err) {
+            console.warn(`[${EXT_NAME}] Project save failed:`, err);
+            flashButtonLabel(saveProjBtn, "⚠ Error", "💾 Save", "#ef4444");
+        }
+    }
+
+    function applyProjectPayload(rawObj) {
+        if (!rawObj || typeof rawObj !== "object") {
+            throw new Error("Invalid project JSON");
+        }
+        const isWrapped = rawObj.format === "jvX-VideoStudio-Project" && rawObj.state && typeof rawObj.state === "object";
+        const rawState = isWrapped
+            ? rawObj.state
+            : (Array.isArray(rawObj.clips) || Array.isArray(rawObj.videoTracks) ? rawObj : null);
+        if (!rawState) {
+            throw new Error("Not a jvX-Video Studio project file");
+        }
+
+        if (isPlayingTimeline) stopTimelinePlayback();
+
+        for (const uid of [...mediaElements.keys()]) {
+            releaseClipMedia(uid);
+        }
+        for (const u of audioBlobUrls.values()) {
+            try { URL.revokeObjectURL(u); } catch {}
+        }
+        audioBlobUrls.clear();
+        filmstripCanvasCache.clear();
+
+        // Keep current node canvas dimensions so loading a project does not resize the node unexpectedly
+        const keepSize = isSizePair(state.size) ? [...state.size] : [BOUNDS.defaultW, BOUNDS.defaultH];
+        state = normalizeState({
+            ...rawState,
+            uiSize: keepSize,
+            size: keepSize,
+        });
+
+        const out = isWrapped && rawObj.output && typeof rawObj.output === "object" ? rawObj.output : null;
+        if (out) {
+            const setWVal = (widget, val) => {
+                if (!widget) return;
+                widget.value = val;
+                if (typeof widget.callback === "function") {
+                    try { widget.callback(val); } catch {}
+                }
+            };
+            if (Number.isFinite(Number(out.width))) setWVal(wWidth, Math.max(0, Math.round(Number(out.width))));
+            if (Number.isFinite(Number(out.height))) setWVal(wHeight, Math.max(0, Math.round(Number(out.height))));
+            if (Number.isFinite(Number(out.multiple))) setWVal(wMult, Math.max(1, Math.round(Number(out.multiple))));
+            if (Number.isFinite(Number(out.fps))) setWVal(wFps, clampNum(Number(out.fps), 1, 120, 24.0));
+            if (typeof out.method === "string" && methodOpts.includes(out.method)) setWVal(wMethod, out.method);
+            if (typeof out.resample === "string" && resampleOpts.includes(out.resample)) setWVal(wResample, out.resample);
+        }
+
+        for (const c of state.clips) {
+            ensureMediaElement(c);
+        }
+        persistEdit();
+        renderTimeline();
+        seekGlobalTimeline(0);
+        fetchSystemFonts().then(() => {
+            if (isLiveGraphNode(node)) {
+                syncInspectorBar();
+                drawCompositeMonitor();
+            }
+        });
+        node.setDirtyCanvas?.(true, true);
+    }
+
+    async function loadProjectFromFile(file) {
+        if (!file) return false;
+        try {
+            const text = await file.text();
+            const parsed = JSON.parse(text);
+            applyProjectPayload(parsed);
+            flashButtonLabel(loadProjBtn, "✓ Loaded", "📂 Load", "#10b981");
+            return true;
+        } catch (err) {
+            console.warn(`[${EXT_NAME}] Project load failed:`, err);
+            flashButtonLabel(loadProjBtn, "⚠ Invalid", "📂 Load", "#ef4444");
+            return false;
+        }
+    }
+
     async function handleDroppedFiles(fileList, targetTrackIdx = 0, dropSec = null) {
         const mediaFiles = [];
         const audFiles = [];
+        let projectFile = null;
         for (const f of Array.from(fileList || [])) {
             const low = (f.name || "").toLowerCase();
-            if (f.type?.startsWith("audio/") || AUD_EXT_RE.test(low)) {
+            if (low.endsWith(".jvxstudio.json") || low.endsWith(".json") || f.type === "application/json") {
+                if (!projectFile) projectFile = f;
+            } else if (f.type?.startsWith("audio/") || AUD_EXT_RE.test(low)) {
                 audFiles.push(f);
             } else {
                 mediaFiles.push(f);
             }
+        }
+        if (projectFile) {
+            await loadProjectFromFile(projectFile);
+            if (!mediaFiles.length && !audFiles.length) return;
         }
         if (mediaFiles.length) await ingestMediaFiles(mediaFiles, targetTrackIdx, dropSec);
         for (const af of audFiles) await ingestAudioFileToLayer(af, null);
@@ -3955,11 +5192,53 @@ function attachVideoStudioUI(node) {
         hiddenMediaPicker.value = "";
     });
 
+    addTextBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (isPlayingTimeline) stopTimelinePlayback();
+        // Prefer foreground overlay track (last track) if multiple tracks exist
+        const targetTr = state.videoTracks.length > 1 ? state.videoTracks.length - 1 : 0;
+        const startSec = roundTimeMs(globalTimeSec);
+        const clip = normalizeClip(
+            {
+                mediaType: "text",
+                trackIndex: targetTr,
+                startSec,
+                videoName: "Text",
+                text: "Text",
+                displayDuration: 3.0,
+                fontSize: 64,
+                textColor: "#ffffff",
+                strokeColor: "#000000",
+                strokeWidth: 3,
+                textAlign: "center",
+                bgColor: "#000000",
+                bgOpacity: 0.0,
+            },
+            state.clips.length,
+            Math.max(0, state.videoTracks.length - 1)
+        );
+        const placed = resolveClipPositionOnTrack(
+            state.clips,
+            clip.trackIndex,
+            startSec,
+            getClipEffectiveDuration(clip),
+            clip.uid,
+            { snapThresholdSec: 0.1 }
+        );
+        clip.startSec = placed.startSec;
+        state.clips.push(clip);
+        state.selectedClipUid = clip.uid;
+        persistEdit();
+        renderTimeline();
+        seekGlobalTimeline(clip.startSec);
+        fetchSystemFonts().then(() => syncInspectorBar());
+    });
+
     addVTrackBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         const nextNum = state.videoTracks.length + 1;
         state.videoTracks.push(normalizeTrack({ name: `V${nextNum}`, visible: true, muted: false }, nextNum - 1));
-        persistState(node, state);
+        persistEdit();
         renderTimeline();
     });
 
@@ -3979,7 +5258,7 @@ function attachVideoStudioUI(node) {
                 state.audioLayers.length
             )
         );
-        persistState(node, state);
+        persistEdit();
         renderTimeline();
     });
 
@@ -4011,11 +5290,139 @@ function attachVideoStudioUI(node) {
         else startTimelinePlayback();
     };
 
-    stage.addEventListener("pointerdown", (e) => e.stopPropagation());
+    // Stage interactive selection, drag-to-move, corner-handle resize, and double-click playback
+    const clientToCanvasCoords = (clientX, clientY) => {
+        const stageRect = stage.getBoundingClientRect();
+        const scale = getElementScale(stage);
+        const localX = (clientX - stageRect.left) / Math.max(0.05, scale);
+        const localY = (clientY - stageRect.top) / Math.max(0.05, scale);
+        const disp = getStageCanvasDisplayRect();
+        return {
+            x: (localX - disp.left) / Math.max(1e-4, disp.scale),
+            y: (localY - disp.top) / Math.max(1e-4, disp.scale),
+            disp,
+        };
+    };
+
+    const hookCornerResize = (handleEl) => {
+        handleEl.addEventListener("pointerdown", (e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            const clip = getSelectedClip();
+            if (!clip) return;
+            const hit = lastRenderedBoxes.find((b) => b.clip.uid === clip.uid);
+            if (!hit) return;
+            if (isPlayingTimeline) stopTimelinePlayback();
+            try { handleEl.setPointerCapture(e.pointerId); } catch {}
+
+            const p0 = clientToCanvasCoords(e.clientX, e.clientY);
+            const initDist = Math.max(8, Math.hypot(p0.x - hit.cx, p0.y - hit.cy));
+            const origScale = clampNum(clip.scale, 0.05, 4.0, 1.0);
+
+            const onMove = (ev) => {
+                const p = clientToCanvasCoords(ev.clientX, ev.clientY);
+                const curDist = Math.max(4, Math.hypot(p.x - hit.cx, p.y - hit.cy));
+                const nextScale = clampNum(Math.round((origScale * (curDist / initDist)) * 100) / 100, 0.05, 4.0, origScale);
+                clip.scale = nextScale;
+                syncInspectorBar();
+                drawCompositeMonitor();
+            };
+
+            const onUp = (ev) => {
+                try { handleEl.releasePointerCapture(ev.pointerId); } catch {}
+                handleEl.removeEventListener("pointermove", onMove);
+                handleEl.removeEventListener("pointerup", onUp);
+                handleEl.removeEventListener("pointercancel", onUp);
+                persistEdit();
+                syncInspectorBar();
+                drawCompositeMonitor();
+            };
+
+            handleEl.addEventListener("pointermove", onMove);
+            handleEl.addEventListener("pointerup", onUp);
+            handleEl.addEventListener("pointercancel", onUp);
+        });
+    };
+
+    for (const hEl of [handleNW, handleNE, handleSW, handleSE]) {
+        hookCornerResize(hEl);
+    }
+
+    stage.addEventListener("pointerdown", (e) => {
+        e.stopPropagation();
+        if (e.target && e.target.dataset && e.target.dataset.corner) return;
+        if (!state.clips.length) return;
+        if (e.button !== 0) return;
+
+        const p0 = clientToCanvasCoords(e.clientX, e.clientY);
+        // Hit-test from front-most (highest trackIndex) to bottom-most
+        let hit = null;
+        for (let i = lastRenderedBoxes.length - 1; i >= 0; i--) {
+            const b = lastRenderedBoxes[i];
+            if (p0.x >= b.x && p0.x <= b.x + b.w && p0.y >= b.y && p0.y <= b.y + b.h) {
+                hit = b;
+                break;
+            }
+        }
+        if (!hit) return;
+
+        e.preventDefault();
+        const targetClip = hit.clip;
+        state.selectedClipUid = targetClip.uid;
+        highlightSelectedClipBlock();
+        syncInspectorBar();
+        updateTransformOverlay();
+
+        try { stage.setPointerCapture(e.pointerId); } catch {}
+        const startClientX = e.clientX;
+        const startClientY = e.clientY;
+        const origPosX = targetClip.posX || 0;
+        const origPosY = targetClip.posY || 0;
+        let moved = false;
+
+        const onMove = (ev) => {
+            if (!moved && Math.hypot(ev.clientX - startClientX, ev.clientY - startClientY) > 2) {
+                moved = true;
+                if (isPlayingTimeline) stopTimelinePlayback();
+                stage.style.cursor = "grabbing";
+            }
+            if (!moved) return;
+            const p = clientToCanvasCoords(ev.clientX, ev.clientY);
+            const dxFrac = (p.x - p0.x) / Math.max(1, hit.cw);
+            const dyFrac = (p.y - p0.y) / Math.max(1, hit.ch);
+            targetClip.posX = clampNum(Math.round((origPosX + dxFrac) * 1000) / 1000, -2.0, 2.0, 0);
+            targetClip.posY = clampNum(Math.round((origPosY + dyFrac) * 1000) / 1000, -2.0, 2.0, 0);
+            syncInspectorBar();
+            drawCompositeMonitor();
+        };
+
+        const onUp = (ev) => {
+            stage.style.cursor = "pointer";
+            try { stage.releasePointerCapture(ev.pointerId); } catch {}
+            stage.removeEventListener("pointermove", onMove);
+            stage.removeEventListener("pointerup", onUp);
+            stage.removeEventListener("pointercancel", onUp);
+            if (moved) {
+                persistEdit();
+                syncInspectorBar();
+                drawCompositeMonitor();
+            }
+        };
+
+        stage.addEventListener("pointermove", onMove);
+        stage.addEventListener("pointerup", onUp);
+        stage.addEventListener("pointercancel", onUp);
+    });
+
     stage.addEventListener("click", (e) => {
         e.stopPropagation();
         if (!state.clips.length) hiddenMediaPicker.click();
-        else togglePlay();
+    });
+
+    stage.addEventListener("dblclick", (e) => {
+        e.stopPropagation();
+        if (e.target && e.target.dataset && e.target.dataset.corner) return;
+        if (state.clips.length) togglePlay();
     });
 
     playBtn.addEventListener("click", (e) => {
@@ -4055,7 +5462,7 @@ function attachVideoStudioUI(node) {
         if (globalTimeSec <= clip.startSec || globalTimeSec >= endSec - 0.04) return;
         const targetStart = roundTimeMs(globalTimeSec);
         const delta = targetStart - clip.startSec;
-        if (clip.mediaType === "image") {
+        if (clip.mediaType === "image" || clip.mediaType === "text") {
             clip.startSec = targetStart;
             clip.displayDuration = Math.max(0.05, roundTimeMs(endSec - clip.startSec));
         } else {
@@ -4063,7 +5470,7 @@ function attachVideoStudioUI(node) {
             clip.trimStart = clampNum(clip.trimStart + delta / natDur, 0, clip.trimEnd - 0.01, clip.trimStart);
             clip.startSec = targetStart;
         }
-        persistState(node, state);
+        persistEdit();
         renderTimeline();
         drawCompositeMonitor();
     });
@@ -4076,13 +5483,13 @@ function attachVideoStudioUI(node) {
         const endSec = clip.startSec + effDur;
         if (globalTimeSec <= clip.startSec + 0.04 || globalTimeSec >= endSec) return;
         const newDur = roundTimeMs(globalTimeSec - clip.startSec);
-        if (clip.mediaType === "image") {
+        if (clip.mediaType === "image" || clip.mediaType === "text") {
             clip.displayDuration = Math.max(0.05, newDur);
         } else {
             const natDur = Math.max(0.1, clip.duration || effDur);
             clip.trimEnd = clampNum(clip.trimStart + newDur / natDur, clip.trimStart + 0.01, 1.0, clip.trimEnd);
         }
-        persistState(node, state);
+        persistEdit();
         renderTimeline();
         drawCompositeMonitor();
     });
@@ -4091,14 +5498,14 @@ function attachVideoStudioUI(node) {
         e.stopPropagation();
         const clip = getSelectedClip();
         if (!clip) return;
-        if (clip.mediaType === "image") {
+        if (clip.mediaType === "image" || clip.mediaType === "text") {
             clip.displayDuration = 3.0;
         } else {
             clip.trimStart = 0.0;
             clip.trimEnd = 1.0;
         }
         resolveTrackOverlaps(state.clips, clip.trackIndex);
-        persistState(node, state);
+        persistEdit();
         renderTimeline();
         drawCompositeMonitor();
     });
@@ -4123,11 +5530,11 @@ function attachVideoStudioUI(node) {
     });
 
     // Inspector controls
-    const updateSelectedClipProp = (mutator, needTimelineRedraw = false) => {
+    const updateSelectedClipProp = (mutator, needTimelineRedraw = false, coalesceKey = "") => {
         const clip = getSelectedClip();
         if (!clip) return;
         mutator(clip);
-        persistState(node, state);
+        persistEdit(coalesceKey);
         if (needTimelineRedraw) renderTimeline();
         else syncInspectorBar();
         drawCompositeMonitor();
@@ -4147,7 +5554,7 @@ function attachVideoStudioUI(node) {
         const val = Number(rawVal);
         if (!Number.isFinite(val)) return;
         const { nextStart } = getClipTrackBounds(state.clips, c);
-        if (c.mediaType === "image") {
+        if (c.mediaType === "image" || c.mediaType === "text") {
             const maxDur = Number.isFinite(nextStart) ? Math.max(0.05, Math.min(600, roundTimeMs(nextStart - c.startSec))) : 600;
             c.displayDuration = clampNum(roundTimeMs(val), 0.05, maxDur, Math.min(3.0, maxDur));
         } else {
@@ -4182,27 +5589,27 @@ function attachVideoStudioUI(node) {
         onDragChange: (v) => updateSelectedClipProp((c) => {
             const res = resolveClipPositionOnTrack(state.clips, c.trackIndex, Math.max(0, v), getClipEffectiveDuration(c), c.uid, { preferredStart: c.startSec });
             c.startSec = res.startSec;
-        }, true),
+        }, true, "drag_start"),
     });
     attachHorizontalDragNumber(inpClipDur, {
         min: 0.04, max: 600, step: 0.05, pxPerStep: 5, hitTargetEl: fClipDur,
-        onDragChange: (v) => updateSelectedClipProp((c) => applyClipDurationSec(c, v), true),
+        onDragChange: (v) => updateSelectedClipProp((c) => applyClipDurationSec(c, v), true, "drag_dur"),
     });
     attachHorizontalDragNumber(inpClipOp, {
         min: 0, max: 100, step: 1, pxPerStep: 3, hitTargetEl: fClipOp,
-        onDragChange: (v) => updateSelectedClipProp((c) => { c.opacity = clampNum(v / 100, 0, 1, 1); }, false),
+        onDragChange: (v) => updateSelectedClipProp((c) => { c.opacity = clampNum(v / 100, 0, 1, 1); }, false, "drag_op"),
     });
     attachHorizontalDragNumber(inpClipScale, {
         min: 5, max: 400, step: 1, pxPerStep: 3, hitTargetEl: fClipScale,
-        onDragChange: (v) => updateSelectedClipProp((c) => { c.scale = clampNum(v / 100, 0.05, 4, 1); }, false),
+        onDragChange: (v) => updateSelectedClipProp((c) => { c.scale = clampNum(v / 100, 0.05, 4, 1); }, false, "drag_sc"),
     });
     attachHorizontalDragNumber(inpClipX, {
         min: -100, max: 100, step: 1, pxPerStep: 3, hitTargetEl: fClipX,
-        onDragChange: (v) => updateSelectedClipProp((c) => { c.posX = clampNum(v / 100, -2, 2, 0); }, false),
+        onDragChange: (v) => updateSelectedClipProp((c) => { c.posX = clampNum(v / 100, -2, 2, 0); }, false, "drag_x"),
     });
     attachHorizontalDragNumber(inpClipY, {
         min: -100, max: 100, step: 1, pxPerStep: 3, hitTargetEl: fClipY,
-        onDragChange: (v) => updateSelectedClipProp((c) => { c.posY = clampNum(v / 100, -2, 2, 0); }, false),
+        onDragChange: (v) => updateSelectedClipProp((c) => { c.posY = clampNum(v / 100, -2, 2, 0); }, false, "drag_y"),
     });
 
     resetXformBtn.addEventListener("click", (e) => {
@@ -4216,28 +5623,131 @@ function attachVideoStudioUI(node) {
         }, true);
     });
 
-    // Global Drag & Drop fallback onto monitor or timeline viewport
-    for (const dropTarget of [stage, timelineViewport]) {
-        dropTarget.addEventListener("dragover", (e) => {
-            if (e.dataTransfer?.types?.includes("Files")) {
-                e.preventDefault();
-                e.stopPropagation();
+    inpClipText.addEventListener("input", () =>
+        updateSelectedClipProp((c) => {
+            if (c.mediaType !== "text") return;
+            c.text = inpClipText.value;
+            const firstLine = (c.text || "Text").split(/\r?\n/)[0] || "Text";
+            c.videoName = firstLine.slice(0, 32);
+            const titleNode = timelineInner.querySelector(`[data-clip-title-uid="${c.uid}"]`);
+            if (titleNode) titleNode.textContent = firstLine;
+            const blockNode = timelineInner.querySelector(`[data-clip-uid="${c.uid}"]`);
+            if (blockNode) {
+                const effDur = getClipEffectiveDuration(c);
+                blockNode.title = `${firstLine} • Start: ${c.startSec.toFixed(2)}s • Dur: ${effDur.toFixed(2)}s\nDrag body to move freely • Drag left/right edges to trim`;
             }
-        });
-        dropTarget.addEventListener("drop", async (e) => {
-            const files = e.dataTransfer?.files;
-            if (!files || !files.length) return;
+        }, false, "inp_text")
+    );
+    inpFontSearch.addEventListener("input", () => {
+        const clip = getSelectedClip();
+        populateFontSelect(inpFontSearch.value, clip?.fontPath || "");
+    });
+    selClipFont.addEventListener("change", () =>
+        updateSelectedClipProp((c) => {
+            if (c.mediaType !== "text") return;
+            c.fontPath = selClipFont.value || "";
+            const opt = selClipFont.selectedOptions?.[0];
+            c.fontName = opt ? opt.textContent : "";
+            c.fontFamily = opt?.dataset?.family || "";
+        }, false)
+    );
+    inpTextSize.addEventListener("change", () =>
+        updateSelectedClipProp((c) => {
+            if (c.mediaType !== "text") return;
+            c.fontSize = clampNum(parseFloat(inpTextSize.value), 8, 600, 64);
+        }, false)
+    );
+    attachHorizontalDragNumber(inpTextSize, {
+        min: 8, max: 600, step: 1, pxPerStep: 3, hitTargetEl: fTextSize,
+        onDragChange: (v) => updateSelectedClipProp((c) => {
+            if (c.mediaType === "text") c.fontSize = clampNum(v, 8, 600, 64);
+        }, false, "drag_tsize"),
+    });
+    selTextAlign.addEventListener("change", () =>
+        updateSelectedClipProp((c) => {
+            if (c.mediaType === "text") c.textAlign = selTextAlign.value || "center";
+        }, false)
+    );
+    inpTextColor.addEventListener("input", () =>
+        updateSelectedClipProp((c) => {
+            if (c.mediaType === "text") c.textColor = inpTextColor.value || "#ffffff";
+        }, false, "col_text")
+    );
+    inpStrokeColor.addEventListener("input", () =>
+        updateSelectedClipProp((c) => {
+            if (c.mediaType === "text") c.strokeColor = inpStrokeColor.value || "#000000";
+        }, false, "col_stroke")
+    );
+    inpStrokeWidth.addEventListener("change", () =>
+        updateSelectedClipProp((c) => {
+            if (c.mediaType === "text") c.strokeWidth = clampNum(parseFloat(inpStrokeWidth.value), 0, 40, 3);
+        }, false)
+    );
+    attachHorizontalDragNumber(inpStrokeWidth, {
+        min: 0, max: 40, step: 1, pxPerStep: 5, hitTargetEl: fStrokeWrap,
+        onDragChange: (v) => updateSelectedClipProp((c) => {
+            if (c.mediaType === "text") c.strokeWidth = clampNum(v, 0, 40, 3);
+        }, false, "drag_sw"),
+    });
+    inpBgColor.addEventListener("input", () =>
+        updateSelectedClipProp((c) => {
+            if (c.mediaType === "text") c.bgColor = inpBgColor.value || "#000000";
+        }, false, "col_bg")
+    );
+    inpBgOp.addEventListener("change", () =>
+        updateSelectedClipProp((c) => {
+            if (c.mediaType === "text") c.bgOpacity = clampNum((parseFloat(inpBgOp.value) || 0) / 100, 0, 1, 0);
+        }, false)
+    );
+    attachHorizontalDragNumber(inpBgOp, {
+        min: 0, max: 100, step: 2, pxPerStep: 3, hitTargetEl: fBgWrap,
+        onDragChange: (v) => updateSelectedClipProp((c) => {
+            if (c.mediaType === "text") c.bgOpacity = clampNum(v / 100, 0, 1, 0);
+        }, false, "drag_bgop"),
+    });
+
+    newProjBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        resetProjectWithConfirm();
+    });
+
+    saveProjBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        saveProjectToFile();
+    });
+
+    loadProjBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        hiddenProjectPicker.click();
+    });
+
+    hiddenProjectPicker.addEventListener("change", async () => {
+        const f = hiddenProjectPicker.files?.[0];
+        if (f) await loadProjectFromFile(f);
+        hiddenProjectPicker.value = "";
+    });
+
+    // Global Drag & Drop onto the entire Studio UI (prevents ComfyUI canvas from hijacking .jvxstudio.json drops)
+    root.addEventListener("dragover", (e) => {
+        if (e.dataTransfer?.types?.includes("Files")) {
             e.preventDefault();
             e.stopPropagation();
-            await handleDroppedFiles(files, 0, null);
-        });
-    }
+        }
+    });
+    root.addEventListener("drop", async (e) => {
+        const files = e.dataTransfer?.files;
+        if (!files || !files.length) return;
+        e.preventDefault();
+        e.stopPropagation();
+        await handleDroppedFiles(files, 0, null);
+    });
 
     // Output settings widget bindings
     const commitWidget = (widget, val) => {
         if (!widget) return;
         widget.value = val;
         if (typeof widget.callback === "function") widget.callback(val);
+        recordHistory(`out_${widget.name || "w"}`);
         renderTimeline();
         drawCompositeMonitor();
         node.setDirtyCanvas?.(true, true);
@@ -4277,8 +5787,10 @@ function attachVideoStudioUI(node) {
             if (curW > TRACK_HEADER_W + 60 && Math.abs(curW - lastMeasuredVpW) >= 2) {
                 renderTimeline();
             }
+            updateTransformOverlay();
         });
         vpResizeObserver.observe(timelineViewport);
+        vpResizeObserver.observe(stage);
     }
 
     // =========================================================================
@@ -4359,6 +5871,7 @@ function attachVideoStudioUI(node) {
         seekGlobalTimeline(globalTimeSec);
         sizing.syncNow(true);
         persistState(node, state);
+        resetHistory();
         app.graph?.setDirtyCanvas(true, true);
     };
 
@@ -4383,6 +5896,10 @@ function attachVideoStudioUI(node) {
         hasClips: () => state.clips.length > 0,
         togglePlay: () => togglePlay(),
         stepFrame: (delta) => stepTimelineFrame(delta),
+        canUndo: () => undoStack.length > 0,
+        canRedo: () => redoStack.length > 0,
+        undo: () => performUndo(),
+        redo: () => performRedo(),
     };
     ensureStudioKeyboardShortcuts();
     _studioInstances.add(studioHandle);
@@ -4399,12 +5916,19 @@ function attachVideoStudioUI(node) {
             try { URL.revokeObjectURL(u); } catch {}
         }
         audioBlobUrls.clear();
+        filmstripCanvasCache.clear();
         if (prevOnRemoved) return prevOnRemoved.apply(this, arguments);
     };
 
     node.__jVideoStudioUI = { refreshFromNode };
     refreshInputAudioList().then(() => {
         if (isLiveGraphNode(node) && state.audioLayers.length > 0) renderTimeline();
+    });
+    fetchSystemFonts().then(() => {
+        if (isLiveGraphNode(node)) {
+            syncInspectorBar();
+            drawCompositeMonitor();
+        }
     });
     refreshFromNode();
     requestAnimationFrame(() => {

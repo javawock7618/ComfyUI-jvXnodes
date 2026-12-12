@@ -3593,6 +3593,260 @@ def _apply_blend_rgb(dst: torch.Tensor, src: torch.Tensor, alpha, blend_mode: st
     return torch.clamp(dst * (1.0 - alpha) + blended * alpha, 0.0, 1.0)
 
 
+
+import threading as _threading
+
+_FONT_CATALOG_CACHE: list[dict] | None = None
+_FONT_PATH_MAP: dict[str, str] = {}
+_FONT_SCAN_LOCK = _threading.Lock()
+
+
+def _scan_system_fonts(force_refresh: bool = False) -> list[dict]:
+    global _FONT_CATALOG_CACHE, _FONT_PATH_MAP
+    if _FONT_CATALOG_CACHE is not None and not force_refresh:
+        return _FONT_CATALOG_CACHE
+
+    with _FONT_SCAN_LOCK:
+        if _FONT_CATALOG_CACHE is not None and not force_refresh:
+            return _FONT_CATALOG_CACHE
+
+        from PIL import ImageFont
+
+        dirs = []
+        if os.name == "nt":
+            windir = os.environ.get("WINDIR") or "C:\\Windows"
+            dirs.append(os.path.join(windir, "Fonts"))
+            localapp = os.environ.get("LOCALAPPDATA") or ""
+            if localapp:
+                dirs.append(os.path.join(localapp, "Microsoft", "Windows", "Fonts"))
+        else:
+            dirs.extend([
+                "/System/Library/Fonts",
+                "/Library/Fonts",
+                os.path.expanduser("~/Library/Fonts"),
+                "/usr/share/fonts",
+                "/usr/local/share/fonts",
+                os.path.expanduser("~/.local/share/fonts"),
+                os.path.expanduser("~/.fonts"),
+            ])
+
+        allowed_exts = (".ttf", ".otf", ".ttc")
+        found: list[dict] = []
+        seen_real: set[str] = set()
+        new_map: dict[str, str] = {}
+
+        for base_dir in dirs:
+            if not base_dir or not os.path.isdir(base_dir):
+                continue
+            for root_d, _, files in os.walk(base_dir):
+                for fn in files:
+                    low = fn.lower()
+                    if not low.endswith(allowed_exts):
+                        continue
+                    full_p = os.path.join(root_d, fn)
+                    real_p = os.path.realpath(full_p)
+                    if real_p in seen_real or not os.path.isfile(real_p):
+                        continue
+                    seen_real.add(real_p)
+
+                    stem = os.path.splitext(fn)[0]
+                    ext = os.path.splitext(low)[1]
+                    family = stem
+                    style = ""
+                    try:
+                        fobj = ImageFont.truetype(real_p, 18)
+                        fam, sty = fobj.getname()
+                        if fam:
+                            family = str(fam).strip()
+                        if sty:
+                            style = str(sty).strip()
+                    except Exception:
+                        pass
+
+                    if style and style.lower() not in ("regular", "normal", "roman"):
+                        display_name = f"{family} {style}"
+                    else:
+                        display_name = family
+
+                    norm_key = real_p.replace("\\", "/")
+                    new_map[norm_key] = real_p
+                    new_map[real_p] = real_p
+                    found.append({
+                        "path": norm_key,
+                        "name": display_name,
+                        "family": family,
+                        "file": fn,
+                        "ext": ext,
+                    })
+
+        found.sort(key=lambda item: (item["name"].lower(), item["file"].lower()))
+        _FONT_PATH_MAP = new_map
+        _FONT_CATALOG_CACHE = found
+        return found
+
+
+def _register_studio_font_routes():
+    if not HAS_AIOHTTP or web is None or not HAS_SERVER or PromptServer is None:
+        return
+    server_inst = getattr(PromptServer, "instance", None)
+    if server_inst is None or not hasattr(server_inst, "routes"):
+        return
+    routes = server_inst.routes
+    if getattr(routes, "__jvx_studio_font_routes_registered", False):
+        return
+
+    @routes.get("/jvx_font_list")
+    async def jvx_font_list(request):
+        refresh = request.query.get("refresh", "").strip() in ("1", "true", "yes")
+        loop = asyncio.get_running_loop()
+        fonts = await loop.run_in_executor(None, _scan_system_fonts, refresh)
+        return web.json_response({"fonts": fonts})
+
+    @routes.get("/jvx_font_file")
+    async def jvx_font_file(request):
+        req_path = request.query.get("path", "").strip()
+        if not req_path:
+            return web.Response(status=400, text="Missing font path")
+        if not _FONT_PATH_MAP:
+            _scan_system_fonts(False)
+        norm_req = req_path.replace("\\", "/")
+        real_p = _FONT_PATH_MAP.get(norm_req) or _FONT_PATH_MAP.get(req_path)
+        if not real_p or not os.path.isfile(real_p):
+            return web.Response(status=404, text="Font not found")
+        return web.FileResponse(real_p, headers={"Cache-Control": "public, max-age=86400"})
+
+    routes.__jvx_studio_font_routes_registered = True
+
+
+_register_studio_font_routes()
+
+
+def _parse_hex_rgba(hex_str: str, alpha_float: float = 1.0) -> tuple[int, int, int, int]:
+    s = str(hex_str or "#ffffff").strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(ch * 2 for ch in s)
+    if len(s) < 6:
+        s = "ffffff"
+    try:
+        r = int(s[0:2], 16)
+        g = int(s[2:4], 16)
+        b = int(s[4:6], 16)
+    except ValueError:
+        r, g, b = 255, 255, 255
+    a = max(0, min(255, int(round(max(0.0, min(1.0, float(alpha_float))) * 255.0))))
+    return (r, g, b, a)
+
+
+def _load_studio_font(font_path: str, px_size: int):
+    from PIL import ImageFont
+
+    size = max(8, min(600, int(round(px_size))))
+    cand = str(font_path or "").strip()
+    if cand:
+        if not _FONT_PATH_MAP:
+            _scan_system_fonts(False)
+        resolved = _FONT_PATH_MAP.get(cand.replace("\\", "/")) or _FONT_PATH_MAP.get(cand)
+        if not resolved and os.path.isfile(cand):
+            resolved = cand
+        if resolved and os.path.isfile(resolved):
+            try:
+                return ImageFont.truetype(resolved, size)
+            except Exception:
+                pass
+
+    # Fallback to common installed system fonts (CJK-friendly first)
+    fallbacks = [
+        "C:/Windows/Fonts/meiryo.ttc",
+        "C:/Windows/Fonts/YuGothM.ttc",
+        "C:/Windows/Fonts/msgothic.ttc",
+        "C:/Windows/Fonts/arial.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    ]
+    for fb in fallbacks:
+        if os.path.isfile(fb):
+            try:
+                return ImageFont.truetype(fb, size)
+            except Exception:
+                pass
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _render_text_rgba_tensor(
+    text: str,
+    font_path: str = "",
+    font_size: float = 64.0,
+    text_color: str = "#ffffff",
+    stroke_color: str = "#000000",
+    stroke_width: float = 3.0,
+    text_align: str = "center",
+    bg_color: str = "#000000",
+    bg_opacity: float = 0.0,
+) -> torch.Tensor | None:
+    from PIL import ImageDraw
+
+    txt = str(text or "")
+    if not txt.strip():
+        return None
+
+    px_size = max(8, min(600, int(round(float(font_size or 64.0)))))
+    sw = max(0, min(40, int(round(float(stroke_width or 0.0)))))
+    align = str(text_align or "center").strip().lower()
+    if align not in ("left", "center", "right"):
+        align = "center"
+    bg_op = max(0.0, min(1.0, float(bg_opacity or 0.0)))
+
+    font = _load_studio_font(font_path, px_size)
+    spacing = max(2, int(round(px_size * 0.2)))
+
+    dummy_im = Image.new("RGBA", (8, 8), (0, 0, 0, 0))
+    dummy_draw = ImageDraw.Draw(dummy_im)
+    bbox = dummy_draw.multiline_textbbox((0, 0), txt, font=font, align=align, stroke_width=sw, spacing=spacing)
+    if not bbox:
+        return None
+
+    bx0, by0, bx1, by1 = bbox
+    text_w = max(1, int(math.ceil(bx1 - bx0)))
+    text_h = max(1, int(math.ceil(by1 - by0)))
+
+    pad_x = max(6, sw + (int(round(px_size * 0.35)) if bg_op > 0.001 else 4))
+    pad_y = max(6, sw + (int(round(px_size * 0.22)) if bg_op > 0.001 else 4))
+
+    img_w = max(2, text_w + pad_x * 2)
+    img_h = max(2, text_h + pad_y * 2)
+
+    canvas_im = Image.new("RGBA", (img_w, img_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas_im)
+
+    if bg_op > 0.001:
+        bg_rgba = _parse_hex_rgba(bg_color, bg_op)
+        radius = max(0, min(img_h // 4, int(round(px_size * 0.18))))
+        try:
+            draw.rounded_rectangle([0, 0, img_w - 1, img_h - 1], radius=radius, fill=bg_rgba)
+        except Exception:
+            draw.rectangle([0, 0, img_w - 1, img_h - 1], fill=bg_rgba)
+
+    fill_rgba = _parse_hex_rgba(text_color, 1.0)
+    stroke_rgba = _parse_hex_rgba(stroke_color, 1.0)
+    draw.multiline_text(
+        (pad_x - bx0, pad_y - by0),
+        txt,
+        font=font,
+        fill=fill_rgba,
+        align=align,
+        spacing=spacing,
+        stroke_width=sw,
+        stroke_fill=stroke_rgba if sw > 0 else None,
+    )
+
+    arr = np.asarray(canvas_im, dtype=np.float32) * (1.0 / 255.0)
+    return torch.from_numpy(arr).unsqueeze(0).contiguous()
+
+
 def _composite_clip_onto_canvas(
     canvas_thw3: torch.Tensor,
     frames_nhwc: torch.Tensor,
@@ -3632,7 +3886,8 @@ def _composite_clip_onto_canvas(
     px = max(-2.0, min(2.0, float(pos_x)))
     py = max(-2.0, min(2.0, float(pos_y)))
 
-    if abs(sc - 1.0) < 1e-4 and abs(px) < 1e-4 and abs(py) < 1e-4:
+    _, src_h, src_w, _ = src.shape
+    if abs(sc - 1.0) < 1e-4 and abs(px) < 1e-4 and abs(py) < 1e-4 and src_w == out_w and src_h == out_h:
         c = int(src.shape[-1])
         if mode == "normal" and c == 3 and op >= 0.9999:
             canvas_thw3[dst_start:dst_end] = src
@@ -3643,9 +3898,12 @@ def _composite_clip_onto_canvas(
         canvas_thw3[dst_start:dst_end] = _apply_blend_rgb(dst_slice, rgb, alpha, mode)
         return
 
-    sw = max(1, int(round(out_w * sc)))
-    sh = max(1, int(round(out_h * sc)))
-    scaled = _scale_bhwc_any_channels(src, sw, sh, resample, crop="disabled")
+    sw = max(1, int(round(src_w * sc)))
+    sh = max(1, int(round(src_h * sc)))
+    if sw != src_w or sh != src_h:
+        scaled = _scale_bhwc_any_channels(src, sw, sh, resample, crop="disabled")
+    else:
+        scaled = src
 
     left = int(round((out_w - sw) * 0.5 + px * out_w))
     top = int(round((out_h - sh) * 0.5 + py * out_h))
@@ -3668,6 +3926,62 @@ def _composite_clip_onto_canvas(
     alpha = (patch[..., 3:4] * op) if c == 4 else op
     dst_slice = canvas_thw3[dst_start:dst_end, dst_y0:dst_y1, dst_x0:dst_x1, :]
     canvas_thw3[dst_start:dst_end, dst_y0:dst_y1, dst_x0:dst_x1, :] = _apply_blend_rgb(dst_slice, rgb, alpha, mode)
+
+
+def _probe_video_clip_meta(src_path: str, trim_s: float, trim_e: float, target_fps: float) -> tuple[int, int, float, float] | None:
+    """Fast header-only probe of a video clip's (width, height, trimmed_dur_sec, full_dur_sec)."""
+    ts = max(0.0, min(0.995, float(trim_s)))
+    te = max(ts + 0.005, min(1.0, float(trim_e)))
+
+    if HAS_CV2 and cv2 is not None:
+        cap = cv2.VideoCapture(src_path)
+        if cap.isOpened():
+            try:
+                w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+                h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+                native_fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+                if native_fps <= 0.0:
+                    native_fps = 24.0
+                total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                if w > 0 and h > 0 and total_frames > 0:
+                    full_dur = total_frames / native_fps
+                    f_start = max(0, min(total_frames - 1, int(round(ts * full_dur * native_fps))))
+                    f_end = max(f_start + 1, min(total_frames, int(round(te * full_dur * native_fps))))
+                    span_sec = max(1, f_end - f_start) / native_fps
+                    out_count = max(1, int(round(span_sec * target_fps)))
+                    clip_dur = float(out_count) / float(target_fps)
+                    return (w, h, clip_dur, full_dur)
+            finally:
+                cap.release()
+
+    if HAS_AV and av is not None:
+        container = None
+        try:
+            container = av.open(src_path)
+            if len(container.streams.video) > 0:
+                vs = container.streams.video[0]
+                w = int(getattr(vs, "width", 0) or 0)
+                h = int(getattr(vs, "height", 0) or 0)
+                full_dur = 0.0
+                if vs.duration is not None and vs.time_base is not None:
+                    full_dur = float(vs.duration * vs.time_base)
+                elif container.duration is not None:
+                    full_dur = float(container.duration) / float(av.time_base)
+                if w > 0 and h > 0 and full_dur > 0.0:
+                    span_sec = max(1.0 / target_fps, (te - ts) * full_dur)
+                    out_count = max(1, int(round(span_sec * target_fps)))
+                    clip_dur = float(out_count) / float(target_fps)
+                    return (w, h, clip_dur, full_dur)
+        except Exception:
+            pass
+        finally:
+            if container is not None:
+                try:
+                    container.close()
+                except Exception:
+                    pass
+
+    return None
 
 
 def _decode_video_clip_frames(src_path: str, trim_s: float, trim_e: float, target_fps: float) -> tuple[torch.Tensor | None, float, float]:
@@ -3871,14 +4185,15 @@ class VideoStudioNode:
             if not track_visible:
                 continue
 
-            raw_path = str(clip.get("videoPath") or clip.get("videoName") or "").strip()
-            src_path = _resolve_video_source_path(raw_path)
-            if not src_path:
-                continue
-
             media_type = str(clip.get("mediaType") or "").strip().lower()
-            if media_type not in ("video", "image"):
-                media_type = "image" if src_path.lower().endswith(_IMG_EXTS) else "video"
+            src_path = ""
+            if media_type != "text":
+                raw_path = str(clip.get("videoPath") or clip.get("videoName") or "").strip()
+                src_path = _resolve_video_source_path(raw_path)
+                if not src_path:
+                    continue
+                if media_type not in ("video", "image"):
+                    media_type = "image" if src_path.lower().endswith(_IMG_EXTS) else "video"
 
             start_sec = max(0.0, float(clip.get("startSec", 0.0) or 0.0))
             opacity = max(0.0, min(1.0, float(clip.get("opacity", 1.0))))
@@ -3889,7 +4204,26 @@ class VideoStudioNode:
             if blend_mode not in _STUDIO_BLEND_MODES:
                 blend_mode = "normal"
 
-            if media_type == "image":
+            if media_type == "text":
+                txt_rgba = _render_text_rgba_tensor(
+                    text=str(clip.get("text") or ""),
+                    font_path=str(clip.get("fontPath") or ""),
+                    font_size=float(clip.get("fontSize", 64.0) or 64.0),
+                    text_color=str(clip.get("textColor") or "#ffffff"),
+                    stroke_color=str(clip.get("strokeColor") or "#000000"),
+                    stroke_width=float(clip.get("strokeWidth", 3.0) or 0.0),
+                    text_align=str(clip.get("textAlign") or "center"),
+                    bg_color=str(clip.get("bgColor") or "#000000"),
+                    bg_opacity=float(clip.get("bgOpacity", 0.0) or 0.0),
+                )
+                if txt_rgba is None or txt_rgba.numel() == 0:
+                    continue
+                clip_dur = max(1.0 / target_fps, float(clip.get("displayDuration", 3.0) or 3.0))
+                frames_raw = txt_rgba
+                ts = 0.0
+                te = 1.0
+                full_dur = clip_dur
+            elif media_type == "image":
                 img_rgba = _load_image_rgba_tensor(src_path)
                 if img_rgba is None or img_rgba.numel() == 0:
                     continue
@@ -3901,23 +4235,31 @@ class VideoStudioNode:
             else:
                 ts = max(0.0, min(0.995, float(clip.get("trimStart", 0.0))))
                 te = max(ts + 0.005, min(1.0, float(clip.get("trimEnd", 1.0))))
-                frames_raw, clip_dur, full_dur = _decode_video_clip_frames(src_path, ts, te, target_fps)
-                if frames_raw is None or frames_raw.numel() == 0:
-                    continue
+                probed = _probe_video_clip_meta(src_path, ts, te, target_fps)
+                if probed is not None:
+                    ch_w, ch_h, clip_dur, full_dur = probed
+                    frames_raw = None  # Deferred streaming decode in Pass 2 to minimize peak RAM
+                else:
+                    frames_raw, clip_dur, full_dur = _decode_video_clip_frames(src_path, ts, te, target_fps)
+                    if frames_raw is None or frames_raw.numel() == 0:
+                        continue
+                    _, ch_h, ch_w, _ = frames_raw.shape
 
-            _, ch_h, ch_w, _ = frames_raw.shape
-            if target_w <= 0 and target_h <= 0:
-                target_w = _snap_to_multiple(ch_w, mult)
-                target_h = _snap_to_multiple(ch_h, mult)
-            elif target_w > 0 and target_h <= 0:
-                target_w = _snap_to_multiple(target_w, mult)
-                target_h = _snap_to_multiple(max(1, int(round(ch_h * (target_w / max(1, ch_w))))), mult)
-            elif target_h > 0 and target_w <= 0:
-                target_h = _snap_to_multiple(target_h, mult)
-                target_w = _snap_to_multiple(max(1, int(round(ch_w * (target_h / max(1, ch_h))))), mult)
-            else:
-                target_w = _snap_to_multiple(target_w, mult)
-                target_h = _snap_to_multiple(target_h, mult)
+            if media_type != "text":
+                if media_type == "image":
+                    _, ch_h, ch_w, _ = frames_raw.shape
+                if target_w <= 0 and target_h <= 0:
+                    target_w = _snap_to_multiple(ch_w, mult)
+                    target_h = _snap_to_multiple(ch_h, mult)
+                elif target_w > 0 and target_h <= 0:
+                    target_w = _snap_to_multiple(target_w, mult)
+                    target_h = _snap_to_multiple(max(1, int(round(ch_h * (target_w / max(1, ch_w))))), mult)
+                elif target_h > 0 and target_w <= 0:
+                    target_h = _snap_to_multiple(target_h, mult)
+                    target_w = _snap_to_multiple(max(1, int(round(ch_w * (target_h / max(1, ch_h))))), mult)
+                else:
+                    target_w = _snap_to_multiple(target_w, mult)
+                    target_h = _snap_to_multiple(target_h, mult)
 
             prepared_clips.append({
                 "order_idx": order_idx,
@@ -3947,6 +4289,19 @@ class VideoStudioNode:
             }
             return (blank, empty_audio, float(target_fps))
 
+        if target_w <= 0 and target_h <= 0:
+            target_w = _snap_to_multiple(1280, mult)
+            target_h = _snap_to_multiple(720, mult)
+        elif target_w > 0 and target_h <= 0:
+            target_w = _snap_to_multiple(target_w, mult)
+            target_h = _snap_to_multiple(max(1, int(round(target_w * 9.0 / 16.0))), mult)
+        elif target_h > 0 and target_w <= 0:
+            target_h = _snap_to_multiple(target_h, mult)
+            target_w = _snap_to_multiple(max(1, int(round(target_h * 16.0 / 9.0))), mult)
+        else:
+            target_w = _snap_to_multiple(target_w, mult)
+            target_h = _snap_to_multiple(target_h, mult)
+
         # 2. Compute total timeline span (including any leading/middle gaps)
         total_video_sec = max(c["start_sec"] + c["clip_dur"] for c in prepared_clips)
         total_frames = max(1, int(round(total_video_sec * target_fps)))
@@ -3967,21 +4322,41 @@ class VideoStudioNode:
                 max(dst_start + 1, int(round((c["start_sec"] + c["clip_dur"]) * target_fps))),
             )
             if dst_end <= dst_start:
+                c["frames_raw"] = None
                 continue
 
-            fitted = _apply_media_size_method_rgba(c["frames_raw"], target_w, target_h, method, resample)
+            frames_src = c["frames_raw"]
+            if frames_src is None and c["media_type"] == "video":
+                frames_src, _, _ = _decode_video_clip_frames(c["src_path"], c["trim_s"], c["trim_e"], target_fps)
+            if frames_src is None or frames_src.numel() == 0:
+                c["frames_raw"] = None
+                continue
+
+            if c["media_type"] == "text":
+                fitted = frames_src
+                comp_scale = c["scale"]
+            else:
+                # Single-pass resize directly to final scaled dimensions (avoids double-resampling & saves RAM)
+                sc = max(0.05, min(4.0, float(c["scale"])))
+                fit_w = max(1, int(round(target_w * sc)))
+                fit_h = max(1, int(round(target_h * sc)))
+                fitted = _apply_media_size_method_rgba(frames_src, fit_w, fit_h, method, resample)
+                comp_scale = 1.0
+
             _composite_clip_onto_canvas(
                 canvas,
                 fitted,
                 dst_start,
                 dst_end,
                 opacity=c["opacity"],
-                scale=c["scale"],
+                scale=comp_scale,
                 pos_x=c["pos_x"],
                 pos_y=c["pos_y"],
                 resample=resample,
                 blend_mode=c["blend_mode"],
             )
+            del fitted, frames_src
+            c["frames_raw"] = None
 
         # 4. Mix audio tracks synced to exact clip start_sec positions
         total_samples = max(1, int(round((float(total_frames) / float(target_fps)) * target_sr)))
@@ -4050,8 +4425,8 @@ class VideoStudioNode:
             if use_len > 0:
                 mix_buffer[:, offset_samples : offset_samples + use_len] += seg[:, :use_len] * gain
 
-        mix_buffer = torch.clamp(torch.nan_to_num(mix_buffer, nan=0.0, posinf=1.0, neginf=-1.0), -1.0, 1.0)
-        canvas = torch.clamp(torch.nan_to_num(canvas, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+        mix_buffer.nan_to_num_(nan=0.0, posinf=1.0, neginf=-1.0).clamp_(-1.0, 1.0)
+        canvas.nan_to_num_(nan=0.0, posinf=1.0, neginf=0.0).clamp_(0.0, 1.0)
         audio_out = {
             "waveform": mix_buffer.unsqueeze(0).contiguous(),
             "sample_rate": target_sr,
