@@ -334,10 +334,10 @@ function attachPreviewVideoUI(node) {
     const reloadBtn = document.createElement("button");
     reloadBtn.type = "button";
     reloadBtn.textContent = "↻";
-    reloadBtn.title = "Reload preview frames & audio";
+    reloadBtn.title = "Reload latest preview cache from server (Shift+Click: force global latest)";
     reloadBtn.style.cssText = btnCss;
-    reloadBtn.disabled = !state.videoInfo?.cache_id;
-    reloadBtn.style.opacity = reloadBtn.disabled ? "0.45" : "1";
+    reloadBtn.disabled = false;
+    reloadBtn.style.opacity = "1";
 
     const downloadBtn = document.createElement("button");
     downloadBtn.type = "button";
@@ -352,10 +352,49 @@ function attachPreviewVideoUI(node) {
         el.addEventListener("mousedown", (e) => e.stopPropagation());
     }
 
-    reloadBtn.addEventListener("click", (e) => {
+    let isReloading = false;
+    reloadBtn.addEventListener("click", async (e) => {
         e.stopPropagation();
-        if (!state.videoInfo?.cache_id) return;
-        loadSequence(state.videoInfo, true, { bustCache: true });
+        if (isReloading) return;
+        isReloading = true;
+        reloadBtn.disabled = true;
+        reloadBtn.textContent = "⏳";
+        reloadBtn.style.opacity = "0.7";
+        try {
+            let targetInfo = null;
+            try {
+                const nid = node?.id != null ? String(node.id) : "";
+                const anyFlag = e.shiftKey ? "&any=1" : "";
+                const url = api.apiURL(`/jvx_preview_latest?node_id=${encodeURIComponent(nid)}${anyFlag}&_t=${Date.now()}`);
+                const resp = await fetch(url, { cache: "no-store" });
+                if (resp.ok) {
+                    const data = await resp.json();
+                    if (data?.ok && data.item?.cache_id) {
+                        targetInfo = data.item;
+                    }
+                }
+            } catch (err) {
+                console.warn("[jvX-Preview Video] Failed to query /jvx_preview_latest:", err);
+            }
+
+            if (!targetInfo && state.videoInfo?.cache_id) {
+                targetInfo = state.videoInfo;
+            }
+
+            if (targetInfo && targetInfo.cache_id) {
+                await loadSequence(targetInfo, true, { bustCache: true });
+            } else {
+                placeholder.textContent = "No preview cache on server (run workflow)";
+                placeholder.style.display = "block";
+                canvasEl.style.display = "none";
+                syncReadout();
+            }
+        } finally {
+            isReloading = false;
+            reloadBtn.disabled = false;
+            reloadBtn.textContent = "↻";
+            reloadBtn.style.opacity = "1";
+        }
     });
 
     let isDownloading = false;
@@ -471,8 +510,10 @@ function attachPreviewVideoUI(node) {
             infoLeft.textContent = "0.00s / 0.00s";
             infoRight.textContent = "No video";
             playBtn.textContent = "▶";
-            reloadBtn.disabled = true;
-            reloadBtn.style.opacity = "0.45";
+            if (!isReloading) {
+                reloadBtn.disabled = false;
+                reloadBtn.style.opacity = "1";
+            }
             if (!isDownloading) {
                 downloadBtn.disabled = true;
                 downloadBtn.style.opacity = "0.45";
@@ -480,8 +521,10 @@ function attachPreviewVideoUI(node) {
             if (!isSeeking) seekSlider.value = "0";
             return;
         }
-        reloadBtn.disabled = !info.cache_id;
-        reloadBtn.style.opacity = info.cache_id ? "1" : "0.45";
+        if (!isReloading) {
+            reloadBtn.disabled = false;
+            reloadBtn.style.opacity = "1";
+        }
         if (!isDownloading) {
             downloadBtn.disabled = !info.cache_id;
             downloadBtn.style.opacity = info.cache_id ? "1" : "0.45";

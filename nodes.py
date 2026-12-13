@@ -2061,6 +2061,50 @@ def _register_preview_video_routes():
             },
         )
 
+    @routes.get("/jvx_preview_latest")
+    async def jvx_preview_latest(request):
+        req_nid = request.query.get("node_id", "").strip()
+        force_any = request.query.get("any", "").strip().lower() in ("1", "true", "yes")
+
+        chosen_cid = None
+        chosen_entry = None
+
+        if req_nid and not force_any:
+            for cid in reversed(_PREVIEW_VIDEO_CACHE_ORDER):
+                entry = _PREVIEW_VIDEO_CACHE.get(cid)
+                if not isinstance(entry, dict):
+                    continue
+                entry_nid = str(entry.get("node_id") or "").strip()
+                if entry_nid and (entry_nid == req_nid or entry_nid.endswith(f":{req_nid}") or req_nid.endswith(f":{entry_nid}")):
+                    chosen_cid = cid
+                    chosen_entry = entry
+                    break
+
+        if chosen_entry is None:
+            for cid in reversed(_PREVIEW_VIDEO_CACHE_ORDER):
+                entry = _PREVIEW_VIDEO_CACHE.get(cid)
+                if isinstance(entry, dict):
+                    chosen_cid = cid
+                    chosen_entry = entry
+                    break
+
+        if not chosen_cid or not chosen_entry:
+            return web.json_response({"ok": False, "item": None, "error": "No preview cache available"})
+
+        frames_list = chosen_entry.get("frames") or []
+        frame_count = int(chosen_entry.get("frame_count") or len(frames_list))
+        wav_bytes = chosen_entry.get("wav")
+        item = {
+            "cache_id": chosen_cid,
+            "fps": float(chosen_entry.get("fps") or 24.0),
+            "frame_count": frame_count,
+            "width": int(chosen_entry.get("width") or 0),
+            "height": int(chosen_entry.get("height") or 0),
+            "has_audio": bool(chosen_entry.get("has_audio") if "has_audio" in chosen_entry else (wav_bytes is not None)),
+            "audio_duration": float(chosen_entry.get("audio_duration") or 0.0),
+        }
+        return web.json_response({"ok": True, "item": item}, headers={"Cache-Control": "no-store"})
+
     @routes.get("/jvx_preview_download")
     async def jvx_preview_download(request):
         import asyncio
@@ -2113,10 +2157,11 @@ class PreviewVideoNode:
             "hidden": {
                 "prompt": "PROMPT",
                 "extra_pnginfo": "EXTRA_PNGINFO",
+                "unique_id": "UNIQUE_ID",
             },
         }
 
-    def preview_video(self, images: torch.Tensor, fps: float = 24.0, audio=None, prompt=None, extra_pnginfo=None):
+    def preview_video(self, images: torch.Tensor, fps: float = 24.0, audio=None, prompt=None, extra_pnginfo=None, unique_id=None):
         import uuid
 
         safe_fps = max(1.0, min(120.0, float(fps or 24.0)))
@@ -2186,13 +2231,17 @@ class PreviewVideoNode:
             cache_id,
             {
                 "frames": jpeg_frames,
+                "frame_count": int(frame_count),
                 "raw_frames": frames_u8,
                 "audio_np": audio_np,
                 "audio_sr": int(audio_sr),
+                "audio_duration": round(audio_duration, 4),
+                "has_audio": bool(wav_bytes is not None),
                 "wav": wav_bytes,
                 "fps": float(safe_fps),
                 "width": int(orig_w),
                 "height": int(orig_h),
+                "node_id": str(unique_id) if unique_id is not None else "",
                 "metadata": saved_metadata,
                 "mp4_path": None,
                 "thumb_path": thumb_path,
