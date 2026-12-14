@@ -121,6 +121,55 @@ function normalizeBlendMode(raw) {
     return BLEND_MODE_MAP.has(k) ? k : "normal";
 }
 
+const COLOR_DEFAULTS = {
+    enabled: false,
+    exposure: 0.0,
+    brightness: 0.0,
+    contrast: 1.0,
+    gamma: 1.0,
+    saturation: 1.0,
+    hue: 0.0,
+    temperature: 0.0,
+    tint: 0.0,
+};
+
+function normalizeColorConfig(raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    return {
+        enabled: Boolean(src.enabled),
+        exposure: clampNum(src.exposure, -2.0, 2.0, 0.0),
+        brightness: clampNum(src.brightness, -1.0, 1.0, 0.0),
+        contrast: clampNum(src.contrast, 0.0, 2.0, 1.0),
+        gamma: clampNum(src.gamma, 0.2, 3.0, 1.0),
+        saturation: clampNum(src.saturation, 0.0, 2.0, 1.0),
+        hue: clampNum(src.hue, -180.0, 180.0, 0.0),
+        temperature: clampNum(src.temperature, -1.0, 1.0, 0.0),
+        tint: clampNum(src.tint, -1.0, 1.0, 0.0),
+    };
+}
+
+function hasColorAdjustValues(cfg) {
+    if (!cfg || typeof cfg !== "object") return false;
+    return (
+        Math.abs(Number(cfg.exposure) || 0) > 1e-4 ||
+        Math.abs(Number(cfg.brightness) || 0) > 1e-4 ||
+        Math.abs((cfg.contrast !== undefined ? Number(cfg.contrast) : 1.0) - 1.0) > 1e-4 ||
+        Math.abs((cfg.gamma !== undefined ? Number(cfg.gamma) : 1.0) - 1.0) > 1e-4 ||
+        Math.abs((cfg.saturation !== undefined ? Number(cfg.saturation) : 1.0) - 1.0) > 1e-4 ||
+        Math.abs(Number(cfg.hue) || 0) > 1e-3 ||
+        Math.abs(Number(cfg.temperature) || 0) > 1e-4 ||
+        Math.abs(Number(cfg.tint) || 0) > 1e-4
+    );
+}
+
+function isColorConfigActive(cfg) {
+    return Boolean(cfg && cfg.enabled && hasColorAdjustValues(cfg));
+}
+
+function shouldSerializeColor(cfg) {
+    return Boolean(cfg && (cfg.enabled || hasColorAdjustValues(cfg)));
+}
+
 function isVueNodesMode() {
     if (typeof window !== "undefined" && window.LiteGraph && window.LiteGraph.vueNodesMode) return true;
     if (typeof LiteGraph !== "undefined" && LiteGraph.vueNodesMode) return true;
@@ -417,6 +466,7 @@ function normalizeClip(raw, idx = 0, maxTrackIdx = 1, defaultFilmstrip = true) {
         posX: clampNum(src.posX, -2.0, 2.0, 0.0),
         posY: clampNum(src.posY, -2.0, 2.0, 0.0),
         blendMode: normalizeBlendMode(src.blendMode),
+        color: normalizeColorConfig(src.color),
         audioMuted: Boolean(src.audioMuted),
         audioGain: clampNum(src.audioGain, 0.0, 3.0, 1.0),
         filmstrip: src.filmstrip !== undefined ? Boolean(src.filmstrip) : Boolean(defaultFilmstrip),
@@ -546,6 +596,7 @@ function serializeForBackend(state) {
             posX: c.posX,
             posY: c.posY,
             blendMode: normalizeBlendMode(c.blendMode),
+            ...(c.mediaType !== "text" && shouldSerializeColor(c.color) ? { color: normalizeColorConfig(c.color) } : {}),
             audioMuted: Boolean(c.audioMuted),
             audioGain: c.audioGain,
             filmstrip: c.filmstrip !== false,
@@ -1168,6 +1219,7 @@ function attachVideoStudioUI(node) {
             } catch {}
             mediaElements.delete(uid);
         }
+        removeClipSvgFilter(uid);
         if (!keepBlob) {
             const blob = clipBlobUrls.get(uid);
             if (blob) {
@@ -1494,7 +1546,118 @@ function attachVideoStudioUI(node) {
     selBoxEl.append(handleNW, handleNE, handleSW, handleSE);
     transformOverlay.appendChild(selBoxEl);
 
-    stage.append(stagePlaceholder, monitorCanvas, transformOverlay, stageHud);
+    // Per-clip GPU SVG color grading filter registry (sRGB math matched 1:1 with backend PyTorch)
+    const SVG_NS = "http://www.w3.org/2000/svg";
+    const studioFilterPrefix = `jvx_vs_col_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}_`;
+    const studioColorSvg = document.createElementNS(SVG_NS, "svg");
+    studioColorSvg.setAttribute("width", "0");
+    studioColorSvg.setAttribute("height", "0");
+    studioColorSvg.setAttribute("aria-hidden", "true");
+    studioColorSvg.style.cssText = "position:absolute;width:0;height:0;overflow:hidden;pointer-events:none;";
+    const studioColorDefs = document.createElementNS(SVG_NS, "defs");
+    studioColorSvg.appendChild(studioColorDefs);
+    const clipSvgFilters = new Map();
+
+    function removeClipSvgFilter(uid) {
+        const entry = clipSvgFilters.get(uid);
+        if (!entry) return;
+        try { entry.filterEl.remove(); } catch {}
+        clipSvgFilters.delete(uid);
+    }
+
+    function ensureClipSvgFilter(clip) {
+        if (!clip || clip.mediaType === "text") return "none";
+        const cfg = normalizeColorConfig(clip.color);
+        if (!isColorConfigActive(cfg)) return "none";
+
+        let entry = clipSvgFilters.get(clip.uid);
+        if (!entry) {
+            const safeUid = String(clip.uid || "clip").replace(/[^a-zA-Z0-9_-]/g, "_");
+            const id = `${studioFilterPrefix}${safeUid}`;
+            const filterEl = document.createElementNS(SVG_NS, "filter");
+            filterEl.setAttribute("id", id);
+            filterEl.setAttribute("color-interpolation-filters", "sRGB");
+            filterEl.setAttribute("x", "0%");
+            filterEl.setAttribute("y", "0%");
+            filterEl.setAttribute("width", "100%");
+            filterEl.setAttribute("height", "100%");
+
+            const feLinear = document.createElementNS(SVG_NS, "feComponentTransfer");
+            const feLinR = document.createElementNS(SVG_NS, "feFuncR");
+            const feLinG = document.createElementNS(SVG_NS, "feFuncG");
+            const feLinB = document.createElementNS(SVG_NS, "feFuncB");
+            for (const f of [feLinR, feLinG, feLinB]) {
+                f.setAttribute("type", "linear");
+                f.setAttribute("slope", "1");
+                f.setAttribute("intercept", "0");
+            }
+            feLinear.append(feLinR, feLinG, feLinB);
+
+            const feGamma = document.createElementNS(SVG_NS, "feComponentTransfer");
+            const feGamR = document.createElementNS(SVG_NS, "feFuncR");
+            const feGamG = document.createElementNS(SVG_NS, "feFuncG");
+            const feGamB = document.createElementNS(SVG_NS, "feFuncB");
+            for (const f of [feGamR, feGamG, feGamB]) {
+                f.setAttribute("type", "gamma");
+                f.setAttribute("amplitude", "1");
+                f.setAttribute("exponent", "1");
+                f.setAttribute("offset", "0");
+            }
+            feGamma.append(feGamR, feGamG, feGamB);
+
+            const feWb = document.createElementNS(SVG_NS, "feComponentTransfer");
+            const feWbR = document.createElementNS(SVG_NS, "feFuncR");
+            const feWbG = document.createElementNS(SVG_NS, "feFuncG");
+            const feWbB = document.createElementNS(SVG_NS, "feFuncB");
+            for (const f of [feWbR, feWbG, feWbB]) {
+                f.setAttribute("type", "linear");
+                f.setAttribute("slope", "1");
+                f.setAttribute("intercept", "0");
+            }
+            feWb.append(feWbR, feWbG, feWbB);
+
+            const feHue = document.createElementNS(SVG_NS, "feColorMatrix");
+            feHue.setAttribute("type", "hueRotate");
+            feHue.setAttribute("values", "0");
+
+            const feSat = document.createElementNS(SVG_NS, "feColorMatrix");
+            feSat.setAttribute("type", "saturate");
+            feSat.setAttribute("values", "1");
+
+            filterEl.append(feLinear, feGamma, feWb, feHue, feSat);
+            studioColorDefs.appendChild(filterEl);
+            entry = { id, filterEl, feLinR, feLinG, feLinB, feGamR, feGamG, feGamB, feWbR, feWbG, feWbB, feHue, feSat, lastSig: "" };
+            clipSvgFilters.set(clip.uid, entry);
+        }
+
+        const sig = `${cfg.exposure.toFixed(4)}|${cfg.brightness.toFixed(4)}|${cfg.contrast.toFixed(4)}|${cfg.gamma.toFixed(4)}|${cfg.saturation.toFixed(4)}|${cfg.hue.toFixed(2)}|${cfg.temperature.toFixed(4)}|${cfg.tint.toFixed(4)}`;
+        if (entry.lastSig !== sig) {
+            entry.lastSig = sig;
+            const gain = Math.pow(2.0, cfg.exposure);
+            const slope = gain * cfg.contrast;
+            const intercept = (cfg.brightness - 0.5) * cfg.contrast + 0.5;
+            const invGamma = 1.0 / Math.max(0.2, cfg.gamma);
+            const rScale = 1.0 + cfg.temperature * 0.25 + cfg.tint * 0.12;
+            const gScale = 1.0 - cfg.tint * 0.20;
+            const bScale = 1.0 - cfg.temperature * 0.25 + cfg.tint * 0.12;
+
+            for (const f of [entry.feLinR, entry.feLinG, entry.feLinB]) {
+                f.setAttribute("slope", slope.toFixed(5));
+                f.setAttribute("intercept", intercept.toFixed(5));
+            }
+            for (const f of [entry.feGamR, entry.feGamG, entry.feGamB]) {
+                f.setAttribute("exponent", invGamma.toFixed(5));
+            }
+            entry.feWbR.setAttribute("slope", rScale.toFixed(5));
+            entry.feWbG.setAttribute("slope", gScale.toFixed(5));
+            entry.feWbB.setAttribute("slope", bScale.toFixed(5));
+            entry.feHue.setAttribute("values", cfg.hue.toFixed(2));
+            entry.feSat.setAttribute("values", cfg.saturation.toFixed(4));
+        }
+        return `url(#${entry.id})`;
+    }
+
+    stage.append(studioColorSvg, stagePlaceholder, monitorCanvas, transformOverlay, stageHud);
 
     // Slim transport bar directly below monitor: [⏮][◀|][▶][|▶][⏭] | [[In][Out]][↺Trim] | <time> | [🔊][vol]
     const transportBar = document.createElement("div");
@@ -1916,7 +2079,144 @@ function attachVideoStudioUI(node) {
         selClipFont.value = selectedPath || "";
     }
 
-    inspectorBar.append(inspHeader, inspGrid, textInspBox);
+    // Per-clip collapsible Color Grading inspector (visible for video & image clips)
+    let colorInspOpen = false;
+    const colorInspBox = document.createElement("div");
+    colorInspBox.style.cssText = "display:none;flex-direction:column;gap:3px;padding-top:3px;border-top:1px solid #263144;";
+
+    const colorInspHeader = document.createElement("div");
+    colorInspHeader.style.cssText = "display:flex;align-items:center;gap:3px;";
+
+    const colorInspToggleBtn = document.createElement("button");
+    colorInspToggleBtn.type = "button";
+    colorInspToggleBtn.title = "Expand / collapse per-clip Color Grading sliders";
+    colorInspToggleBtn.style.cssText = tBtnCss + "flex:1 1 0%;min-width:0;height:18px;padding:0 5px;font-size:9px;font-weight:700;justify-content:flex-start;";
+
+    const colorInspEnableBtn = document.createElement("button");
+    colorInspEnableBtn.type = "button";
+    colorInspEnableBtn.title = "Toggle Color Grading ON / OFF for this clip (Before / After)";
+    colorInspEnableBtn.style.cssText = tBtnCss + "height:18px;min-width:28px;padding:0 5px;font-size:8.5px;font-weight:700;";
+
+    const colorInspResetBtn = document.createElement("button");
+    colorInspResetBtn.type = "button";
+    colorInspResetBtn.textContent = "↺";
+    colorInspResetBtn.title = "Reset all color adjustments for this clip";
+    colorInspResetBtn.style.cssText = tBtnCss + "height:18px;min-width:20px;padding:0 4px;font-size:9.5px;color:#93c5fd;";
+
+    for (const b of [colorInspToggleBtn, colorInspEnableBtn, colorInspResetBtn]) {
+        b.addEventListener("pointerdown", (e) => e.stopPropagation());
+        b.addEventListener("mousedown", (e) => e.stopPropagation());
+    }
+    colorInspHeader.append(colorInspToggleBtn, colorInspEnableBtn, colorInspResetBtn);
+
+    const colorInspBody = document.createElement("div");
+    colorInspBody.style.cssText = "display:none;flex-direction:column;gap:3px;";
+
+    const COLOR_SLIDER_DEFS = [
+        { key: "exposure", label: "Exp", min: -2.0, max: 2.0, step: 0.05, def: 0.0, fmt: (v) => (v >= 0 ? `+${v.toFixed(2)}` : v.toFixed(2)), title: "Exposure (stops)" },
+        { key: "brightness", label: "Brt", min: -1.0, max: 1.0, step: 0.02, def: 0.0, fmt: (v) => (v >= 0 ? `+${v.toFixed(2)}` : v.toFixed(2)), title: "Brightness offset" },
+        { key: "contrast", label: "Con", min: 0.0, max: 2.0, step: 0.02, def: 1.0, fmt: (v) => v.toFixed(2), title: "Contrast" },
+        { key: "gamma", label: "Gam", min: 0.2, max: 3.0, step: 0.02, def: 1.0, fmt: (v) => v.toFixed(2), title: "Gamma (midtone brightness)" },
+        { key: "saturation", label: "Sat", min: 0.0, max: 2.0, step: 0.02, def: 1.0, fmt: (v) => v.toFixed(2), title: "Saturation (0 = monochrome)" },
+        { key: "hue", label: "Hue", min: -180, max: 180, step: 1, def: 0, fmt: (v) => `${Math.round(v)}°`, title: "Hue rotation (degrees)" },
+        { key: "temperature", label: "Tmp", min: -1.0, max: 1.0, step: 0.02, def: 0.0, fmt: (v) => (v >= 0 ? `+${v.toFixed(2)}` : v.toFixed(2)), title: "Color Temperature (cool ↔ warm)" },
+        { key: "tint", label: "Tnt", min: -1.0, max: 1.0, step: 0.02, def: 0.0, fmt: (v) => (v >= 0 ? `+${v.toFixed(2)}` : v.toFixed(2)), title: "Tint (green ↔ magenta)" },
+    ];
+
+    const colorInspRefs = new Map();
+
+    for (const def of COLOR_SLIDER_DEFS) {
+        const row = document.createElement("div");
+        row.title = `${def.title} (double-click label to reset)`;
+        row.style.cssText = `
+            display: flex;
+            align-items: center;
+            gap: 3px;
+            background: #0f141d;
+            border: 1px solid #263144;
+            border-radius: 4px;
+            padding: 1px 4px;
+            min-width: 0;
+        `;
+
+        const lblEl = document.createElement("span");
+        lblEl.textContent = def.label;
+        lblEl.style.cssText = "width:22px;font-size:8.5px;font-weight:700;color:#8fa1bc;cursor:pointer;flex-shrink:0;";
+
+        const slider = document.createElement("input");
+        slider.type = "range";
+        slider.min = String(def.min);
+        slider.max = String(def.max);
+        slider.step = String(def.step);
+        slider.value = String(def.def);
+        slider.style.cssText = "flex:1 1 0%;min-width:36px;height:12px;cursor:pointer;accent-color:#f59e0b;";
+        slider.addEventListener("pointerdown", (e) => e.stopPropagation());
+        slider.addEventListener("mousedown", (e) => e.stopPropagation());
+        slider.addEventListener("pointerup", () => { try { slider.blur(); root.focus({ preventScroll: true }); } catch {} });
+
+        const valEl = document.createElement("span");
+        valEl.textContent = def.fmt(def.def);
+        valEl.style.cssText = "width:32px;text-align:right;font-size:8.5px;color:#94a3b8;font-variant-numeric:tabular-nums;cursor:pointer;flex-shrink:0;";
+
+        slider.addEventListener("input", () => {
+            const v = clampNum(parseFloat(slider.value), def.min, def.max, def.def);
+            updateSelectedClipProp((c) => {
+                if (c.mediaType === "text") return;
+                if (!c.color || typeof c.color !== "object") c.color = { ...COLOR_DEFAULTS };
+                c.color[def.key] = v;
+                if (!c.color.enabled && Math.abs(v - def.def) > 1e-4) {
+                    c.color.enabled = true;
+                }
+            }, false, `col_${def.key}`);
+        });
+        slider.addEventListener("change", () => {
+            try { slider.blur(); root.focus({ preventScroll: true }); } catch {}
+            renderTimeline();
+        });
+
+        const resetSingle = (e) => {
+            e.stopPropagation();
+            updateSelectedClipProp((c) => {
+                if (c.mediaType === "text") return;
+                if (!c.color || typeof c.color !== "object") c.color = { ...COLOR_DEFAULTS };
+                c.color[def.key] = def.def;
+            }, true);
+        };
+        lblEl.addEventListener("dblclick", resetSingle);
+        valEl.addEventListener("dblclick", resetSingle);
+
+        row.append(lblEl, slider, valEl);
+        colorInspBody.appendChild(row);
+        colorInspRefs.set(def.key, { slider, valEl, lblEl });
+    }
+
+    colorInspToggleBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        colorInspOpen = !colorInspOpen;
+        syncInspectorBar();
+    });
+
+    colorInspEnableBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        updateSelectedClipProp((c) => {
+            if (c.mediaType === "text") return;
+            if (!c.color || typeof c.color !== "object") c.color = { ...COLOR_DEFAULTS };
+            c.color.enabled = !c.color.enabled;
+        }, true);
+    });
+
+    colorInspResetBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        updateSelectedClipProp((c) => {
+            if (c.mediaType === "text") return;
+            const wasEnabled = Boolean(c.color?.enabled);
+            c.color = { ...COLOR_DEFAULTS, enabled: wasEnabled };
+        }, true);
+    });
+
+    colorInspBox.append(colorInspHeader, colorInspBody);
+
+    inspectorBar.append(inspHeader, inspGrid, textInspBox, colorInspBox);
 
     sidePanel.append(actionsSection, settingsPanel, inspectorBar);
     workspaceRow.append(previewWrap, sidePanel);
@@ -2618,6 +2918,8 @@ function attachVideoStudioUI(node) {
                 };
             }
 
+            const colorFilterStr = c.mediaType !== "text" ? ensureClipSvgFilter(c) : "none";
+
             if (bMode === "subtract" && scratchCtx) {
                 if (scratchCanvas.width !== cw || scratchCanvas.height !== ch) {
                     scratchCanvas.width = cw;
@@ -2626,6 +2928,7 @@ function attachVideoStudioUI(node) {
                 scratchCtx.clearRect(0, 0, cw, ch);
                 scratchCtx.save();
                 scratchCtx.globalAlpha = op;
+                scratchCtx.filter = colorFilterStr;
                 drawLayerTo(scratchCtx);
                 scratchCtx.restore();
 
@@ -2647,6 +2950,7 @@ function attachVideoStudioUI(node) {
                 monitorCtx.save();
                 monitorCtx.globalAlpha = op;
                 monitorCtx.globalCompositeOperation = bmDef.canvasOp || "source-over";
+                monitorCtx.filter = colorFilterStr;
                 drawLayerTo(monitorCtx);
                 monitorCtx.restore();
             }
@@ -2920,8 +3224,35 @@ function attachVideoStudioUI(node) {
             if (document.activeElement !== inpStrokeWidth) inpStrokeWidth.value = String(Math.round(clip.strokeWidth ?? 3));
             inpBgColor.value = clip.bgColor || "#000000";
             if (document.activeElement !== inpBgOp) inpBgOp.value = String(Math.round((clip.bgOpacity ?? 0) * 100));
+            colorInspBox.style.display = "none";
         } else {
             textInspBox.style.display = "none";
+            colorInspBox.style.display = "flex";
+            const cfg = normalizeColorConfig(clip.color);
+            clip.color = cfg;
+            const colActive = isColorConfigActive(cfg);
+
+            colorInspBody.style.display = colorInspOpen ? "flex" : "none";
+            colorInspToggleBtn.textContent = `${colorInspOpen ? "▾" : "▸"} 🎨 Color`;
+            colorInspToggleBtn.style.borderColor = colActive ? "#f59e0b" : (colorInspOpen ? "#38bdf8" : "#334155");
+            colorInspToggleBtn.style.color = colActive ? "#fcd34d" : (colorInspOpen ? "#7dd3fc" : "#cbd5e1");
+            colorInspToggleBtn.style.background = colActive ? "rgba(245, 158, 11, 0.18)" : "#1b2330";
+
+            colorInspEnableBtn.textContent = cfg.enabled ? "ON" : "OFF";
+            colorInspEnableBtn.style.borderColor = cfg.enabled ? "#f59e0b" : "#475569";
+            colorInspEnableBtn.style.background = cfg.enabled ? "rgba(245, 158, 11, 0.22)" : "#1b2330";
+            colorInspEnableBtn.style.color = cfg.enabled ? "#fcd34d" : "#94a3b8";
+
+            for (const def of COLOR_SLIDER_DEFS) {
+                const ref = colorInspRefs.get(def.key);
+                if (!ref) continue;
+                const v = Number(cfg[def.key]);
+                if (document.activeElement !== ref.slider) ref.slider.value = String(v);
+                ref.valEl.textContent = def.fmt(v);
+                const isMod = Math.abs(v - def.def) > 1e-4;
+                ref.valEl.style.color = isMod ? "#fcd34d" : "#94a3b8";
+                ref.lblEl.style.color = isMod ? "#e2e8f0" : "#8fa1bc";
+            }
         }
     }
 
@@ -3677,10 +4008,11 @@ function attachVideoStudioUI(node) {
 
                 const bmInfo = BLEND_MODE_MAP.get(normalizeBlendMode(clip.blendMode));
                 const bmShort = bmInfo && bmInfo.short ? `[${bmInfo.short}] ` : "";
+                const colMark = !isTxt && isColorConfigActive(clip.color) ? "🎨 " : "";
                 const botBadge = document.createElement("div");
                 botBadge.textContent = clip.bypass
                     ? "OFF"
-                    : `${bmShort}${clip.startSec.toFixed(2)}s • ${effDur.toFixed(2)}s`;
+                    : `${colMark}${bmShort}${clip.startSec.toFixed(2)}s • ${effDur.toFixed(2)}s`;
                 botBadge.style.cssText = `
                     position: absolute;
                     bottom: 2px;
@@ -4095,7 +4427,7 @@ function attachVideoStudioUI(node) {
                         clip.startSec = resolved.startSec;
                         const newLeftPx = Math.round(clip.startSec * pxPerSec);
                         block.style.left = `${newLeftPx}px`;
-                        botBadge.textContent = `${bmShort}${clip.startSec.toFixed(2)}s • ${effDur.toFixed(2)}s`;
+                        botBadge.textContent = `${colMark}${bmShort}${clip.startSec.toFixed(2)}s • ${effDur.toFixed(2)}s`;
 
                         if (resolved.snapped && resolved.snapEdgeSec !== null) {
                             showSnapLine(targetLaneEl, resolved.snapEdgeSec);
@@ -5097,6 +5429,9 @@ function attachVideoStudioUI(node) {
             try { URL.revokeObjectURL(u); } catch {}
         }
         audioBlobUrls.clear();
+        for (const uid of [...clipSvgFilters.keys()]) {
+            removeClipSvgFilter(uid);
+        }
         filmstripCanvasCache.clear();
 
         // Keep current node canvas dimensions so loading a project does not resize the node unexpectedly
@@ -5916,6 +6251,9 @@ function attachVideoStudioUI(node) {
             try { URL.revokeObjectURL(u); } catch {}
         }
         audioBlobUrls.clear();
+        for (const uid of [...clipSvgFilters.keys()]) {
+            removeClipSvgFilter(uid);
+        }
         filmstripCanvasCache.clear();
         if (prevOnRemoved) return prevOnRemoved.apply(this, arguments);
     };

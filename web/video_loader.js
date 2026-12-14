@@ -28,11 +28,98 @@ const COMPACT_VIDEO_WIDGETS = [
     "video_state",
 ];
 
+function ensureVideoLoaderLayoutStyles() {
+    if (typeof document === "undefined") return;
+    if (document.getElementById("jvx-video-loader-layout-styles")) return;
+    const style = document.createElement("style");
+    style.id = "jvx-video-loader-layout-styles";
+    style.textContent = `
+        /* ComfyUI Frontend 1.61+ (Nodes 2.0): full-flex DOM layout for jvX-Video Loader */
+        .lg-node-widgets:has(.jvx-video-loader-root) {
+            flex: 1 1 0% !important;
+            min-height: 0px !important;
+            gap: 0px !important;
+            row-gap: 0px !important;
+            padding: 0px !important;
+            display: flex !important;
+            flex-direction: column !important;
+        }
+        .lg-node-widget:has(.jvx-video-loader-root) {
+            flex: 1 1 0% !important;
+            height: auto !important;
+            min-height: 0px !important;
+            align-self: stretch !important;
+            justify-content: flex-start !important;
+            margin-top: 0px !important;
+            padding-top: 0px !important;
+            overflow: hidden !important;
+        }
+        .lg-node-widgets:has(.jvx-video-loader-root) > *:not(:has(.jvx-video-loader-root)) {
+            display: none !important;
+        }
+    `;
+    document.head.appendChild(style);
+}
+
+function cleanseNullMetaProps(node) {
+    if (!node || !node.properties || typeof node.properties !== "object") return;
+    for (const k of ["aux_id", "cnr_id", "ver"]) {
+        if (node.properties[k] === null) {
+            delete node.properties[k];
+        }
+    }
+}
+
 function hideCompactVideoWidget(node, name) {
     const w = hideWidget(node, name);
     if (!w) return null;
+    w.hidden = true;
+    if (!w.options) w.options = {};
+    w.options.hidden = true;
+    w.computeSize = () => [0, -4];
     w.computeLayoutSize = () => ({ minHeight: 0, maxHeight: 0, minWidth: 0, maxWidth: 0 });
     return w;
+}
+
+const COLOR_DEFAULTS = {
+    enabled: false,
+    exposure: 0.0,
+    brightness: 0.0,
+    contrast: 1.0,
+    gamma: 1.0,
+    saturation: 1.0,
+    hue: 0.0,
+    temperature: 0.0,
+    tint: 0.0,
+};
+
+function normalizeColorConfig(raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    return {
+        enabled: Boolean(src.enabled),
+        exposure: clampNum(src.exposure, -2.0, 2.0, 0.0),
+        brightness: clampNum(src.brightness, -1.0, 1.0, 0.0),
+        contrast: clampNum(src.contrast, 0.0, 2.0, 1.0),
+        gamma: clampNum(src.gamma, 0.2, 3.0, 1.0),
+        saturation: clampNum(src.saturation, 0.0, 2.0, 1.0),
+        hue: clampNum(src.hue, -180.0, 180.0, 0.0),
+        temperature: clampNum(src.temperature, -1.0, 1.0, 0.0),
+        tint: clampNum(src.tint, -1.0, 1.0, 0.0),
+    };
+}
+
+function isColorConfigActive(cfg) {
+    if (!cfg || !cfg.enabled) return false;
+    return (
+        Math.abs(cfg.exposure) > 1e-4 ||
+        Math.abs(cfg.brightness) > 1e-4 ||
+        Math.abs(cfg.contrast - 1.0) > 1e-4 ||
+        Math.abs(cfg.gamma - 1.0) > 1e-4 ||
+        Math.abs(cfg.saturation - 1.0) > 1e-4 ||
+        Math.abs(cfg.hue) > 1e-3 ||
+        Math.abs(cfg.temperature) > 1e-4 ||
+        Math.abs(cfg.tint) > 1e-4
+    );
 }
 
 function parseRatio(label) {
@@ -135,6 +222,8 @@ function defaultState() {
         cropEnabled: true,
         filmstripEnabled: true,
         audioOutputMuted: false,
+        colorPanelOpen: false,
+        color: { ...COLOR_DEFAULTS },
         volume: 1.0,
         muted: false,
     };
@@ -172,6 +261,8 @@ function normalizeState(raw) {
         cropEnabled: src.cropEnabled !== undefined ? Boolean(src.cropEnabled) : true,
         filmstripEnabled: src.filmstripEnabled !== undefined ? Boolean(src.filmstripEnabled) : true,
         audioOutputMuted: Boolean(src.audioOutputMuted),
+        colorPanelOpen: Boolean(src.colorPanelOpen),
+        color: normalizeColorConfig(src.color),
         volume: clampNum(src.volume, 0.0, 1.0, 1.0),
         muted: Boolean(src.muted),
     };
@@ -179,10 +270,13 @@ function normalizeState(raw) {
 
 function persistState(node, state) {
     node.properties = node.properties || {};
+    cleanseNullMetaProps(node);
+    const normColor = normalizeColorConfig(state.color);
     node.properties[PROP_KEY] = {
         ...state,
         size: [...state.size],
         crop: { ...state.crop },
+        color: { ...normColor },
     };
     const w = node.widgets?.find((item) => item.name === "video_state");
     if (w) {
@@ -199,6 +293,8 @@ function persistState(node, state) {
             cropEnabled: state.cropEnabled,
             filmstripEnabled: Boolean(state.filmstripEnabled),
             audioOutputMuted: Boolean(state.audioOutputMuted),
+            colorPanelOpen: Boolean(state.colorPanelOpen),
+            color: normColor,
             volume: state.volume,
             muted: state.muted,
         });
@@ -234,6 +330,7 @@ async function sendLargeVideoChunked(file, onProgress) {
 
 function installFlexibleDomWidgetSizing(domWidget, minHeight, minWidth = 240) {
     if (!domWidget) return;
+    domWidget.computeSize = () => [minWidth, minHeight];
     domWidget.computeLayoutSize = function () {
         if (this.options?.hideOnZoom && app.canvas?.ds?.scale < 0.5) {
             return { minHeight: 0, maxHeight: 0, minWidth: 0 };
@@ -262,6 +359,8 @@ function installFlexibleDomWidgetSizing(domWidget, minHeight, minWidth = 240) {
 }
 
 function attachVideoLoaderUI(node) {
+    ensureVideoLoaderLayoutStyles();
+    cleanseNullMetaProps(node);
     if (node && node.__jVideoLoaderUI) {
         try {
             node.__jVideoLoaderUI.refreshFromNode?.();
@@ -279,6 +378,7 @@ function attachVideoLoaderUI(node) {
     let state = normalizeState(node.properties?.[PROP_KEY]);
 
     const root = document.createElement("div");
+    root.className = "jvx-video-loader-root";
     root.dataset.jvxDomRoot = "1";
     root.style.cssText = `
         box-sizing: border-box;
@@ -376,8 +476,8 @@ function attachVideoLoaderUI(node) {
     const previewStage = document.createElement("div");
     previewStage.style.cssText = `
         position: relative;
-        width: 100%;
         flex: 1 1 0%;
+        min-width: 0;
         min-height: 110px;
         background: #090c11;
         border: 1px solid #2b3446;
@@ -429,8 +529,77 @@ function attachVideoLoaderUI(node) {
         z-index: 4;
     `;
 
+    // Real-time GPU SVG color grading filter (sRGB math matched 1:1 with backend PyTorch)
+    const SVG_NS = "http://www.w3.org/2000/svg";
+    const svgFilterId = `jvx_vl_col_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    const colorSvg = document.createElementNS(SVG_NS, "svg");
+    colorSvg.setAttribute("width", "0");
+    colorSvg.setAttribute("height", "0");
+    colorSvg.setAttribute("aria-hidden", "true");
+    colorSvg.style.cssText = "position:absolute;width:0;height:0;overflow:hidden;pointer-events:none;";
+
+    const svgDefs = document.createElementNS(SVG_NS, "defs");
+    const svgFilter = document.createElementNS(SVG_NS, "filter");
+    svgFilter.setAttribute("id", svgFilterId);
+    svgFilter.setAttribute("color-interpolation-filters", "sRGB");
+    svgFilter.setAttribute("x", "0%");
+    svgFilter.setAttribute("y", "0%");
+    svgFilter.setAttribute("width", "100%");
+    svgFilter.setAttribute("height", "100%");
+
+    // Step 1: Exposure + Brightness + Contrast (linear affine)
+    const feLinear = document.createElementNS(SVG_NS, "feComponentTransfer");
+    const feLinR = document.createElementNS(SVG_NS, "feFuncR");
+    const feLinG = document.createElementNS(SVG_NS, "feFuncG");
+    const feLinB = document.createElementNS(SVG_NS, "feFuncB");
+    for (const f of [feLinR, feLinG, feLinB]) {
+        f.setAttribute("type", "linear");
+        f.setAttribute("slope", "1");
+        f.setAttribute("intercept", "0");
+    }
+    feLinear.append(feLinR, feLinG, feLinB);
+
+    // Step 2: Gamma (power)
+    const feGamma = document.createElementNS(SVG_NS, "feComponentTransfer");
+    const feGamR = document.createElementNS(SVG_NS, "feFuncR");
+    const feGamG = document.createElementNS(SVG_NS, "feFuncG");
+    const feGamB = document.createElementNS(SVG_NS, "feFuncB");
+    for (const f of [feGamR, feGamG, feGamB]) {
+        f.setAttribute("type", "gamma");
+        f.setAttribute("amplitude", "1");
+        f.setAttribute("exponent", "1");
+        f.setAttribute("offset", "0");
+    }
+    feGamma.append(feGamR, feGamG, feGamB);
+
+    // Step 3: Temperature & Tint (RGB channel scale)
+    const feWb = document.createElementNS(SVG_NS, "feComponentTransfer");
+    const feWbR = document.createElementNS(SVG_NS, "feFuncR");
+    const feWbG = document.createElementNS(SVG_NS, "feFuncG");
+    const feWbB = document.createElementNS(SVG_NS, "feFuncB");
+    for (const f of [feWbR, feWbG, feWbB]) {
+        f.setAttribute("type", "linear");
+        f.setAttribute("slope", "1");
+        f.setAttribute("intercept", "0");
+    }
+    feWb.append(feWbR, feWbG, feWbB);
+
+    // Step 4: Hue Rotate
+    const feHue = document.createElementNS(SVG_NS, "feColorMatrix");
+    feHue.setAttribute("type", "hueRotate");
+    feHue.setAttribute("values", "0");
+
+    // Step 5: Saturation
+    const feSat = document.createElementNS(SVG_NS, "feColorMatrix");
+    feSat.setAttribute("type", "saturate");
+    feSat.setAttribute("values", "1");
+
+    svgFilter.append(feLinear, feGamma, feWb, feHue, feSat);
+    svgDefs.appendChild(svgFilter);
+    colorSvg.appendChild(svgDefs);
+
     cropBox.append(resizeHandle);
-    previewStage.append(videoEl, cropBox);
+    previewStage.append(colorSvg, videoEl, cropBox);
 
     const timelinePanel = document.createElement("div");
     timelinePanel.style.cssText = `
@@ -563,7 +732,15 @@ function attachVideoLoaderUI(node) {
     audioOutMuteBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
     audioOutMuteBtn.addEventListener("mousedown", (e) => e.stopPropagation());
 
-    controlsBar.append(playToggleBtn, positionSlider, filmstripBtn, audioOutMuteBtn, speakerBtn, gainSlider);
+    const colorToggleBtn = document.createElement("button");
+    colorToggleBtn.type = "button";
+    colorToggleBtn.textContent = "🎨";
+    colorToggleBtn.title = "Open / close real-time Color Grading panel";
+    colorToggleBtn.style.cssText = flatBtnCss + "font-size:9.5px;font-weight:700;padding:0 6px;";
+    colorToggleBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+    colorToggleBtn.addEventListener("mousedown", (e) => e.stopPropagation());
+
+    controlsBar.append(playToggleBtn, positionSlider, colorToggleBtn, filmstripBtn, audioOutMuteBtn, speakerBtn, gainSlider);
     timelinePanel.append(summaryLine, rulerTrack, stripContainer, controlsBar);
 
     // Compact 2-row settings panel replacing 7 tall vertical native widgets
@@ -836,7 +1013,247 @@ function attachVideoLoaderUI(node) {
     selVMethod.addEventListener("change", () => commitVWidget(wVMethod, selVMethod.value));
     selVResample.addEventListener("change", () => commitVWidget(wVResample, selVResample.value));
 
-    root.append(sourceBar, settingsPanel, previewStage, timelinePanel);
+    // Collapsible Real-Time Color Grading Side Panel (beside preview)
+    const colorPanel = document.createElement("div");
+    colorPanel.style.cssText = `
+        box-sizing: border-box;
+        flex: 0 0 auto;
+        width: clamp(172px, 32%, 216px);
+        min-width: 160px;
+        min-height: 0;
+        display: none;
+        flex-direction: column;
+        gap: 4px;
+        padding: 5px 6px;
+        background: #171d28;
+        border: 1px solid #2b3446;
+        border-radius: 5px;
+        overflow-y: auto;
+        overflow-x: hidden;
+    `;
+    colorPanel.addEventListener(
+        "wheel",
+        (e) => {
+            if (colorPanel.scrollHeight > colorPanel.clientHeight + 1) {
+                e.stopPropagation();
+            }
+        },
+        { passive: true }
+    );
+
+    const colorHeader = document.createElement("div");
+    colorHeader.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:4px;flex-shrink:0;";
+
+    const colorEnableBtn = document.createElement("button");
+    colorEnableBtn.type = "button";
+    colorEnableBtn.title = "Toggle Color Grading ON / OFF (Before / After comparison)";
+    colorEnableBtn.style.cssText = flatBtnCss + "height:19px;font-size:9.5px;font-weight:700;padding:0 6px;";
+
+    const colorResetBtn = document.createElement("button");
+    colorResetBtn.type = "button";
+    colorResetBtn.textContent = "↺ Reset";
+    colorResetBtn.title = "Reset all color adjustments to default (or double-click any label)";
+    colorResetBtn.style.cssText = flatBtnCss + "height:19px;font-size:9.5px;padding:0 6px;color:#93c5fd;";
+
+    for (const b of [colorEnableBtn, colorResetBtn]) {
+        b.addEventListener("pointerdown", (e) => e.stopPropagation());
+        b.addEventListener("mousedown", (e) => e.stopPropagation());
+    }
+    colorHeader.append(colorEnableBtn, colorResetBtn);
+
+    const colorGrid = document.createElement("div");
+    colorGrid.style.cssText = "display:flex;flex-direction:column;gap:4px;width:100%;";
+
+    const COLOR_SLIDER_DEFS = [
+        { key: "exposure", label: "Exp", min: -2.0, max: 2.0, step: 0.05, def: 0.0, fmt: (v) => (v >= 0 ? `+${v.toFixed(2)}` : v.toFixed(2)), title: "Exposure (stops)" },
+        { key: "brightness", label: "Brt", min: -1.0, max: 1.0, step: 0.02, def: 0.0, fmt: (v) => (v >= 0 ? `+${v.toFixed(2)}` : v.toFixed(2)), title: "Brightness offset" },
+        { key: "contrast", label: "Con", min: 0.0, max: 2.0, step: 0.02, def: 1.0, fmt: (v) => v.toFixed(2), title: "Contrast" },
+        { key: "gamma", label: "Gam", min: 0.2, max: 3.0, step: 0.02, def: 1.0, fmt: (v) => v.toFixed(2), title: "Gamma (midtone brightness)" },
+        { key: "saturation", label: "Sat", min: 0.0, max: 2.0, step: 0.02, def: 1.0, fmt: (v) => v.toFixed(2), title: "Saturation (0 = monochrome)" },
+        { key: "hue", label: "Hue", min: -180, max: 180, step: 1, def: 0, fmt: (v) => `${Math.round(v)}°`, title: "Hue rotation (degrees)" },
+        { key: "temperature", label: "Tmp", min: -1.0, max: 1.0, step: 0.02, def: 0.0, fmt: (v) => (v >= 0 ? `+${v.toFixed(2)}` : v.toFixed(2)), title: "Color Temperature (cool ↔ warm)" },
+        { key: "tint", label: "Tnt", min: -1.0, max: 1.0, step: 0.02, def: 0.0, fmt: (v) => (v >= 0 ? `+${v.toFixed(2)}` : v.toFixed(2)), title: "Tint (green ↔ magenta)" },
+    ];
+
+    const colorSliderRefs = new Map();
+    let lastColorFilterSig = "";
+
+    function applyColorFilterToVideo() {
+        const cfg = normalizeColorConfig(state.color);
+        state.color = cfg;
+        const active = isColorConfigActive(cfg);
+
+        if (!active) {
+            if (videoEl.style.filter) videoEl.style.filter = "";
+        } else {
+            const sig = `${cfg.exposure.toFixed(4)}|${cfg.brightness.toFixed(4)}|${cfg.contrast.toFixed(4)}|${cfg.gamma.toFixed(4)}|${cfg.saturation.toFixed(4)}|${cfg.hue.toFixed(2)}|${cfg.temperature.toFixed(4)}|${cfg.tint.toFixed(4)}`;
+            if (lastColorFilterSig !== sig) {
+                lastColorFilterSig = sig;
+                const gain = Math.pow(2.0, cfg.exposure);
+                const slope = gain * cfg.contrast;
+                const intercept = (cfg.brightness - 0.5) * cfg.contrast + 0.5;
+                const invGamma = 1.0 / Math.max(0.2, cfg.gamma);
+                const rScale = 1.0 + cfg.temperature * 0.25 + cfg.tint * 0.12;
+                const gScale = 1.0 - cfg.tint * 0.20;
+                const bScale = 1.0 - cfg.temperature * 0.25 + cfg.tint * 0.12;
+
+                for (const f of [feLinR, feLinG, feLinB]) {
+                    f.setAttribute("slope", slope.toFixed(5));
+                    f.setAttribute("intercept", intercept.toFixed(5));
+                }
+                for (const f of [feGamR, feGamG, feGamB]) {
+                    f.setAttribute("exponent", invGamma.toFixed(5));
+                }
+                feWbR.setAttribute("slope", rScale.toFixed(5));
+                feWbG.setAttribute("slope", gScale.toFixed(5));
+                feWbB.setAttribute("slope", bScale.toFixed(5));
+                feHue.setAttribute("values", cfg.hue.toFixed(2));
+                feSat.setAttribute("values", cfg.saturation.toFixed(4));
+            }
+            const wantFilter = `url(#${svgFilterId})`;
+            if (videoEl.style.filter !== wantFilter) {
+                videoEl.style.filter = wantFilter;
+            }
+        }
+
+        colorPanel.style.display = state.colorPanelOpen ? "flex" : "none";
+
+        colorToggleBtn.textContent = active ? "🎨 ON" : "🎨";
+        colorToggleBtn.style.borderColor = active ? "#f59e0b" : (state.colorPanelOpen ? "#38bdf8" : "#334155");
+        colorToggleBtn.style.background = active
+            ? "rgba(245, 158, 11, 0.22)"
+            : (state.colorPanelOpen ? "rgba(56, 189, 248, 0.16)" : "transparent");
+        colorToggleBtn.style.color = active ? "#fcd34d" : (state.colorPanelOpen ? "#7dd3fc" : "#cbd5e1");
+
+        colorEnableBtn.textContent = cfg.enabled ? "Color: ON" : "Color: OFF";
+        colorEnableBtn.style.borderColor = cfg.enabled ? "#f59e0b" : "#475569";
+        colorEnableBtn.style.background = cfg.enabled ? "rgba(245, 158, 11, 0.22)" : "transparent";
+        colorEnableBtn.style.color = cfg.enabled ? "#fcd34d" : "#94a3b8";
+
+        for (const def of COLOR_SLIDER_DEFS) {
+            const ref = colorSliderRefs.get(def.key);
+            if (!ref) continue;
+            const v = Number(cfg[def.key]);
+            if (document.activeElement !== ref.slider) ref.slider.value = String(v);
+            ref.valEl.textContent = def.fmt(v);
+            const isMod = Math.abs(v - def.def) > 1e-4;
+            ref.valEl.style.color = isMod ? "#fcd34d" : "#94a3b8";
+            ref.lblEl.style.color = isMod ? "#e2e8f0" : "#8fa1bc";
+        }
+    }
+
+    for (const def of COLOR_SLIDER_DEFS) {
+        const row = document.createElement("div");
+        row.title = `${def.title} (double-click label to reset)`;
+        row.style.cssText = `
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            background: #0f141d;
+            border: 1px solid #263144;
+            border-radius: 4px;
+            padding: 1px 5px;
+            min-width: 0;
+        `;
+
+        const lblEl = document.createElement("span");
+        lblEl.textContent = def.label;
+        lblEl.style.cssText = "width:24px;font-size:9px;font-weight:700;color:#8fa1bc;cursor:pointer;flex-shrink:0;";
+
+        const slider = document.createElement("input");
+        slider.type = "range";
+        slider.min = String(def.min);
+        slider.max = String(def.max);
+        slider.step = String(def.step);
+        slider.value = String(def.def);
+        slider.style.cssText = "flex:1 1 0%;min-width:40px;height:13px;cursor:pointer;accent-color:#f59e0b;";
+        slider.addEventListener("pointerdown", (e) => e.stopPropagation());
+        slider.addEventListener("mousedown", (e) => e.stopPropagation());
+
+        const valEl = document.createElement("span");
+        valEl.textContent = def.fmt(def.def);
+        valEl.style.cssText = "width:34px;text-align:right;font-size:9px;color:#94a3b8;font-variant-numeric:tabular-nums;cursor:pointer;flex-shrink:0;";
+
+        slider.addEventListener("input", () => {
+            const v = clampNum(parseFloat(slider.value), def.min, def.max, def.def);
+            state.color[def.key] = v;
+            if (!state.color.enabled && Math.abs(v - def.def) > 1e-4) {
+                state.color.enabled = true;
+            }
+            applyColorFilterToVideo();
+            persistState(node, state);
+        });
+        slider.addEventListener("change", () => {
+            redrawOverlay();
+            persistState(node, state);
+            node.setDirtyCanvas?.(true, true);
+        });
+
+        const resetSingle = (e) => {
+            e.stopPropagation();
+            state.color[def.key] = def.def;
+            applyColorFilterToVideo();
+            redrawOverlay();
+            persistState(node, state);
+            node.setDirtyCanvas?.(true, true);
+        };
+        lblEl.addEventListener("dblclick", resetSingle);
+        valEl.addEventListener("dblclick", resetSingle);
+
+        row.append(lblEl, slider, valEl);
+        colorGrid.appendChild(row);
+        colorSliderRefs.set(def.key, { slider, valEl, lblEl });
+    }
+
+    colorToggleBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.colorPanelOpen = !state.colorPanelOpen;
+        applyColorFilterToVideo();
+        redrawOverlay();
+        requestAnimationFrame(() => redrawOverlay());
+        persistState(node, state);
+        node.setDirtyCanvas?.(true, true);
+    });
+
+    colorEnableBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.color.enabled = !state.color.enabled;
+        applyColorFilterToVideo();
+        redrawOverlay();
+        persistState(node, state);
+        node.setDirtyCanvas?.(true, true);
+    });
+
+    colorResetBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const wasEnabled = Boolean(state.color.enabled);
+        state.color = { ...COLOR_DEFAULTS, enabled: wasEnabled };
+        applyColorFilterToVideo();
+        redrawOverlay();
+        persistState(node, state);
+        node.setDirtyCanvas?.(true, true);
+    });
+
+    const colorHint = document.createElement("div");
+    colorHint.textContent = "Dbl-click label to reset";
+    colorHint.style.cssText = "font-size:8.5px;color:#64748b;text-align:right;margin-top:auto;padding-top:2px;flex-shrink:0;";
+
+    colorPanel.append(colorHeader, colorGrid, colorHint);
+
+    const previewRow = document.createElement("div");
+    previewRow.style.cssText = `
+        display: flex;
+        flex-direction: row;
+        align-items: stretch;
+        gap: 6px;
+        flex: 1 1 0%;
+        min-height: 110px;
+        width: 100%;
+        overflow: hidden;
+    `;
+    previewRow.append(previewStage, colorPanel);
+
+    root.append(sourceBar, settingsPanel, previewRow, timelinePanel);
 
     function getMultipleVal(mWidget) {
         const minM = Number(mWidget?.options?.min ?? 1);
@@ -1075,8 +1492,10 @@ function attachVideoLoaderUI(node) {
         const nowSec = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
         const nowRatio = dur > 0 ? clampNum(nowSec / dur, 0, 1, 0) : 0;
 
+        applyColorFilterToVideo();
         const audioOutTag = state.audioOutputMuted ? " • AudioOut:OFF" : "";
-        summaryLeft.textContent = `Out: ${span.toFixed(2)}s / ${dur.toFixed(2)}s (${outF}/${allF}f @ ${fps.toFixed(1)}fps)${audioOutTag}`;
+        const colorTag = isColorConfigActive(state.color) ? " • Color" : "";
+        summaryLeft.textContent = `Out: ${span.toFixed(2)}s / ${dur.toFixed(2)}s (${outF}/${allF}f @ ${fps.toFixed(1)}fps)${audioOutTag}${colorTag}`;
         markStart.textContent = `${formatClock(t0)} (#${Math.round(t0 * fps)})`;
         markCurrent.textContent = `${formatClock(nowSec)} (#${Math.round(nowSec * fps)})`;
         markCurrent.style.left = `${clampNum(nowRatio * 100, 14, 86, 50)}%`;
@@ -1638,9 +2057,17 @@ function attachVideoLoaderUI(node) {
         if (prevOnRemoved) prevOnRemoved.apply(this, arguments);
     };
 
+    const prevOnSerialize = node.onSerialize;
+    node.onSerialize = function (o) {
+        cleanseNullMetaProps(this);
+        persistState(this, state);
+        if (prevOnSerialize) return prevOnSerialize.apply(this, arguments);
+    };
+
     const prevOnConfigure = node.onConfigure;
     node.onConfigure = function (data) {
         const ret = prevOnConfigure ? prevOnConfigure.apply(this, arguments) : undefined;
+        cleanseNullMetaProps(this);
         bindMultipleToDimensions();
         hideAllVideoWidgets();
         const w = node.widgets?.find((item) => item.name === "video_state");

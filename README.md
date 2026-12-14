@@ -38,6 +38,7 @@ Load, reorder, bypass, and batch-resize up to **9 images** in a single node.
 A video loader with inline playback preview, visual crop box, trimming, and independent audio output mute.
 * **Direct Preview Crop & Aspect Lock:** Drag the crop rectangle directly over the video preview, with `Free` / `1:1` / `16:9` / `9:16` / `4:3` / `3:4` aspect locks and `×Mult` snapping.
 * **Filmstrip Toggle (`🎞 ON` / `🎞 OFF`):** Toggle timeline thumbnails on/off. Turning `🎞 OFF` skips background seek rendering and switches to a slim ruler bar for lighter loading and resizing.
+* **Real-Time Color Grading Side Panel (`🎨`):** Collapsible side panel beside the preview with 8 sRGB-matched parameters (**Exposure, Brightness, Contrast, Gamma, Saturation, Hue, Temperature, Tint**), live GPU SVG preview, one-click Before/After toggle (`Color: ON` / `OFF`), double-click per-item reset, and VRAM-safe GPU (CUDA/MPS) chunked backend acceleration.
 * **Audio Output Mute (`Out: ON` / `Out: OFF`):** Independent from preview speaker mute (`🔊`/`🔇`). Setting `Out: OFF` skips audio decoding, outputs **`None`** on `audio`, and strips audio from `video`.
 * **Chunked Upload Support:** Safely uploads large video files in chunks.
 * **Outputs:** `images`, `audio`, `video`, `duration`, `frame_count`, `fps`.
@@ -85,7 +86,7 @@ An execution gate built on `ExecutionBlocker`.
 
 #### 8. `jvX-Preview Video` (`jvX_PreviewVideo`)
 A lightweight inline video + audio preview player with on-demand MP4 download.
-* Streams JPEG frames and WAV audio from an in-memory cache with parallel prefetching for smooth playback and seeking. The always-enabled reload button (`↻`) queries the server's latest preview cache (`/jvx_preview_latest`, matching the node first with global fallback; `Shift+Click` forces the global latest) to recover and refresh frames & audio even if the node is currently empty.
+* Streams JPEG frames and WAV audio from an in-memory cache with parallel prefetching for smooth playback and seeking, with a one-click reload button (`↻`) to force-refresh frames & audio.
 * **On-Demand Full-Resolution MP4 Download (`⬇`):** Encodes and downloads a full-resolution H.264 + AAC MP4 only when clicked, keeping normal preview execution fast.
 
 ---
@@ -131,6 +132,7 @@ Combines ComfyUI's native `Create Video` and `Save Video` into a single node wit
 An interactive multi-layer non-linear video, image, text, and audio timeline editor directly inside a ComfyUI node.
 * **Multi-Track Video/Image/Text & Audio Timeline:** Freely arrange video, image, and text clips across `V1` (Base) and dynamic `V2 / V3...` overlay tracks (`+ V-Layer`), drag the `⋮⋮` track handle to reorder layer stacking (top = background, bottom = foreground), and mix original video audio (`A0 Orig`) with custom BGM / SFX / voiceover layers (`A1 / A2...`, `+ Audio`) with real-time waveform rendering.
 * **Live Multi-Layer Canvas Compositor & Direct Manipulation:** Real-time preview monitor supporting **14 blend modes** (`Normal`, `Multiply`, `Screen`, `Add`, `Overlay`, `Soft Light`, `Hard Light`, `Darken`, `Lighten`, `Color Dodge`, `Color Burn`, `Difference`, `Exclusion`, `Subtract`), per-clip opacity, scale, and X/Y positioning—click clips directly on the preview canvas to select, drag to move, and drag the 4 corner handles to resize.
+* **Per-Clip Real-Time Color Grading (`🎨 Color`):** Adjust Exposure, Brightness, Contrast, Gamma, Saturation, Hue, Temperature, and Tint independently per video/image clip in the inspector with live multi-layer canvas preview, Before/After toggle, `🎨` timeline badge, RGBA alpha preservation, Undo/Redo & project persistence, and GPU-accelerated backend rendering.
 * **Text Clips with OS Installed Fonts (`+ Text`):** Add multi-line text overlays with searchable OS installed fonts, font size, alignment (`left` / `center` / `right`), text color, outline stroke color/width, and background box color/opacity—previewed live via Web FontFace and rendered identically on the backend.
 * **Project Management & Undo/Redo:** Save and load lightweight `.jvxstudio.json` project files via `💾 Save` / `📂 Load` (or drag & drop directly onto the node), clear & reset via `📄 New` with an in-app ComfyUI confirmation dialog, and step through up to 50 history states with `↶` / `↷` buttons or `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`.
 * **Precision Editing, Performance & Shortcuts:** Magnetic edge snapping with hard non-overlapping collision, intentional gap support (rendered as black frames), per-video-clip filmstrip toggle (`🎞`), gray-out trim handles, `[In` / `Out]` / `↺Trim` buttons, `Dur` Out-point trimming, top-right zoom bar (`−` / `Fit` / `+`), `Ctrl + Wheel` zoom, `Shift + Wheel` horizontal scroll, `Space` play/pause, `←` / `→` frame stepping (`Shift` for ±5 frames), and optimized backend frame decoding & compositing.

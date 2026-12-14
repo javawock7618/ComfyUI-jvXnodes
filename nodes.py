@@ -234,6 +234,144 @@ def _crop_video_frames(frames_bhwc: torch.Tensor, crop_cfg: dict, aspect_ratio: 
     return frames_bhwc[:, top:bottom, left:right, :].contiguous()
 
 
+def _apply_video_color_adjust(frames_bhwc: torch.Tensor, color_cfg) -> tuple[torch.Tensor, bool]:
+    """Apply real-time-matched sRGB color grading (Exposure/Brightness/Contrast, Gamma, Temp/Tint, Hue, Saturation).
+    Uses GPU (CUDA/MPS) chunked acceleration with automatic VRAM-safe chunk sizing and CPU fallback.
+    """
+    if frames_bhwc is None or frames_bhwc.numel() == 0 or not isinstance(color_cfg, dict):
+        return frames_bhwc, False
+    if not bool(color_cfg.get("enabled", False)):
+        return frames_bhwc, False
+
+    exposure = max(-2.0, min(2.0, float(color_cfg.get("exposure", 0.0) or 0.0)))
+    brightness = max(-1.0, min(1.0, float(color_cfg.get("brightness", 0.0) or 0.0)))
+    contrast = max(0.0, min(2.0, float(color_cfg.get("contrast", 1.0) if color_cfg.get("contrast") is not None else 1.0)))
+    gamma = max(0.2, min(3.0, float(color_cfg.get("gamma", 1.0) if color_cfg.get("gamma") is not None else 1.0)))
+    saturation = max(0.0, min(2.0, float(color_cfg.get("saturation", 1.0) if color_cfg.get("saturation") is not None else 1.0)))
+    hue = max(-180.0, min(180.0, float(color_cfg.get("hue", 0.0) or 0.0)))
+    temperature = max(-1.0, min(1.0, float(color_cfg.get("temperature", 0.0) or 0.0)))
+    tint = max(-1.0, min(1.0, float(color_cfg.get("tint", 0.0) or 0.0)))
+
+    gain = 2.0 ** exposure
+    slope = gain * contrast
+    intercept = (brightness - 0.5) * contrast + 0.5
+
+    need_linear = abs(slope - 1.0) > 1e-5 or abs(intercept) > 1e-5
+    need_gamma = abs(gamma - 1.0) > 1e-5
+    need_wb = abs(temperature) > 1e-5 or abs(tint) > 1e-5
+    need_hue = abs(hue) > 1e-4
+    need_sat = abs(saturation - 1.0) > 1e-5
+
+    if not (need_linear or need_gamma or need_wb or need_hue or need_sat):
+        return frames_bhwc, False
+
+    orig_dev = frames_bhwc.device
+    dt = torch.float32
+    inv_gamma = 1.0 / gamma
+
+    total = int(frames_bhwc.shape[0])
+    h_dim = int(frames_bhwc.shape[1]) if frames_bhwc.ndim >= 3 else 1
+    w_dim = int(frames_bhwc.shape[2]) if frames_bhwc.ndim >= 3 else 1
+    c_dim = int(frames_bhwc.shape[-1])
+    if c_dim < 3:
+        return frames_bhwc, False
+    has_alpha = c_dim > 3
+    total_pixels = total * h_dim * w_dim
+
+    # Pick GPU device for non-trivial workloads (keeps tiny tensors on CPU with zero transfer overhead)
+    work_dev = orig_dev
+    if orig_dev.type == "cpu" and total_pixels >= 512_000:
+        try:
+            import comfy.model_management as _mm
+            cand = _mm.get_torch_device()
+            if isinstance(cand, torch.device) and cand.type in ("cuda", "mps"):
+                work_dev = cand
+        except Exception:
+            if torch.cuda.is_available():
+                work_dev = torch.device("cuda")
+
+    # Dynamic VRAM-safe chunk size: cap working buffer around ~192 MB (safe for 4K/8K on 8GB+ GPUs)
+    frame_bytes = max(1, h_dim * w_dim * 3 * 4)
+    if work_dev.type in ("cuda", "mps"):
+        chunk_size = max(1, min(64, (192 * 1024 * 1024) // frame_bytes))
+    else:
+        chunk_size = max(1, min(64, (256 * 1024 * 1024) // frame_bytes))
+
+    wb_vals = [
+        1.0 + temperature * 0.25 + tint * 0.12,
+        1.0 - tint * 0.20,
+        1.0 - temperature * 0.25 + tint * 0.12,
+    ]
+    hue_vals = None
+    if need_hue:
+        rad = math.radians(hue)
+        c_val = math.cos(rad)
+        s_val = math.sin(rad)
+        # Transpose of W3C SVG feColorMatrix type="hueRotate" matrix (row-vector right-multiply)
+        hue_vals = [
+            [0.213 + c_val * 0.787 - s_val * 0.213, 0.213 - c_val * 0.213 + s_val * 0.143, 0.213 - c_val * 0.213 - s_val * 0.787],
+            [0.715 - c_val * 0.715 - s_val * 0.715, 0.715 + c_val * 0.285 + s_val * 0.140, 0.715 - c_val * 0.715 + s_val * 0.715],
+            [0.072 - c_val * 0.072 + s_val * 0.928, 0.072 - c_val * 0.072 - s_val * 0.283, 0.072 + c_val * 0.928 + s_val * 0.072],
+        ]
+    luma_vals = [0.213, 0.715, 0.072]
+
+    def _make_dev_params(dev: torch.device):
+        wb_t = torch.tensor(wb_vals, dtype=dt, device=dev) if need_wb else None
+        hue_t = torch.tensor(hue_vals, dtype=dt, device=dev) if hue_vals is not None else None
+        luma_t = torch.tensor(luma_vals, dtype=dt, device=dev).view(1, 1, 1, 3) if need_sat else None
+        return wb_t, hue_t, luma_t
+
+    def _grade_chunk(x_rgb: torch.Tensor, wb_t, hue_t, luma_t) -> torch.Tensor:
+        if need_linear:
+            x_rgb.mul_(slope).add_(intercept).clamp_(0.0, 1.0)
+        if need_gamma:
+            x_rgb.clamp_(0.0, 1.0).pow_(inv_gamma)
+        if wb_t is not None:
+            x_rgb.mul_(wb_t).clamp_(0.0, 1.0)
+        if hue_t is not None:
+            x_rgb = torch.matmul(x_rgb, hue_t).clamp_(0.0, 1.0)
+        if luma_t is not None:
+            luma = (x_rgb * luma_t).sum(dim=-1, keepdim=True)
+            x_rgb.sub_(luma).mul_(saturation).add_(luma).clamp_(0.0, 1.0)
+        return x_rgb
+
+    out = frames_bhwc.to(dtype=dt, copy=True)
+
+    with torch.no_grad():
+        wb_t, hue_t, luma_t = _make_dev_params(work_dev)
+        s_idx = 0
+        while s_idx < total:
+            e_idx = min(total, s_idx + chunk_size)
+            src_slice = out[s_idx:e_idx, ..., :3] if has_alpha else out[s_idx:e_idx]
+            try:
+                if work_dev != orig_dev:
+                    x = src_slice.to(device=work_dev, dtype=dt, non_blocking=True)
+                    x = _grade_chunk(x, wb_t, hue_t, luma_t)
+                    out_chunk = x.to(device=orig_dev, non_blocking=False)
+                else:
+                    x = src_slice.clone()
+                    out_chunk = _grade_chunk(x, wb_t, hue_t, luma_t)
+                if has_alpha:
+                    out[s_idx:e_idx, ..., :3] = out_chunk
+                else:
+                    out[s_idx:e_idx] = out_chunk
+                s_idx = e_idx
+            except RuntimeError as err:
+                if work_dev.type in ("cuda", "mps"):
+                    print(f"[jvX ColorAdjust] GPU chunk fallback to CPU ({err})")
+                    work_dev = orig_dev
+                    chunk_size = max(1, min(64, (256 * 1024 * 1024) // frame_bytes))
+                    wb_t, hue_t, luma_t = _make_dev_params(work_dev)
+                    if torch.cuda.is_available():
+                        try:
+                            torch.cuda.empty_cache()
+                        except Exception:
+                            pass
+                else:
+                    raise
+
+    return out.contiguous(), True
+
 def _apply_video_size_method(frames_bhwc: torch.Tensor, width: int, height: int, multiple: int, method: str, resample: str) -> torch.Tensor:
     req_w = int(width or 0)
     req_h = int(height or 0)
@@ -766,7 +904,14 @@ class VideoLoaderNode:
         frames_tensor = torch.from_numpy(np.stack(collected, axis=0))
         if crop_enabled:
             frames_tensor = _crop_video_frames(frames_tensor, crop_cfg, aspect_ratio)
-        frames_tensor = _apply_video_size_method(frames_tensor, width, height, multiple, method, resample)
+        color_cfg = state.get("color") if isinstance(state.get("color"), dict) else None
+        is_pad_resize = (method or "crop").lower() == "pad" and (int(width or 0) > 0 or int(height or 0) > 0)
+        if is_pad_resize:
+            frames_tensor, is_color_adjusted = _apply_video_color_adjust(frames_tensor, color_cfg)
+            frames_tensor = _apply_video_size_method(frames_tensor, width, height, multiple, method, resample)
+        else:
+            frames_tensor = _apply_video_size_method(frames_tensor, width, height, multiple, method, resample)
+            frames_tensor, is_color_adjusted = _apply_video_color_adjust(frames_tensor, color_cfg)
 
         audio_segment = None if audio_output_muted else _extract_audio_av(src_path, start_sec, max(start_sec + 0.01, end_sec))
         final_count = int(frames_tensor.shape[0])
@@ -782,7 +927,7 @@ class VideoLoaderNode:
         is_resized = (int(width or 0) > 0 or int(height or 0) > 0)
         is_trimmed = (trim_s > 0.001 or trim_e < 0.999)
         is_fps_forced = (float(force_fps or 0.0) > 0.0)
-        needs_reencode = is_cropped or is_resized or is_trimmed or is_fps_forced or audio_output_muted
+        needs_reencode = is_cropped or is_resized or is_trimmed or is_fps_forced or audio_output_muted or is_color_adjusted
 
         def _lazy_export_mp4():
             if not needs_reencode:
@@ -4326,6 +4471,7 @@ class VideoStudioNode:
                 "pos_x": pos_x,
                 "pos_y": pos_y,
                 "blend_mode": blend_mode,
+                "color": clip.get("color") if isinstance(clip.get("color"), dict) else None,
                 "audio_muted": bool(clip.get("audioMuted", False)) or track_muted,
                 "audio_gain": max(0.0, min(3.0, float(clip.get("audioGain", 1.0)))),
             })
@@ -4390,6 +4536,8 @@ class VideoStudioNode:
                 fit_w = max(1, int(round(target_w * sc)))
                 fit_h = max(1, int(round(target_h * sc)))
                 fitted = _apply_media_size_method_rgba(frames_src, fit_w, fit_h, method, resample)
+                if c.get("color"):
+                    fitted, _ = _apply_video_color_adjust(fitted, c["color"])
                 comp_scale = 1.0
 
             _composite_clip_onto_canvas(
