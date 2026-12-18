@@ -979,43 +979,122 @@ function attachPromptListHubUI(node) {
             labelInput.addEventListener("keydown", (e) => e.stopPropagation());
             labelInput.addEventListener("pointerdown", (e) => e.stopPropagation());
 
+            const isSideWithResults = state.layout === "side" && state.showResults;
+
             const rightMeta = document.createElement("div");
             rightMeta.style.cssText = "display:flex;align-items:center;gap:6px;flex-shrink:0;";
 
             const charCount = document.createElement("span");
-            charCount.style.cssText = `color:${t.resLabel};font-weight:400;`;
+            charCount.style.cssText = `color:${t.resLabel};font-weight:400;font-size:9px;`;
             charCount.textContent = `${(item.prompt || "").length} chars`;
-            rightMeta.appendChild(charCount);
+            if (!isSideWithResults) {
+                rightMeta.appendChild(charCount);
+            }
 
-            if (state.showResults) {
-                const copyBtn = document.createElement("button");
-                copyBtn.type = "button";
-                copyBtn.textContent = "Copy Result";
-                copyBtn.style.cssText = `
+            let copyPrevBtn = null;
+            if (i > 0) {
+                copyPrevBtn = document.createElement("button");
+                copyPrevBtn.type = "button";
+                copyPrevBtn.title = "Copy prompt from previous slot (Shift+Click: append)";
+                copyPrevBtn.style.cssText = `
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 3px;
                     padding: 1px 6px;
                     font-size: 9px;
+                    line-height: 1.2;
                     border-radius: 3px;
                     border: 1px solid ${t.btnBorder};
                     background: ${t.btnBg};
                     color: ${t.btnText};
                     cursor: pointer;
                 `;
+                const iconSpan = document.createElement("span");
+                iconSpan.style.cssText = "display:inline-flex;align-items:center;flex-shrink:0;";
+                iconSpan.innerHTML = `<svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8.5" rx="1.4"/><path d="M10.5 5.5V3.4A1.4 1.4 0 0 0 9.1 2H3.9A1.4 1.4 0 0 0 2.5 3.4v5.7a1.4 1.4 0 0 0 1.4 1.4h1.6"/></svg>`;
+                const btnTextSpan = document.createElement("span");
+                btnTextSpan.textContent = "Copy Prev";
+                copyPrevBtn.append(iconSpan, btnTextSpan);
+
+                let copyPrevTimer = null;
+                copyPrevBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+                copyPrevBtn.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                    const prevTxt = state.items[i - 1]?.prompt || "";
+                    if (copyPrevTimer) clearTimeout(copyPrevTimer);
+                    if (!prevTxt) {
+                        btnTextSpan.textContent = "Empty";
+                        copyPrevTimer = setTimeout(() => {
+                            btnTextSpan.textContent = "Copy Prev";
+                            copyPrevTimer = null;
+                        }, 800);
+                        return;
+                    }
+                    const nextTxt = e.shiftKey && item.prompt
+                        ? `${item.prompt}\n${prevTxt}`
+                        : prevTxt;
+                    item.prompt = nextTxt;
+                    if (promptTa) {
+                        promptTa.value = nextTxt;
+                    }
+                    charCount.textContent = `${nextTxt.length} chars`;
+                    saveHubState(node, state);
+                    node.setDirtyCanvas?.(true, true);
+                    btnTextSpan.textContent = e.shiftKey ? "Appended!" : "Copied!";
+                    copyPrevTimer = setTimeout(() => {
+                        btnTextSpan.textContent = "Copy Prev";
+                        copyPrevTimer = null;
+                    }, 900);
+                });
+                if (!isSideWithResults) {
+                    rightMeta.appendChild(copyPrevBtn);
+                }
+            }
+
+            let copyBtn = null;
+            if (state.showResults) {
+                copyBtn = document.createElement("button");
+                copyBtn.type = "button";
+                copyBtn.title = "Copy LLM Result to clipboard";
+                copyBtn.style.cssText = `
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 3px;
+                    padding: 1px 6px;
+                    font-size: 9px;
+                    line-height: 1.2;
+                    border-radius: 3px;
+                    border: 1px solid ${t.btnBorder};
+                    background: ${t.btnBg};
+                    color: ${t.btnText};
+                    cursor: pointer;
+                `;
+                const resIconSpan = document.createElement("span");
+                resIconSpan.style.cssText = "display:inline-flex;align-items:center;flex-shrink:0;";
+                resIconSpan.innerHTML = `<svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8.5" rx="1.4"/><path d="M10.5 5.5V3.4A1.4 1.4 0 0 0 9.1 2H3.9A1.4 1.4 0 0 0 2.5 3.4v5.7a1.4 1.4 0 0 0 1.4 1.4h1.6"/></svg>`;
+                const resBtnTextSpan = document.createElement("span");
+                resBtnTextSpan.textContent = "Copy Result";
+                copyBtn.append(resIconSpan, resBtnTextSpan);
+
+                let copyResTimer = null;
+                copyBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
                 copyBtn.addEventListener("click", (e) => {
                     e.stopPropagation();
                     const txt = item.result || "";
+                    if (copyResTimer) clearTimeout(copyResTimer);
                     if (navigator.clipboard && txt) {
                         navigator.clipboard.writeText(txt).catch(() => {});
-                        copyBtn.textContent = "Copied!";
-                        setTimeout(() => { copyBtn.textContent = "Copy Result"; }, 900);
+                        resBtnTextSpan.textContent = "Copied!";
+                        copyResTimer = setTimeout(() => {
+                            resBtnTextSpan.textContent = "Copy Result";
+                            copyResTimer = null;
+                        }, 900);
                     }
                 });
-                rightMeta.appendChild(copyBtn);
             }
 
             header.append(labelInput, rightMeta);
             card.appendChild(header);
-
-            const isSideWithResults = state.layout === "side" && state.showResults;
 
             // Prompt pane
             const promptPane = document.createElement("div");
@@ -1027,10 +1106,19 @@ function attachPromptListHubUI(node) {
                     : "display:flex;flex-direction:column;gap:2px;min-width:0;");
 
             if (isSideWithResults) {
+                const promptHeaderRow = document.createElement("div");
+                promptHeaderRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;min-height:17px;";
                 const promptLabel = document.createElement("div");
                 promptLabel.textContent = "Prompt";
                 promptLabel.style.cssText = `font-size:9px;line-height:1.2;color:${t.resLabel};`;
-                promptPane.appendChild(promptLabel);
+                const promptActions = document.createElement("div");
+                promptActions.style.cssText = "display:flex;align-items:center;gap:6px;flex-shrink:0;";
+                promptActions.appendChild(charCount);
+                if (copyPrevBtn) {
+                    promptActions.appendChild(copyPrevBtn);
+                }
+                promptHeaderRow.append(promptLabel, promptActions);
+                promptPane.appendChild(promptHeaderRow);
             }
 
             const initPromptBaseH = clamp(parseInt(item.promptH || DEFAULT_PROMPT_H, 10) || DEFAULT_PROMPT_H, MIN_BOX_H, MAX_BOX_H);
@@ -1076,10 +1164,16 @@ function attachPromptListHubUI(node) {
                         ? "display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 0%;min-height:0;"
                         : "display:flex;flex-direction:column;gap:2px;min-width:0;");
 
+                const resHeaderRow = document.createElement("div");
+                resHeaderRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;min-height:17px;";
                 const resLabel = document.createElement("div");
                 resLabel.textContent = "LLM Result";
                 resLabel.style.cssText = `font-size:9px;line-height:1.2;color:${t.resLabel};`;
-                resPane.appendChild(resLabel);
+                resHeaderRow.appendChild(resLabel);
+                if (copyBtn) {
+                    resHeaderRow.appendChild(copyBtn);
+                }
+                resPane.appendChild(resHeaderRow);
 
                 const initResBaseH = clamp(parseInt(item.resultH || DEFAULT_RESULT_H, 10) || DEFAULT_RESULT_H, MIN_BOX_H, MAX_BOX_H);
                 const resTa = document.createElement("textarea");

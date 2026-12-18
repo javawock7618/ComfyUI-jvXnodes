@@ -106,7 +106,7 @@ A batch prompt manager that combines multiple prompt input boxes and LLM result 
 * **Dynamic Slot Count & Editable Labels:** Adjust `Count` (`1–32`) to add/remove `Prompt #0`, `Prompt #1`, ... slots (text is preserved internally even if count is reduced). Click any slot header to rename it.
 * **`⇅ Stack` / `⇆ Side` Layout & Result Toggle:** Switch between stacked (result below prompt) and side-by-side (result on the right) layouts with one click, and collapse/expand all result boxes via `▾ LLM Results: ON / OFF`.
 * **Vertical Resize Handles & Window Fit (`⤢ Fit: ON / OFF`):** Resize prompt and result boxes independently in `Stack` mode, or resize both sides together at equal height via a single shared handle in `Side` mode (hold `Shift` to resize all slots at once). Toggle `⤢ Fit: ON` to auto-fit all boxes evenly to the node window height.
-* **Theme Selector & Channel Sync:** Choose a color theme (`Slate` default, plus `Green`, `Blue`, `Teal`, `Amber`, `Purple`), set a channel name (`Ch`), and use `Copy Result` / `Clear Results` actions.
+* **Theme Selector, Copy Prev & Channel Sync:** Choose a color theme (`Slate` default, plus `Green`, `Blue`, `Teal`, `Amber`, `Purple`), set a channel name (`Ch`), copy the previous slot's prompt with one click via **`Copy Prev`** (`Shift + Click` to append, aligned above each `Prompt` box in `Side` mode alongside character count), and use `Copy Result` / `Clear Results` actions.
 
 #### 12. `jvX-Prompt List Receiver` (`jvX_PromptListReceiver`)
 Receives `result_prompts` (list) from an LLM or downstream processor, pushes the results back to the matching `jvX-Prompt List Hub`, and unpacks each item to individual string outputs.
