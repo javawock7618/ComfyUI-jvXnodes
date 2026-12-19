@@ -1815,6 +1815,7 @@ function attachPromptListHubUI(node) {
     }
 
     function getCurrentResultsList() {
+        if (!state.showResults) return [];
         ensureItemCount(state, state.count);
         const out = [];
         for (let k = 0; k < state.count; k++) {
@@ -2149,6 +2150,7 @@ Overwrite it with the current prompt set?`,
     });
 
     node.__jvxApplyResults = (results) => {
+        if (!state.useLlm) return;
         const list = Array.isArray(results) ? results : [];
         ensureItemCount(state, Math.max(state.count, list.length));
         for (let i = 0; i < list.length && i < MAX_SLOTS; i++) {

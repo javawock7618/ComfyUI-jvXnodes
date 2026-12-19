@@ -3017,6 +3017,7 @@ class PromptListHubNode:
             raw_items = []
 
         use_llm = bool(state.get("useLlm", True)) if isinstance(state, dict) else True
+        show_results = bool(state.get("showResults", True)) if isinstance(state, dict) else True
 
         n = max(1, min(MAX_PROMPT_LIST_SLOTS, int(count or 1)))
         out_prompts = []
@@ -3029,7 +3030,7 @@ class PromptListHubNode:
                 p_txt = ""
                 r_txt = ""
             out_prompts.append(p_txt)
-            out_results.append(r_txt if r_txt.strip() else p_txt)
+            out_results.append(r_txt if (show_results and r_txt.strip()) else p_txt)
 
         return (out_prompts, out_results, use_llm)
 
