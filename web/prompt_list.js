@@ -1130,7 +1130,11 @@ function attachPromptListHubUI(node) {
     `;
     rowSelect.addEventListener("pointerdown", (e) => e.stopPropagation());
     const rowLoadBtn = mkFileBtn("Load", "Load selected row into Prompt & LLM Result boxes (auto-adjusts Count)");
-    fileRow2.append(lblEntry, rowSelect, rowLoadBtn);
+    const rowDeleteBtn = mkFileBtn("🗑 Del", "Delete selected row from file");
+    rowDeleteBtn.style.border = "1px solid #57333d";
+    rowDeleteBtn.style.background = "#2b1d23";
+    rowDeleteBtn.style.color = "#f4bccb";
+    fileRow2.append(lblEntry, rowSelect, rowLoadBtn, rowDeleteBtn);
 
     // Row 3: Title input + Append + Save New
     const fileRow3 = mkFileRow();
@@ -1831,11 +1835,15 @@ function attachPromptListHubUI(node) {
             rowSelect.disabled = true;
             rowLoadBtn.disabled = true;
             rowLoadBtn.style.opacity = "0.5";
+            rowDeleteBtn.disabled = true;
+            rowDeleteBtn.style.opacity = "0.45";
             return;
         }
         rowSelect.disabled = false;
         rowLoadBtn.disabled = false;
         rowLoadBtn.style.opacity = "1";
+        rowDeleteBtn.disabled = false;
+        rowDeleteBtn.style.opacity = "1";
         loadedFileRows.forEach((r, idx) => {
             const o = document.createElement("option");
             o.value = String(idx);
@@ -1961,6 +1969,42 @@ function attachPromptListHubUI(node) {
         persistAndSyncReturn();
         renderList();
         flashFileBtn(rowLoadBtn, "Loaded!", "Load");
+    });
+
+    rowDeleteBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const targetFile = fileSelect.value || state.fileName || "";
+        const idx = parseInt(rowSelect.value, 10);
+        if (!targetFile || !Number.isFinite(idx) || idx < 0 || idx >= loadedFileRows.length) return;
+        const row = loadedFileRows[idx];
+        const tLabel = (row?.title || "").trim() || "(Untitled)";
+        const ok = await showPromptListConfirmModal({
+            title: "Delete Selected Row",
+            message: `Delete row #${idx + 1}: "${tLabel}" from "${targetFile}"?`,
+            confirmLabel: "Delete",
+            cancelLabel: "Cancel",
+            danger: true,
+        });
+        if (!ok) return;
+        try {
+            const resp = await api.fetchApi("/jvx_prompt_list/delete_row", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ file: targetFile, index: idx }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || !data?.ok) {
+                flashFileBtn(rowDeleteBtn, "Error", "🗑 Del", 1100);
+                return;
+            }
+            const nextRows = Array.isArray(data.rows) ? data.rows : [];
+            const nextIdx = nextRows.length > 0 ? Math.min(idx, nextRows.length - 1) : 0;
+            populateRowSelect(nextRows, nextIdx);
+            flashFileBtn(rowDeleteBtn, "Deleted!", "🗑 Del");
+        } catch (err) {
+            console.warn(`[${EXT_NAME}] Delete row failed:`, err);
+            flashFileBtn(rowDeleteBtn, "Error", "🗑 Del", 1100);
+        }
     });
 
     async function executeSaveNewFlow() {

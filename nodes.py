@@ -2842,6 +2842,33 @@ def _save_prompt_list_row(
     return len(_read_prompt_list_rows(full_path))
 
 
+def _delete_prompt_list_row(full_path: str, row_index: int) -> list[dict]:
+    import csv
+
+    if not full_path or not os.path.isfile(full_path):
+        raise FileNotFoundError("File not found")
+
+    raw_rows = []
+    with open(full_path, "r", encoding="utf-8-sig", newline="") as fp:
+        reader = csv.reader(fp, delimiter="\t")
+        for row in reader:
+            if not row or all(str(cell).strip() == "" for cell in row):
+                continue
+            raw_rows.append([str(c) for c in row])
+
+    if row_index < 0 or row_index >= len(raw_rows):
+        raise IndexError("Row index out of range")
+
+    raw_rows.pop(row_index)
+
+    with open(full_path, "w", encoding="utf-8", newline="") as fp:
+        writer = csv.writer(fp, delimiter="\t", lineterminator="\n", quoting=csv.QUOTE_MINIMAL)
+        for rec in raw_rows:
+            writer.writerow(rec)
+
+    return _read_prompt_list_rows(full_path)
+
+
 def _register_prompt_list_routes():
     if not HAS_AIOHTTP or web is None or not HAS_SERVER or PromptServer is None:
         return
@@ -2920,6 +2947,34 @@ def _register_prompt_list_routes():
                 "deleted": safe_name,
                 "files": _list_prompt_list_files(),
             })
+        except Exception as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=500)
+
+    @routes.post("/jvx_prompt_list/delete_row")
+    async def jvx_prompt_list_delete_row(request):
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        req_file = str(payload.get("file") or "").strip()
+        try:
+            row_idx = int(payload.get("index"))
+        except (TypeError, ValueError):
+            return web.json_response({"ok": False, "error": "Invalid row index"}, status=400)
+
+        safe_name, full_path = _resolve_prompt_list_path(req_file)
+        if not safe_name or not full_path or not os.path.isfile(full_path):
+            return web.json_response({"ok": False, "error": "File not found"}, status=404)
+        try:
+            rows = _delete_prompt_list_row(full_path, row_idx)
+            return web.json_response({
+                "ok": True,
+                "file": safe_name,
+                "row_count": len(rows),
+                "rows": rows,
+            })
+        except IndexError:
+            return web.json_response({"ok": False, "error": "Row index out of range"}, status=404)
         except Exception as e:
             return web.json_response({"ok": False, "error": str(e)}, status=500)
 
