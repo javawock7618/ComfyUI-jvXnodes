@@ -122,6 +122,63 @@ function isColorConfigActive(cfg) {
     );
 }
 
+const FRAME_SNAP_PRESETS = [
+    { id: "free", label: "Free", step: 1, offset: 0 },
+    { id: "minimax_h3", label: "MiniMax-H3 (17n+5)", step: 17, offset: 5 },
+    { id: "wan_4n1", label: "Wan / Hunyuan (4n+1)", step: 4, offset: 1 },
+    { id: "ltx_8n1", label: "LTX (8n+1)", step: 8, offset: 1 },
+    { id: "mochi_6n1", label: "Mochi (6n+1)", step: 6, offset: 1 },
+    { id: "custom", label: "Custom (An+B)", step: 17, offset: 5 },
+];
+
+const FRAME_SNAP_PRESET_MAP = new Map(FRAME_SNAP_PRESETS.map((p) => [p.id, p]));
+
+function getFrameSnapSpec(st) {
+    const preset = String(st?.frameSnapPreset || "free").trim().toLowerCase();
+    if (preset === "free") {
+        return { enabled: false, preset: "free", step: 1, offset: 0, tag: "" };
+    }
+    if (preset === "custom") {
+        const step = Math.round(clampNum(st?.frameSnapStep, 1, 1024, 17));
+        const offset = Math.round(clampNum(st?.frameSnapOffset, 0, 1023, 5));
+        if (step === 1 && offset === 0) {
+            return { enabled: false, preset: "custom", step: 1, offset: 0, tag: "" };
+        }
+        return {
+            enabled: true,
+            preset: "custom",
+            step,
+            offset,
+            tag: offset > 0 ? `${step}n+${offset}` : `${step}n`,
+        };
+    }
+    const found = FRAME_SNAP_PRESET_MAP.get(preset);
+    if (found && !(found.step === 1 && found.offset === 0)) {
+        return {
+            enabled: true,
+            preset: found.id,
+            step: found.step,
+            offset: found.offset,
+            tag: found.offset > 0 ? `${found.step}n+${found.offset}` : `${found.step}n`,
+        };
+    }
+    return { enabled: false, preset: "free", step: 1, offset: 0, tag: "" };
+}
+
+function snapFrameCountFloor(rawFrames, step, offset) {
+    const raw = Math.max(1, Math.floor(Number(rawFrames) || 1));
+    const st = Math.max(1, Math.round(Number(step) || 1));
+    const off = Math.max(0, Math.round(Number(offset) || 0));
+    if (st === 1 && off === 0) return raw;
+    const minValid = off >= 1 ? off : st;
+    if (raw < minValid) return raw;
+    const n = Math.floor((raw - off) / st);
+    let snapped = n * st + off;
+    if (snapped < 1) return minValid;
+    if (snapped > raw) snapped = Math.max(minValid, snapped - st);
+    return snapped;
+}
+
 function parseRatio(label) {
     if (!label || label === "Free") return null;
     const parts = String(label).split(":");
@@ -218,6 +275,9 @@ function defaultState() {
         fps: 24,
         trimStart: 0.0,
         trimEnd: 1.0,
+        frameSnapPreset: "free",
+        frameSnapStep: 17,
+        frameSnapOffset: 5,
         crop: { x: 0.0, y: 0.0, w: 1.0, h: 1.0 },
         cropEnabled: true,
         filmstripEnabled: true,
@@ -236,8 +296,12 @@ function normalizeState(raw) {
         ? src.uiSize
         : (isSizePair(src.size) ? src.size : def.size);
 
-    const trimStart = clampNum(src.trimStart, 0.0, 0.95, 0.0);
-    const trimEnd = clampNum(src.trimEnd, trimStart + 0.05, 1.0, 1.0);
+    const trimStart = clampNum(src.trimStart, 0.0, 0.9999, 0.0);
+    const trimEnd = clampNum(src.trimEnd, Math.min(1.0, trimStart + 0.0001), 1.0, 1.0);
+    const rawSnapPreset = typeof src.frameSnapPreset === "string" ? src.frameSnapPreset.trim().toLowerCase() : "free";
+    const frameSnapPreset = FRAME_SNAP_PRESET_MAP.has(rawSnapPreset) ? rawSnapPreset : "free";
+    const frameSnapStep = Math.round(clampNum(src.frameSnapStep, 1, 1024, 17));
+    const frameSnapOffset = Math.round(clampNum(src.frameSnapOffset, 0, 1023, 5));
 
     const c = src.crop && typeof src.crop === "object" ? src.crop : {};
     const w = clampNum(c.w, 0.05, 1.0, 1.0);
@@ -257,6 +321,9 @@ function normalizeState(raw) {
         fps: Math.max(1, Number(src.fps) || 24),
         trimStart,
         trimEnd,
+        frameSnapPreset,
+        frameSnapStep,
+        frameSnapOffset,
         crop: { x, y, w, h },
         cropEnabled: src.cropEnabled !== undefined ? Boolean(src.cropEnabled) : true,
         filmstripEnabled: src.filmstripEnabled !== undefined ? Boolean(src.filmstripEnabled) : true,
@@ -289,6 +356,9 @@ function persistState(node, state) {
             fps: state.fps,
             trimStart: state.trimStart,
             trimEnd: state.trimEnd,
+            frameSnapPreset: state.frameSnapPreset || "free",
+            frameSnapStep: Math.round(clampNum(state.frameSnapStep, 1, 1024, 17)),
+            frameSnapOffset: Math.round(clampNum(state.frameSnapOffset, 0, 1023, 5)),
             crop: state.crop,
             cropEnabled: state.cropEnabled,
             filmstripEnabled: Boolean(state.filmstripEnabled),
@@ -667,6 +737,20 @@ function attachVideoLoaderUI(node) {
     const shadeRight = document.createElement("div");
     shadeRight.style.cssText = "position:absolute;top:0;bottom:0;right:0;background:rgba(4,6,10,0.72);pointer-events:none;";
 
+    const trimRangeBar = document.createElement("div");
+    trimRangeBar.title = "Drag to slide selected range (click to seek)";
+    trimRangeBar.style.cssText = `
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        border-top: 2px solid rgba(56, 189, 248, 0.55);
+        border-bottom: 2px solid rgba(56, 189, 248, 0.55);
+        box-sizing: border-box;
+        cursor: grab;
+        z-index: 3;
+        touch-action: none;
+    `;
+
     const trimInPin = document.createElement("div");
     trimInPin.style.cssText = "position:absolute;top:0;bottom:0;width:7px;background:#4cc9f0;cursor:ew-resize;z-index:4;";
 
@@ -676,7 +760,7 @@ function attachVideoLoaderUI(node) {
     const scubberPin = document.createElement("div");
     scubberPin.style.cssText = "position:absolute;top:0;bottom:0;width:2px;background:#facc15;pointer-events:none;z-index:5;";
 
-    stripContainer.append(stripCanvas, shadeLeft, shadeRight, trimInPin, trimOutPin, scubberPin);
+    stripContainer.append(stripCanvas, shadeLeft, shadeRight, trimRangeBar, trimInPin, trimOutPin, scubberPin);
 
     const controlsBar = document.createElement("div");
     controlsBar.style.cssText = "display:flex;align-items:center;gap:6px;";
@@ -887,9 +971,30 @@ function attachVideoLoaderUI(node) {
     vRow1.style.cssText = vRowStyle;
     vRow1.append(fieldVWidth, fieldVHeight, fieldVMult, fieldVFps);
 
+    const selVSnap = document.createElement("select");
+    selVSnap.style.cursor = "pointer";
+    for (const p of FRAME_SNAP_PRESETS) {
+        const o = document.createElement("option");
+        o.value = p.id;
+        o.textContent = p.label;
+        o.style.background = "#141820";
+        o.style.color = "#e6ecf5";
+        selVSnap.appendChild(o);
+    }
+    selVSnap.value = state.frameSnapPreset || "free";
+
+    const inpVSnapStep = makeVNum(1, 1024, 1, state.frameSnapStep ?? 17);
+    const inpVSnapOff = makeVNum(0, 1023, 1, state.frameSnapOffset ?? 5);
+
+    const fieldVSnap = makeVField("Snap", selVSnap, "126px", "Auto-snap trimmed frame count (floor) to model frame grid");
+    const fieldVSnapStep = makeVField("Step", inpVSnapStep, "64px", "Custom frame step A in (A*n + B)");
+    const fieldVSnapOff = makeVField("+Off", inpVSnapOff, "64px", "Custom frame offset B in (A*n + B)");
+    fieldVSnapStep.style.flex = "0 1 70px";
+    fieldVSnapOff.style.flex = "0 1 70px";
+
     const vRow2 = document.createElement("div");
     vRow2.style.cssText = vRowStyle;
-    vRow2.append(fieldVRatio, fieldVMethod, fieldVResample);
+    vRow2.append(fieldVRatio, fieldVMethod, fieldVResample, fieldVSnap, fieldVSnapStep, fieldVSnapOff);
 
     settingsPanel.append(vRow1, vRow2);
 
@@ -913,6 +1018,16 @@ function attachVideoLoaderUI(node) {
         const hasResize = curW > 0 || curH > 0;
         fieldVMethod.style.opacity = hasResize ? "1" : "0.55";
         fieldVResample.style.opacity = hasResize ? "1" : "0.55";
+
+        const curSnapPreset = state.frameSnapPreset || "free";
+        if (selVSnap.value !== curSnapPreset) selVSnap.value = curSnapPreset;
+        if (document.activeElement !== inpVSnapStep) inpVSnapStep.value = String(Math.round(clampNum(state.frameSnapStep, 1, 1024, 17)));
+        if (document.activeElement !== inpVSnapOff) inpVSnapOff.value = String(Math.round(clampNum(state.frameSnapOffset, 0, 1023, 5)));
+        const isCustomSnap = curSnapPreset === "custom";
+        fieldVSnapStep.style.display = isCustomSnap ? "flex" : "none";
+        fieldVSnapOff.style.display = isCustomSnap ? "flex" : "none";
+        const snapSpecNow = getFrameSnapSpec(state);
+        fieldVSnap.style.borderColor = snapSpecNow.enabled ? "#38bdf8" : "#2c374c";
     }
 
     const commitVWidget = (widget, val) => {
@@ -1012,6 +1127,103 @@ function attachVideoLoaderUI(node) {
     selVRatio.addEventListener("change", () => commitVWidget(wVRatio, selVRatio.value));
     selVMethod.addEventListener("change", () => commitVWidget(wVMethod, selVMethod.value));
     selVResample.addEventListener("change", () => commitVWidget(wVResample, selVResample.value));
+
+    function applyFrameSnapToTrim(anchor = "start") {
+        const spec = getFrameSnapSpec(state);
+        if (!spec.enabled) return;
+        const dur = Math.max(0, state.duration || 0);
+        if (dur <= 0) return;
+        const fps = activeFps();
+        const totalF = Math.max(1, Math.floor(dur * fps + 0.05));
+        const minValid = spec.offset >= 1 ? spec.offset : spec.step;
+        const maxSnappedTotal = snapFrameCountFloor(totalF, spec.step, spec.offset);
+
+        if (anchor === "end") {
+            const endSec = state.trimEnd * dur;
+            const availF = Math.max(1, Math.floor(endSec * fps + 0.05));
+            const rawSpanF = Math.max(1, Math.floor((state.trimEnd - state.trimStart) * dur * fps + 0.05));
+            let targetF = snapFrameCountFloor(Math.min(rawSpanF, availF), spec.step, spec.offset);
+            if (rawSpanF < minValid && availF >= minValid) targetF = minValid;
+            targetF = Math.min(targetF, maxSnappedTotal);
+            const newStartSec = Math.max(0, endSec - targetF / fps);
+            state.trimStart = clampNum(newStartSec / dur, 0.0, Math.max(0.0, state.trimEnd - 1e-4), state.trimStart);
+        } else {
+            let startSec = state.trimStart * dur;
+            let availF = Math.max(1, Math.floor((dur - startSec) * fps + 0.05));
+            if (availF < minValid && totalF >= minValid) {
+                startSec = Math.max(0, dur - minValid / fps);
+                state.trimStart = clampNum(startSec / dur, 0.0, 0.9999, 0.0);
+                availF = Math.max(1, Math.floor((dur - startSec) * fps + 0.05));
+            }
+            const rawSpanF = Math.max(1, Math.floor((state.trimEnd - state.trimStart) * dur * fps + 0.05));
+            let targetF = snapFrameCountFloor(Math.min(rawSpanF, availF), spec.step, spec.offset);
+            if (rawSpanF < minValid && availF >= minValid) targetF = minValid;
+            targetF = Math.min(targetF, maxSnappedTotal);
+            const newEndSec = Math.min(dur, startSec + targetF / fps);
+            state.trimEnd = clampNum(newEndSec / dur, Math.min(1.0, state.trimStart + 1e-4), 1.0, state.trimEnd);
+        }
+    }
+
+    const commitFrameSnapChange = () => {
+        applyFrameSnapToTrim("start");
+        redrawOverlay();
+        persistState(node, state);
+        node.setDirtyCanvas?.(true, true);
+    };
+
+    selVSnap.addEventListener("change", () => {
+        const nextPreset = FRAME_SNAP_PRESET_MAP.has(selVSnap.value) ? selVSnap.value : "free";
+        state.frameSnapPreset = nextPreset;
+        if (nextPreset !== "free" && nextPreset !== "custom") {
+            const p = FRAME_SNAP_PRESET_MAP.get(nextPreset);
+            if (p) {
+                state.frameSnapStep = p.step;
+                state.frameSnapOffset = p.offset;
+            }
+        }
+        commitFrameSnapChange();
+    });
+
+    const applySnapStepFromInput = () => {
+        const num = parseFloat(inpVSnapStep.value);
+        state.frameSnapStep = Math.round(clampNum(Number.isFinite(num) ? num : 17, 1, 1024, 17));
+        inpVSnapStep.value = String(state.frameSnapStep);
+        commitFrameSnapChange();
+    };
+    const applySnapOffFromInput = () => {
+        const num = parseFloat(inpVSnapOff.value);
+        state.frameSnapOffset = Math.round(clampNum(Number.isFinite(num) ? num : 5, 0, 1023, 5));
+        inpVSnapOff.value = String(state.frameSnapOffset);
+        commitFrameSnapChange();
+    };
+
+    inpVSnapStep.addEventListener("change", applySnapStepFromInput);
+    inpVSnapOff.addEventListener("change", applySnapOffFromInput);
+
+    attachHorizontalDragNumber(inpVSnapStep, {
+        min: 1,
+        max: 1024,
+        step: 1,
+        pxPerStep: 6,
+        onDragChange: (val) => {
+            state.frameSnapStep = Math.round(clampNum(val, 1, 1024, 17));
+            inpVSnapStep.value = String(state.frameSnapStep);
+            commitFrameSnapChange();
+        },
+        onDragEnd: applySnapStepFromInput,
+    });
+    attachHorizontalDragNumber(inpVSnapOff, {
+        min: 0,
+        max: 1023,
+        step: 1,
+        pxPerStep: 6,
+        onDragChange: (val) => {
+            state.frameSnapOffset = Math.round(clampNum(val, 0, 1023, 5));
+            inpVSnapOff.value = String(state.frameSnapOffset);
+            commitFrameSnapChange();
+        },
+        onDragEnd: applySnapOffFromInput,
+    });
 
     // Collapsible Real-Time Color Grading Side Panel (beside preview)
     const colorPanel = document.createElement("div");
@@ -1486,16 +1698,20 @@ function attachVideoLoaderUI(node) {
         const t0 = dur * state.trimStart;
         const t1 = dur * state.trimEnd;
         const span = Math.max(0, t1 - t0);
-        const outF = Math.max(1, Math.round(span * fps));
+        const snapSpec = getFrameSnapSpec(state);
+        const outF = (snapSpec.enabled && dur > 0)
+            ? snapFrameCountFloor(Math.max(1, Math.floor(span * fps + 0.05)), snapSpec.step, snapSpec.offset)
+            : Math.max(1, Math.round(span * fps));
         const allF = Math.max(1, Math.round(dur * fps));
 
         const nowSec = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
         const nowRatio = dur > 0 ? clampNum(nowSec / dur, 0, 1, 0) : 0;
 
         applyColorFilterToVideo();
+        const snapTag = snapSpec.enabled ? ` • ${snapSpec.tag}` : "";
         const audioOutTag = state.audioOutputMuted ? " • AudioOut:OFF" : "";
         const colorTag = isColorConfigActive(state.color) ? " • Color" : "";
-        summaryLeft.textContent = `Out: ${span.toFixed(2)}s / ${dur.toFixed(2)}s (${outF}/${allF}f @ ${fps.toFixed(1)}fps)${audioOutTag}${colorTag}`;
+        summaryLeft.textContent = `Out: ${span.toFixed(2)}s / ${dur.toFixed(2)}s (${outF}/${allF}f @ ${fps.toFixed(1)}fps${snapTag})${audioOutTag}${colorTag}`;
         markStart.textContent = `${formatClock(t0)} (#${Math.round(t0 * fps)})`;
         markCurrent.textContent = `${formatClock(nowSec)} (#${Math.round(nowSec * fps)})`;
         markCurrent.style.left = `${clampNum(nowRatio * 100, 14, 86, 50)}%`;
@@ -1517,6 +1733,9 @@ function attachVideoLoaderUI(node) {
 
         shadeLeft.style.width = `${state.trimStart * 100}%`;
         shadeRight.style.width = `${(1 - state.trimEnd) * 100}%`;
+        trimRangeBar.style.left = `${state.trimStart * 100}%`;
+        trimRangeBar.style.width = `${Math.max(0, state.trimEnd - state.trimStart) * 100}%`;
+        trimRangeBar.style.cursor = (state.trimEnd - state.trimStart) < 0.999 ? "grab" : "pointer";
         trimInPin.style.left = `calc(${state.trimStart * 100}% - 3.5px)`;
         trimOutPin.style.left = `calc(${state.trimEnd * 100}% - 3.5px)`;
 
@@ -1826,6 +2045,9 @@ function attachVideoLoaderUI(node) {
         } else if (locked) {
             fitCropToRatioCentered(localBounds, locked, false);
         }
+        if (getFrameSnapSpec(state).enabled) {
+            applyFrameSnapToTrim("start");
+        }
         redrawOverlay();
         scheduleFilmstripDraw(30);
         persistState(node, state);
@@ -1905,10 +2127,50 @@ function attachVideoLoaderUI(node) {
             const onMove = (ev) => {
                 const rect = stripContainer.getBoundingClientRect();
                 const ratio = clampNum((ev.clientX - rect.left) / Math.max(1, rect.width), 0, 1, 0);
-                if (isStart) {
-                    state.trimStart = clampNum(ratio, 0, state.trimEnd - 0.05, state.trimStart);
+                const dur = Math.max(0, state.duration || 0);
+                const fps = activeFps();
+                const snapSpec = getFrameSnapSpec(state);
+
+                if (snapSpec.enabled && dur > 0) {
+                    const minValid = snapSpec.offset >= 1 ? snapSpec.offset : snapSpec.step;
+                    if (isStart) {
+                        const endSec = state.trimEnd * dur;
+                        const rawStartSec = clampNum(ratio, 0, state.trimEnd, 0) * dur;
+                        const availF = Math.max(1, Math.floor(endSec * fps + 0.05));
+                        const rawSpanF = Math.max(0, Math.floor((endSec - rawStartSec) * fps + 1e-5));
+                        let targetF;
+                        if (availF < minValid) {
+                            targetF = Math.max(1, Math.min(rawSpanF, availF));
+                        } else if (rawSpanF < minValid) {
+                            targetF = minValid;
+                        } else {
+                            targetF = snapFrameCountFloor(Math.min(rawSpanF, availF), snapSpec.step, snapSpec.offset);
+                        }
+                        const newStartSec = Math.max(0, endSec - targetF / fps);
+                        state.trimStart = clampNum(newStartSec / dur, 0, Math.max(0, state.trimEnd - 1e-4), state.trimStart);
+                    } else {
+                        const startSec = state.trimStart * dur;
+                        const rawEndSec = clampNum(ratio, state.trimStart, 1, 1) * dur;
+                        const availF = Math.max(1, Math.floor((dur - startSec) * fps + 0.05));
+                        const rawSpanF = Math.max(0, Math.floor((rawEndSec - startSec) * fps + 1e-5));
+                        let targetF;
+                        if (availF < minValid) {
+                            targetF = Math.max(1, Math.min(rawSpanF, availF));
+                        } else if (rawSpanF < minValid) {
+                            targetF = minValid;
+                        } else {
+                            targetF = snapFrameCountFloor(Math.min(rawSpanF, availF), snapSpec.step, snapSpec.offset);
+                        }
+                        const newEndSec = Math.min(dur, startSec + targetF / fps);
+                        state.trimEnd = clampNum(newEndSec / dur, Math.min(1, state.trimStart + 1e-4), 1, state.trimEnd);
+                    }
                 } else {
-                    state.trimEnd = clampNum(ratio, state.trimStart + 0.05, 1, state.trimEnd);
+                    const minGap = dur > 0 ? Math.min(0.05, 1.0 / Math.max(1.0, dur * fps)) : 0.005;
+                    if (isStart) {
+                        state.trimStart = clampNum(ratio, 0, Math.max(0, state.trimEnd - minGap), state.trimStart);
+                    } else {
+                        state.trimEnd = clampNum(ratio, Math.min(1, state.trimStart + minGap), 1, state.trimEnd);
+                    }
                 }
                 redrawOverlay();
                 persistState(node, state);
@@ -1927,8 +2189,80 @@ function attachVideoLoaderUI(node) {
     hookTrimPin(true);
     hookTrimPin(false);
 
+    trimRangeBar.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        e.stopPropagation();
+        e.preventDefault();
+        try { trimRangeBar.setPointerCapture(e.pointerId); } catch {}
+
+        const rect = stripContainer.getBoundingClientRect();
+        const startX = e.clientX;
+        const origStart = state.trimStart;
+        const origEnd = state.trimEnd;
+        const span = Math.max(0.0001, origEnd - origStart);
+        const canSlide = span < 0.999;
+        let dragged = false;
+
+        if (canSlide) {
+            trimRangeBar.style.cursor = "grabbing";
+        }
+
+        const onMove = (ev) => {
+            if (!canSlide) return;
+            const dx = ev.clientX - startX;
+            if (!dragged && Math.abs(dx) < 3) return;
+            dragged = true;
+            ev.stopPropagation();
+            ev.preventDefault();
+
+            const deltaRatio = dx / Math.max(1, rect.width);
+            const newStart = clampNum(origStart + deltaRatio, 0, Math.max(0, 1 - span), origStart);
+            const newEnd = clampNum(newStart + span, Math.min(1, span), 1, origEnd);
+            state.trimStart = newStart;
+            state.trimEnd = newEnd;
+
+            const dur = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : (state.duration || 0);
+            if (dur > 0) {
+                const curT = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
+                const minT = newStart * dur;
+                const maxT = newEnd * dur;
+                if (curT < minT || curT > maxT) {
+                    const clampedT = clampNum(curT, minT, maxT, minT);
+                    videoEl.currentTime = clampedT;
+                    const rNow = clampNum(clampedT / dur, 0, 1, newStart);
+                    scubberPin.style.left = `${rNow * 100}%`;
+                    positionSlider.value = String(Math.round(rNow * 1000));
+                }
+            }
+            redrawOverlay();
+            persistState(node, state);
+        };
+
+        const onUp = (ev) => {
+            try { trimRangeBar.releasePointerCapture(ev.pointerId); } catch {}
+            trimRangeBar.removeEventListener("pointermove", onMove);
+            trimRangeBar.removeEventListener("pointerup", onUp);
+            trimRangeBar.removeEventListener("pointercancel", onUp);
+            trimRangeBar.style.cursor = (state.trimEnd - state.trimStart) < 0.999 ? "grab" : "pointer";
+
+            if (!dragged) {
+                const clickRatio = clampNum((ev.clientX - rect.left) / Math.max(1, rect.width), 0, 1, 0);
+                scubberPin.style.left = `${clickRatio * 100}%`;
+                positionSlider.value = String(Math.round(clickRatio * 1000));
+                if (Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
+                    videoEl.currentTime = clickRatio * videoEl.duration;
+                }
+                redrawOverlay();
+            }
+        };
+
+        trimRangeBar.addEventListener("pointermove", onMove);
+        trimRangeBar.addEventListener("pointerup", onUp);
+        trimRangeBar.addEventListener("pointercancel", onUp);
+    });
+
     stripContainer.addEventListener("pointerdown", (e) => {
-        if (e.target === trimInPin || e.target === trimOutPin) return;
+        if (e.target === trimInPin || e.target === trimOutPin || e.target === trimRangeBar) return;
         const rect = stripContainer.getBoundingClientRect();
         const ratio = clampNum((e.clientX - rect.left) / Math.max(1, rect.width), 0, 1, 0);
         scubberPin.style.left = `${ratio * 100}%`;
@@ -1969,6 +2303,10 @@ function attachVideoLoaderUI(node) {
         const prevFpsCb = fpsWidget.callback;
         fpsWidget.callback = function (val) {
             const ret = prevFpsCb ? prevFpsCb.call(this, val) : val;
+            if (getFrameSnapSpec(state).enabled) {
+                applyFrameSnapToTrim("start");
+                persistState(node, state);
+            }
             redrawOverlay();
             return ret;
         };

@@ -771,6 +771,59 @@ class MultiImageLoaderNode:
         return tuple(outputs)
 
 
+_VIDEO_FRAME_SNAP_PRESETS: dict[str, tuple[int, int]] = {
+    "free": (1, 0),
+    "minimax_h3": (17, 5),
+    "wan_4n1": (4, 1),
+    "ltx_8n1": (8, 1),
+    "mochi_6n1": (6, 1),
+}
+
+
+def _resolve_video_frame_snap(state: dict) -> tuple[bool, int, int]:
+    if not isinstance(state, dict):
+        return False, 1, 0
+    preset = str(state.get("frameSnapPreset") or "free").strip().lower()
+    if preset == "free":
+        return False, 1, 0
+    if preset == "custom":
+        try:
+            step = max(1, min(1024, int(round(float(state.get("frameSnapStep", 17))))))
+        except (TypeError, ValueError):
+            step = 17
+        try:
+            offset = max(0, min(1023, int(round(float(state.get("frameSnapOffset", 5))))))
+        except (TypeError, ValueError):
+            offset = 5
+        if step == 1 and offset == 0:
+            return False, 1, 0
+        return True, step, offset
+    if preset in _VIDEO_FRAME_SNAP_PRESETS:
+        step, offset = _VIDEO_FRAME_SNAP_PRESETS[preset]
+        if step == 1 and offset == 0:
+            return False, 1, 0
+        return True, step, offset
+    return False, 1, 0
+
+
+def _snap_video_frame_count_floor(raw_frames: int, step: int, offset: int) -> int:
+    raw = max(1, int(raw_frames))
+    st = max(1, int(step))
+    off = max(0, int(offset))
+    if st == 1 and off == 0:
+        return raw
+    min_valid = off if off >= 1 else st
+    if raw < min_valid:
+        return raw
+    n = (raw - off) // st
+    snapped = n * st + off
+    if snapped < 1:
+        return min_valid
+    if snapped > raw:
+        snapped = max(min_valid, snapped - st)
+    return int(snapped)
+
+
 class VideoLoaderNode:
     CATEGORY = "jvX / Loaders"
     FUNCTION = "execute"
@@ -816,8 +869,9 @@ class VideoLoaderNode:
             state = {}
 
         src_path = _resolve_video_source_path(state.get("videoPath") or state.get("videoName") or "")
-        trim_s = max(0.0, min(0.99, float(state.get("trimStart", 0.0))))
-        trim_e = max(trim_s + 0.01, min(1.0, float(state.get("trimEnd", 1.0))))
+        trim_s = max(0.0, min(0.9999, float(state.get("trimStart", 0.0))))
+        trim_e = max(trim_s + 1e-5, min(1.0, float(state.get("trimEnd", 1.0))))
+        snap_enabled, snap_step, snap_offset = _resolve_video_frame_snap(state)
         crop_enabled = bool(state.get("cropEnabled", True))
         crop_cfg = state.get("crop") if isinstance(state.get("crop"), dict) else {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}
         audio_output_muted = bool(state.get("audioOutputMuted", False))
@@ -856,7 +910,17 @@ class VideoLoaderNode:
 
             span_frames = max(1, f_end - f_start)
             span_seconds = span_frames / native_fps
-            out_count = max(1, int(round(span_seconds * target_fps)))
+            if snap_enabled:
+                raw_span_sec = max(0.0, end_sec - start_sec) if full_duration > 0 else span_seconds
+                raw_out_count = max(1, int(math.floor(raw_span_sec * target_fps + 0.05)))
+                out_count = _snap_video_frame_count_floor(raw_out_count, snap_step, snap_offset)
+                end_sec = min(full_duration, start_sec + (float(out_count) / max(1e-6, target_fps))) if full_duration > 0 else end_sec
+                f_end = max(f_start + 1, int(round(end_sec * native_fps)))
+                if total_frames > 0:
+                    f_end = max(f_start + 1, min(total_frames, f_end))
+                span_frames = max(1, f_end - f_start)
+            else:
+                out_count = max(1, int(round(span_seconds * target_fps)))
 
             sample_indices = [
                 min(f_end - 1, f_start + int(round((idx / max(1, out_count)) * span_frames)))
