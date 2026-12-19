@@ -696,7 +696,7 @@ function showNewFileModal({ defaultName = "prompts", defaultExt = ".txt" }) {
         row.append(nameInp, extSel);
 
         const hint = document.createElement("div");
-        hint.textContent = "Format: Title [TAB] Prompt #0 [TAB] Prompt #1 ...";
+        hint.textContent = "Format: Title [TAB] Prompt #0 ... ([TAB] __RESULTS__ [TAB] Result #0 ...)";
         hint.style.cssText = "font-size:10px;color:#94a3b8;";
 
         const btnRow = document.createElement("div");
@@ -785,7 +785,25 @@ function showNewFileModal({ defaultName = "prompts", defaultExt = ".txt" }) {
 
 let _jvxPromptVueStyleInjected = false;
 function ensurePromptVueDomFixStyles() {
-    if (_jvxPromptVueStyleInjected || typeof document === "undefined") return;
+    if (typeof document === "undefined") return;
+    if (!document.getElementById("jvx-prompt-list-io-btn-styles")) {
+        const ioStyle = document.createElement("style");
+        ioStyle.id = "jvx-prompt-list-io-btn-styles";
+        ioStyle.textContent = `
+            .jvx-prompt-hub-root .jvx-prompt-io-btn {
+                background: #1a2636 !important;
+                color: #7dd3fc !important;
+                border: 1px solid #38bdf8 !important;
+            }
+            .jvx-prompt-hub-root .jvx-prompt-io-btn:hover {
+                background: #1f3147 !important;
+                color: #bae6fd !important;
+                border-color: #7dd3fc !important;
+            }
+        `;
+        document.head.appendChild(ioStyle);
+    }
+    if (_jvxPromptVueStyleInjected) return;
     if (document.getElementById("jvx-vue-dom-fix-styles")) {
         _jvxPromptVueStyleInjected = true;
         return;
@@ -908,12 +926,13 @@ function attachPromptListHubUI(node) {
 
     const toggleSlotsBtn = document.createElement("button");
     toggleSlotsBtn.type = "button";
+    toggleSlotsBtn.className = "jvx-prompt-io-btn";
     toggleSlotsBtn.title = "Collapse / expand I/O slots";
     toggleSlotsBtn.style.cssText = `
         padding: 3px 7px;
-        background: #202938;
-        color: #93c5fd;
-        border: 1px solid #38465e;
+        background: #1a2636;
+        color: #7dd3fc;
+        border: 1px solid #38bdf8;
         border-radius: 4px;
         font-size: 9.5px;
         font-weight: 700;
@@ -1110,7 +1129,7 @@ function attachPromptListHubUI(node) {
         cursor: pointer;
     `;
     rowSelect.addEventListener("pointerdown", (e) => e.stopPropagation());
-    const rowLoadBtn = mkFileBtn("Load", "Load selected row into Prompt boxes (auto-adjusts Count)");
+    const rowLoadBtn = mkFileBtn("Load", "Load selected row into Prompt & LLM Result boxes (auto-adjusts Count)");
     fileRow2.append(lblEntry, rowSelect, rowLoadBtn);
 
     // Row 3: Title input + Append + Save New
@@ -1132,8 +1151,8 @@ function attachPromptListHubUI(node) {
     `;
     titleInput.addEventListener("pointerdown", (e) => e.stopPropagation());
     titleInput.addEventListener("keydown", (e) => e.stopPropagation());
-    const appendFileBtn = mkFileBtn("+ Append", "Append current prompts as a new TSV row to selected file");
-    const saveNewFileBtn = mkFileBtn("Save New", "Save current prompts to a new .txt / .tsv file");
+    const appendFileBtn = mkFileBtn("+ Append", "Append current prompts & LLM results as a new TSV row to selected file");
+    const saveNewFileBtn = mkFileBtn("Save New", "Save current prompts & LLM results to a new .txt / .tsv file");
     fileRow3.append(lblTitle, titleInput, appendFileBtn, saveNewFileBtn);
 
     fileBar.append(fileRow1, fileRow2, fileRow3);
@@ -1791,6 +1810,15 @@ function attachPromptListHubUI(node) {
         return out;
     }
 
+    function getCurrentResultsList() {
+        ensureItemCount(state, state.count);
+        const out = [];
+        for (let k = 0; k < state.count; k++) {
+            out.push(String(state.items[k]?.result || ""));
+        }
+        return out;
+    }
+
     function populateRowSelect(rows, preferredIndex = 0) {
         loadedFileRows = Array.isArray(rows) ? rows : [];
         rowSelect.innerHTML = "";
@@ -1813,7 +1841,8 @@ function attachPromptListHubUI(node) {
             o.value = String(idx);
             const tLabel = (r.title || "").trim() || "(Untitled)";
             const pCount = Array.isArray(r.prompts) ? r.prompts.length : 0;
-            o.textContent = `#${idx + 1}: ${tLabel} (${pCount})`;
+            const hasRes = Boolean(r.has_results) || (Array.isArray(r.results) && r.results.some((x) => String(x || "").trim() !== ""));
+            o.textContent = `#${idx + 1}: ${tLabel} (${pCount}${hasRes ? " +R" : ""})`;
             o.style.background = "#14181f";
             rowSelect.appendChild(o);
         });
@@ -1918,12 +1947,14 @@ function attachPromptListHubUI(node) {
         if (!Number.isFinite(idx) || idx < 0 || idx >= loadedFileRows.length) return;
         const row = loadedFileRows[idx];
         const loadedPrompts = Array.isArray(row.prompts) && row.prompts.length > 0 ? row.prompts : [""];
-        const nextCount = clamp(loadedPrompts.length, 1, MAX_SLOTS);
+        const loadedResults = Array.isArray(row.results) ? row.results : [];
+        const nextCount = clamp(Math.max(loadedPrompts.length, loadedResults.length), 1, MAX_SLOTS);
         state.count = nextCount;
         countInput.value = String(nextCount);
         ensureItemCount(state, nextCount);
         for (let k = 0; k < nextCount; k++) {
             state.items[k].prompt = String(loadedPrompts[k] ?? "");
+            state.items[k].result = String(loadedResults[k] ?? "");
         }
         state.fileTitle = String(row.title || "");
         titleInput.value = state.fileTitle;
@@ -1940,6 +1971,7 @@ function attachPromptListHubUI(node) {
 
         const titleVal = (titleInput.value || "").trim() || "Untitled";
         const prompts = getCurrentPromptsList();
+        const results = getCurrentResultsList();
 
         try {
             let resp = await api.fetchApi("/jvx_prompt_list/save", {
@@ -1951,6 +1983,7 @@ function attachPromptListHubUI(node) {
                     mode: "new",
                     title: titleVal,
                     prompts,
+                    results,
                 }),
             });
             let data = await resp.json().catch(() => ({}));
@@ -1973,6 +2006,7 @@ Overwrite it with the current prompt set?`,
                         mode: "overwrite",
                         title: titleVal,
                         prompts,
+                        results,
                     }),
                 });
                 data = await resp.json().catch(() => ({}));
@@ -2002,6 +2036,7 @@ Overwrite it with the current prompt set?`,
         }
         const titleVal = (titleInput.value || "").trim() || `Row #${loadedFileRows.length + 1}`;
         const prompts = getCurrentPromptsList();
+        const results = getCurrentResultsList();
         try {
             const resp = await api.fetchApi("/jvx_prompt_list/save", {
                 method: "POST",
@@ -2011,6 +2046,7 @@ Overwrite it with the current prompt set?`,
                     mode: "append",
                     title: titleVal,
                     prompts,
+                    results,
                 }),
             });
             const data = await resp.json().catch(() => ({}));

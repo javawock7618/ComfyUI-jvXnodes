@@ -2697,6 +2697,7 @@ class LoraStackNode:
 
 MAX_PROMPT_LIST_SLOTS = 32
 _PROMPT_LIST_ALLOWED_EXTS = (".txt", ".tsv")
+_PROMPT_LIST_RESULTS_MARKER = "__RESULTS__"
 
 
 def _get_prompt_list_dir() -> str:
@@ -2775,16 +2776,33 @@ def _read_prompt_list_rows(full_path: str) -> list[dict]:
             if not row or all(str(cell).strip() == "" for cell in row):
                 continue
             title = str(row[0]) if len(row) >= 1 else ""
-            prompts = [str(c) for c in row[1 : 1 + MAX_PROMPT_LIST_SLOTS]]
+            body = [str(c) for c in row[1:]]
+            if _PROMPT_LIST_RESULTS_MARKER in body:
+                sep_idx = body.index(_PROMPT_LIST_RESULTS_MARKER)
+                prompts = body[:sep_idx][:MAX_PROMPT_LIST_SLOTS]
+                results = body[sep_idx + 1 :][:MAX_PROMPT_LIST_SLOTS]
+                has_results = any(r.strip() != "" for r in results)
+            else:
+                prompts = body[:MAX_PROMPT_LIST_SLOTS]
+                results = []
+                has_results = False
             rows.append({
                 "index": len(rows),
                 "title": title,
                 "prompts": prompts,
+                "results": results,
+                "has_results": has_results,
             })
     return rows
 
 
-def _save_prompt_list_row(full_path: str, title: str, prompts: list[str], mode: str = "append") -> int:
+def _save_prompt_list_row(
+    full_path: str,
+    title: str,
+    prompts: list[str],
+    results: list[str] | None = None,
+    mode: str = "append",
+) -> int:
     import csv
 
     m = str(mode or "append").strip().lower()
@@ -2793,7 +2811,14 @@ def _save_prompt_list_row(full_path: str, title: str, prompts: list[str], mode: 
     if not clean_prompts:
         clean_prompts = [""]
 
-    record = [clean_title] + clean_prompts
+    clean_results = [str(r if r is not None else "") for r in (results or [])[: len(clean_prompts)]]
+    if len(clean_results) < len(clean_prompts):
+        clean_results.extend([""] * (len(clean_prompts) - len(clean_results)))
+
+    if any(r.strip() != "" for r in clean_results):
+        record = [clean_title] + clean_prompts + [_PROMPT_LIST_RESULTS_MARKER] + clean_results
+    else:
+        record = [clean_title] + clean_prompts
     os.makedirs(os.path.dirname(full_path), exist_ok=True)
 
     if m == "append" and os.path.isfile(full_path) and os.path.getsize(full_path) > 0:
@@ -2857,6 +2882,7 @@ def _register_prompt_list_routes():
         mode = str(payload.get("mode") or "append").strip().lower()
         title = str(payload.get("title") or "")
         prompts = payload.get("prompts") if isinstance(payload.get("prompts"), list) else []
+        results = payload.get("results") if isinstance(payload.get("results"), list) else []
         default_ext = ".tsv" if str(payload.get("ext") or "").strip().lower() == ".tsv" else ".txt"
 
         safe_name, full_path = _resolve_prompt_list_path(req_file, default_ext=default_ext)
@@ -2867,7 +2893,7 @@ def _register_prompt_list_routes():
             return web.json_response({"ok": False, "exists": True, "file": safe_name, "error": "File already exists"}, status=409)
 
         try:
-            row_count = _save_prompt_list_row(full_path, title, prompts, mode=mode)
+            row_count = _save_prompt_list_row(full_path, title, prompts, results=results, mode=mode)
             return web.json_response({
                 "ok": True,
                 "file": safe_name,
