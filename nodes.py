@@ -2696,14 +2696,219 @@ class LoraStackNode:
 
 
 MAX_PROMPT_LIST_SLOTS = 32
+_PROMPT_LIST_ALLOWED_EXTS = (".txt", ".tsv")
+
+
+def _get_prompt_list_dir() -> str:
+    base_dir = ""
+    try:
+        if hasattr(folder_paths, "get_user_directory"):
+            u_dir = folder_paths.get_user_directory()
+            if u_dir:
+                base_dir = os.path.join(u_dir, "default", "jvx_prompt_lists")
+    except Exception:
+        base_dir = ""
+    if not base_dir:
+        base_dir = os.path.join(folder_paths.get_input_directory(), "jvx_prompt_lists")
+    os.makedirs(base_dir, exist_ok=True)
+    return base_dir
+
+
+def _sanitize_prompt_list_filename(raw_name: str, default_ext: str = ".txt") -> str:
+    name = os.path.basename(str(raw_name or "").strip())
+    if not name or name in (".", ".."):
+        return ""
+    # Strip OS-invalid filename characters while preserving Japanese / Unicode
+    for ch in '<>:"/\\|?*':
+        name = name.replace(ch, "_")
+    name = "".join(ch for ch in name if ord(ch) >= 32).strip(" .")
+    if not name:
+        return ""
+    stem, ext = os.path.splitext(name)
+    ext_low = ext.lower()
+    if ext_low in _PROMPT_LIST_ALLOWED_EXTS:
+        if not stem.strip(" ."):
+            return ""
+        return f"{stem}{ext_low}"
+    use_ext = default_ext if default_ext in _PROMPT_LIST_ALLOWED_EXTS else ".txt"
+    return f"{name}{use_ext}"
+
+
+def _resolve_prompt_list_path(raw_name: str, default_ext: str = ".txt") -> tuple[str, str]:
+    safe_name = _sanitize_prompt_list_filename(raw_name, default_ext=default_ext)
+    if not safe_name:
+        return "", ""
+    base_dir = os.path.realpath(_get_prompt_list_dir())
+    candidate = os.path.realpath(os.path.join(base_dir, safe_name))
+    try:
+        if os.path.commonpath([base_dir, candidate]) != base_dir:
+            return "", ""
+    except ValueError:
+        return "", ""
+    if os.path.dirname(candidate) != base_dir:
+        return "", ""
+    return safe_name, candidate
+
+
+def _list_prompt_list_files() -> list[str]:
+    base_dir = _get_prompt_list_dir()
+    files = []
+    try:
+        for fn in sorted(os.listdir(base_dir), key=lambda s: s.lower()):
+            full_p = os.path.join(base_dir, fn)
+            if os.path.isfile(full_p) and fn.lower().endswith(_PROMPT_LIST_ALLOWED_EXTS):
+                files.append(fn)
+    except Exception:
+        pass
+    return files
+
+
+def _read_prompt_list_rows(full_path: str) -> list[dict]:
+    import csv
+
+    rows = []
+    if not full_path or not os.path.isfile(full_path):
+        return rows
+    with open(full_path, "r", encoding="utf-8-sig", newline="") as fp:
+        reader = csv.reader(fp, delimiter="\t")
+        for row in reader:
+            if not row or all(str(cell).strip() == "" for cell in row):
+                continue
+            title = str(row[0]) if len(row) >= 1 else ""
+            prompts = [str(c) for c in row[1 : 1 + MAX_PROMPT_LIST_SLOTS]]
+            rows.append({
+                "index": len(rows),
+                "title": title,
+                "prompts": prompts,
+            })
+    return rows
+
+
+def _save_prompt_list_row(full_path: str, title: str, prompts: list[str], mode: str = "append") -> int:
+    import csv
+
+    m = str(mode or "append").strip().lower()
+    clean_title = str(title or "").replace("\r", " ").replace("\n", " ").strip()
+    clean_prompts = [str(p if p is not None else "") for p in (prompts or [])[:MAX_PROMPT_LIST_SLOTS]]
+    if not clean_prompts:
+        clean_prompts = [""]
+
+    record = [clean_title] + clean_prompts
+    os.makedirs(os.path.dirname(full_path), exist_ok=True)
+
+    if m == "append" and os.path.isfile(full_path) and os.path.getsize(full_path) > 0:
+        needs_nl = False
+        try:
+            with open(full_path, "rb") as rf:
+                rf.seek(-1, os.SEEK_END)
+                needs_nl = rf.read(1) not in (b"\n", b"\r")
+        except Exception:
+            needs_nl = False
+        with open(full_path, "a", encoding="utf-8", newline="") as fp:
+            if needs_nl:
+                fp.write("\n")
+            writer = csv.writer(fp, delimiter="\t", lineterminator="\n", quoting=csv.QUOTE_MINIMAL)
+            writer.writerow(record)
+    else:
+        with open(full_path, "w", encoding="utf-8", newline="") as fp:
+            writer = csv.writer(fp, delimiter="\t", lineterminator="\n", quoting=csv.QUOTE_MINIMAL)
+            writer.writerow(record)
+
+    return len(_read_prompt_list_rows(full_path))
+
+
+def _register_prompt_list_routes():
+    if not HAS_AIOHTTP or web is None or not HAS_SERVER or PromptServer is None:
+        return
+    server_inst = getattr(PromptServer, "instance", None)
+    if server_inst is None or not hasattr(server_inst, "routes"):
+        return
+    routes = server_inst.routes
+    if getattr(routes, "__jvx_prompt_list_routes_registered", False):
+        return
+
+    @routes.get("/jvx_prompt_list/files")
+    async def jvx_prompt_list_files(request):
+        return web.json_response({
+            "ok": True,
+            "dir": _get_prompt_list_dir(),
+            "files": _list_prompt_list_files(),
+        })
+
+    @routes.get("/jvx_prompt_list/read")
+    async def jvx_prompt_list_read(request):
+        req_file = request.query.get("file", "").strip()
+        safe_name, full_path = _resolve_prompt_list_path(req_file)
+        if not safe_name or not full_path or not os.path.isfile(full_path):
+            return web.json_response({"ok": False, "error": "File not found", "rows": []}, status=404)
+        try:
+            rows = _read_prompt_list_rows(full_path)
+            return web.json_response({"ok": True, "file": safe_name, "rows": rows})
+        except Exception as e:
+            return web.json_response({"ok": False, "error": str(e), "rows": []}, status=500)
+
+    @routes.post("/jvx_prompt_list/save")
+    async def jvx_prompt_list_save(request):
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        req_file = str(payload.get("file") or "").strip()
+        mode = str(payload.get("mode") or "append").strip().lower()
+        title = str(payload.get("title") or "")
+        prompts = payload.get("prompts") if isinstance(payload.get("prompts"), list) else []
+        default_ext = ".tsv" if str(payload.get("ext") or "").strip().lower() == ".tsv" else ".txt"
+
+        safe_name, full_path = _resolve_prompt_list_path(req_file, default_ext=default_ext)
+        if not safe_name or not full_path:
+            return web.json_response({"ok": False, "error": "Invalid filename"}, status=400)
+
+        if mode == "new" and os.path.isfile(full_path):
+            return web.json_response({"ok": False, "exists": True, "file": safe_name, "error": "File already exists"}, status=409)
+
+        try:
+            row_count = _save_prompt_list_row(full_path, title, prompts, mode=mode)
+            return web.json_response({
+                "ok": True,
+                "file": safe_name,
+                "row_count": row_count,
+                "files": _list_prompt_list_files(),
+            })
+        except Exception as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=500)
+
+    @routes.post("/jvx_prompt_list/delete")
+    async def jvx_prompt_list_delete(request):
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        req_file = str(payload.get("file") or "").strip()
+        safe_name, full_path = _resolve_prompt_list_path(req_file)
+        if not safe_name or not full_path or not os.path.isfile(full_path):
+            return web.json_response({"ok": False, "error": "File not found"}, status=404)
+        try:
+            os.remove(full_path)
+            return web.json_response({
+                "ok": True,
+                "deleted": safe_name,
+                "files": _list_prompt_list_files(),
+            })
+        except Exception as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=500)
+
+    routes.__jvx_prompt_list_routes_registered = True
+
+
+_register_prompt_list_routes()
 
 
 class PromptListHubNode:
     CATEGORY = "jvX / Prompt"
     FUNCTION = "build_list"
-    RETURN_TYPES = ("STRING",)
-    RETURN_NAMES = ("prompts",)
-    OUTPUT_IS_LIST = (True,)
+    RETURN_TYPES = ("STRING", "STRING", "BOOLEAN")
+    RETURN_NAMES = ("prompts", "results", "use_llm")
+    OUTPUT_IS_LIST = (True, True, False)
     OUTPUT_NODE = False
 
     @classmethod
@@ -2730,15 +2935,22 @@ class PromptListHubNode:
         if not isinstance(raw_items, list):
             raw_items = []
 
+        use_llm = bool(state.get("useLlm", True)) if isinstance(state, dict) else True
+
         n = max(1, min(MAX_PROMPT_LIST_SLOTS, int(count or 1)))
-        out_list = []
+        out_prompts = []
+        out_results = []
         for i in range(n):
             if i < len(raw_items) and isinstance(raw_items[i], dict):
-                out_list.append(str(raw_items[i].get("prompt") or ""))
+                p_txt = str(raw_items[i].get("prompt") or "")
+                r_txt = str(raw_items[i].get("result") or "")
             else:
-                out_list.append("")
+                p_txt = ""
+                r_txt = ""
+            out_prompts.append(p_txt)
+            out_results.append(r_txt if r_txt.strip() else p_txt)
 
-        return (out_list,)
+        return (out_prompts, out_results, use_llm)
 
 
 class PromptListReceiverNode:

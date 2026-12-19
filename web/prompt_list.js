@@ -1,4 +1,6 @@
 import { app } from "../../scripts/app.js";
+import { api } from "../../scripts/api.js";
+import { installCollapsibleIoSlots } from "./core_ui.js";
 
 const EXT_NAME = "jvXnodes.PromptList";
 const HUB_CLASS = "jvX_PromptListHub";
@@ -13,152 +15,27 @@ const DEFAULT_RESULT_H = 112;
 const MIN_BOX_H = 38;
 const MAX_BOX_H = 520;
 
-const THEMES = {
-    green: {
-        name: "Green",
-        swatch: "#4ade80",
-        barBg: "#16211b",
-        barBorder: "#274031",
-        cardBg: "#15211a",
-        cardBorder: "#274734",
-        labelColor: "#86efac",
-        inputBg: "#0d1510",
-        inputBorder: "#284233",
-        inputFocus: "#4ade80",
-        resBg: "#101a14",
-        resBorder: "#2f5740",
-        resText: "#bbf7d0",
-        resLabel: "#7db894",
-        btnBg: "#1d3528",
-        btnBorder: "#346349",
-        btnText: "#dcfce7",
-        btnOnBg: "#1f4a33",
-        btnOnBorder: "#4ade80",
-        handleIdle: "#2d4c3b",
-        handleHover: "#4ade80",
-    },
-    blue: {
-        name: "Blue",
-        swatch: "#60a5fa",
-        barBg: "#18202c",
-        barBorder: "#2b3b52",
-        cardBg: "#171e29",
-        cardBorder: "#2b3d59",
-        labelColor: "#93c5fd",
-        inputBg: "#0f141c",
-        inputBorder: "#2e3f59",
-        inputFocus: "#60a5fa",
-        resBg: "#121824",
-        resBorder: "#364d6e",
-        resText: "#bfdbfe",
-        resLabel: "#8aa4c7",
-        btnBg: "#1f2e42",
-        btnBorder: "#3b5478",
-        btnText: "#dbeafe",
-        btnOnBg: "#23405c",
-        btnOnBorder: "#60a5fa",
-        handleIdle: "#354761",
-        handleHover: "#60a5fa",
-    },
-    teal: {
-        name: "Teal",
-        swatch: "#2dd4bf",
-        barBg: "#142224",
-        barBorder: "#244347",
-        cardBg: "#142124",
-        cardBorder: "#25484d",
-        labelColor: "#5eead4",
-        inputBg: "#0c1618",
-        inputBorder: "#24444a",
-        inputFocus: "#2dd4bf",
-        resBg: "#0f1b1e",
-        resBorder: "#2c5961",
-        resText: "#ccfbf1",
-        resLabel: "#78b5b8",
-        btnBg: "#1a3538",
-        btnBorder: "#2f6166",
-        btnText: "#ccfbf1",
-        btnOnBg: "#1c4a4f",
-        btnOnBorder: "#2dd4bf",
-        handleIdle: "#294d52",
-        handleHover: "#2dd4bf",
-    },
-    amber: {
-        name: "Amber",
-        swatch: "#fbbf24",
-        barBg: "#241e14",
-        barBorder: "#473a24",
-        cardBg: "#221c13",
-        cardBorder: "#4a3b22",
-        labelColor: "#fcd34d",
-        inputBg: "#17130c",
-        inputBorder: "#453720",
-        inputFocus: "#fbbf24",
-        resBg: "#1c170f",
-        resBorder: "#594626",
-        resText: "#fef3c7",
-        resLabel: "#c4a872",
-        btnBg: "#362b19",
-        btnBorder: "#634e2c",
-        btnText: "#fef3c7",
-        btnOnBg: "#4d3b1d",
-        btnOnBorder: "#fbbf24",
-        handleIdle: "#524125",
-        handleHover: "#fbbf24",
-    },
-    purple: {
-        name: "Purple",
-        swatch: "#c084fc",
-        barBg: "#1f1829",
-        barBorder: "#3b2c52",
-        cardBg: "#1d1626",
-        cardBorder: "#3d2c57",
-        labelColor: "#d8b4fe",
-        inputBg: "#130e1a",
-        inputBorder: "#392952",
-        inputFocus: "#c084fc",
-        resBg: "#171120",
-        resBorder: "#4b356b",
-        resText: "#f3e8ff",
-        resLabel: "#a88ec4",
-        btnBg: "#2d2140",
-        btnBorder: "#523b75",
-        btnText: "#f3e8ff",
-        btnOnBg: "#3f2a5e",
-        btnOnBorder: "#c084fc",
-        handleIdle: "#463263",
-        handleHover: "#c084fc",
-    },
-    slate: {
-        name: "Slate",
-        swatch: "#94a3b8",
-        barBg: "#1b1e24",
-        barBorder: "#323842",
-        cardBg: "#191c21",
-        cardBorder: "#303640",
-        labelColor: "#cbd5e1",
-        inputBg: "#101216",
-        inputBorder: "#2e343d",
-        inputFocus: "#94a3b8",
-        resBg: "#14171c",
-        resBorder: "#3c434f",
-        resText: "#e2e8f0",
-        resLabel: "#94a3b8",
-        btnBg: "#262b33",
-        btnBorder: "#434b59",
-        btnText: "#e2e8f0",
-        btnOnBg: "#333a47",
-        btnOnBorder: "#94a3b8",
-        handleIdle: "#3d4452",
-        handleHover: "#94a3b8",
-    },
+const UI_THEME = {
+    barBg: "#1b1e24",
+    barBorder: "#323842",
+    cardBg: "#191c21",
+    cardBorder: "#303640",
+    labelColor: "#cbd5e1",
+    inputBg: "#101216",
+    inputBorder: "#2e343d",
+    inputFocus: "#94a3b8",
+    resBg: "#14171c",
+    resBorder: "#3c434f",
+    resText: "#e2e8f0",
+    resLabel: "#94a3b8",
+    btnBg: "#262b33",
+    btnBorder: "#434b59",
+    btnText: "#e2e8f0",
+    btnOnBg: "#333a47",
+    btnOnBorder: "#94a3b8",
+    handleIdle: "#3d4452",
+    handleHover: "#94a3b8",
 };
-
-const DEFAULT_THEME = "slate";
-
-function getTheme(key) {
-    return THEMES[key] || THEMES[DEFAULT_THEME];
-}
 
 function clamp(v, lo, hi) {
     return Math.max(lo, Math.min(hi, v));
@@ -189,8 +66,12 @@ function getWidget(node, name) {
 function hideNativeWidget(w) {
     if (!w || w.__jvxHidden) return;
     w.__jvxHidden = true;
+    w.hidden = true;
+    if (!w.options || typeof w.options !== "object") w.options = {};
+    w.options.hidden = true;
     w.type = "hidden";
     w.computeSize = () => [0, -4];
+    w.computeLayoutSize = () => ({ minHeight: 0, maxHeight: 0, minWidth: 0, maxWidth: 0 });
     w.draw = () => {};
     if (w.inputEl) {
         w.inputEl.style.display = "none";
@@ -290,9 +171,13 @@ function defaultHubState() {
     return {
         count: DEFAULT_COUNT,
         channel: "default",
-        theme: DEFAULT_THEME,
         layout: "stack",
+        useLlm: true,
         showResults: true,
+        slotsCollapsed: false,
+        showFileBar: false,
+        fileName: "",
+        fileTitle: "",
         fitWindow: false,
         boxScale: 1.0,
         items: [],
@@ -304,9 +189,13 @@ function normalizeHubState(raw) {
     if (!raw || typeof raw !== "object") return base;
     const count = clamp(parseInt(raw.count ?? DEFAULT_COUNT, 10) || DEFAULT_COUNT, 1, MAX_SLOTS);
     const channel = typeof raw.channel === "string" && raw.channel.trim() !== "" ? raw.channel.trim() : "default";
-    const theme = typeof raw.theme === "string" && THEMES[raw.theme] ? raw.theme : DEFAULT_THEME;
     const layout = raw.layout === "side" ? "side" : "stack";
+    const useLlm = raw.useLlm !== undefined ? Boolean(raw.useLlm) : true;
     const showResults = raw.showResults !== undefined ? Boolean(raw.showResults) : true;
+    const slotsCollapsed = Boolean(raw.slotsCollapsed);
+    const showFileBar = Boolean(raw.showFileBar);
+    const fileName = typeof raw.fileName === "string" ? raw.fileName.trim() : "";
+    const fileTitle = typeof raw.fileTitle === "string" ? raw.fileTitle : "";
     const fitWindow = Boolean(raw.fitWindow);
     const boxScale = clamp(Number(raw.boxScale ?? 1.0) || 1.0, 0.5, 4.0);
     const rawItems = Array.isArray(raw.items) ? raw.items : [];
@@ -317,7 +206,7 @@ function normalizeHubState(raw) {
         promptH: clamp(parseInt(it?.resultH ?? it?.promptH ?? DEFAULT_PROMPT_H, 10) || DEFAULT_PROMPT_H, MIN_BOX_H, MAX_BOX_H),
         resultH: clamp(parseInt(it?.resultH ?? it?.promptH ?? DEFAULT_RESULT_H, 10) || DEFAULT_RESULT_H, MIN_BOX_H, MAX_BOX_H),
     }));
-    return { count, channel, theme, layout, showResults, fitWindow, boxScale, items };
+    return { count, channel, layout, useLlm, showResults, slotsCollapsed, showFileBar, fileName, fileTitle, fitWindow, boxScale, items };
 }
 
 function ensureItemCount(state, count) {
@@ -364,9 +253,13 @@ function saveHubState(node, state) {
     const snapshot = {
         count: state.count,
         channel: state.channel,
-        theme: THEMES[state.theme] ? state.theme : DEFAULT_THEME,
         layout: state.layout === "side" ? "side" : "stack",
+        useLlm: Boolean(state.useLlm),
         showResults: state.showResults,
+        slotsCollapsed: Boolean(state.slotsCollapsed),
+        showFileBar: Boolean(state.showFileBar),
+        fileName: typeof state.fileName === "string" ? state.fileName : "",
+        fileTitle: typeof state.fileTitle === "string" ? state.fileTitle : "",
         fitWindow: Boolean(state.fitWindow),
         boxScale: clamp(Number(state.boxScale ?? 1.0) || 1.0, 0.5, 4.0),
         items: state.items.map((it) => ({
@@ -379,6 +272,9 @@ function saveHubState(node, state) {
     };
 
     if (!node.properties) node.properties = {};
+    for (const k of ["aux_id", "cnr_id", "ver"]) {
+        if (node.properties[k] === null) delete node.properties[k];
+    }
     node.properties[PROP_KEY_HUB] = snapshot;
 
     const wState = getWidget(node, "hub_state");
@@ -387,6 +283,36 @@ function saveHubState(node, state) {
     if (wCount) wCount.value = state.count;
     const wChan = getWidget(node, "channel");
     if (wChan) wChan.value = state.channel;
+}
+
+function ensureHubOutputs(hubNode) {
+    if (!hubNode) return;
+    if (!Array.isArray(hubNode.outputs)) hubNode.outputs = [];
+    const expected = [
+        { name: "prompts", type: "STRING" },
+        { name: "results", type: "STRING" },
+        { name: "use_llm", type: "BOOLEAN" },
+    ];
+    let changed = false;
+    for (let i = 0; i < expected.length; i++) {
+        const spec = expected[i];
+        if (i < hubNode.outputs.length) {
+            if (hubNode.outputs[i].name !== spec.name) {
+                hubNode.outputs[i].name = spec.name;
+                changed = true;
+            }
+            if (hubNode.outputs[i].type !== spec.type) {
+                hubNode.outputs[i].type = spec.type;
+                changed = true;
+            }
+        } else {
+            hubNode.addOutput(spec.name, spec.type);
+            changed = true;
+        }
+    }
+    if (changed) {
+        hubNode.setDirtyCanvas?.(true, true);
+    }
 }
 
 function getHubSlotSpecs(hubNode) {
@@ -586,6 +512,274 @@ function createResizeHandle(theme, onResizeDelta) {
 }
 
 // =========================================================================
+// In-App Modal Helpers
+// =========================================================================
+
+function showPromptListConfirmModal({ title, message, confirmLabel = "Confirm", cancelLabel = "Cancel", danger = false }) {
+    try {
+        const dlg = app?.extensionManager?.dialog;
+        if (dlg && typeof dlg.confirm === "function") {
+            return Promise.resolve(
+                dlg.confirm({
+                    title: title || "Confirm",
+                    message: message || "",
+                    type: danger ? "delete" : "default",
+                })
+            ).then((res) => Boolean(res));
+        }
+    } catch {}
+
+    return new Promise((resolve) => {
+        const overlay = document.createElement("div");
+        overlay.style.cssText = `
+            position: fixed;
+            inset: 0;
+            z-index: 99999;
+            background: rgba(5, 8, 14, 0.68);
+            backdrop-filter: blur(2px);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        `;
+        const card = document.createElement("div");
+        card.style.cssText = `
+            width: min(380px, calc(100vw - 32px));
+            background: #171d28;
+            border: 1px solid #334155;
+            border-radius: 8px;
+            box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
+            padding: 14px 16px;
+            color: #e6ecf5;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            box-sizing: border-box;
+        `;
+        const h = document.createElement("div");
+        h.textContent = title || "Confirm";
+        h.style.cssText = "font-size:13px;font-weight:700;color:#f8fafc;";
+        const body = document.createElement("div");
+        body.textContent = message || "";
+        body.style.cssText = "font-size:11.5px;line-height:1.5;color:#cbd5e1;white-space:pre-line;";
+        const btnRow = document.createElement("div");
+        btnRow.style.cssText = "display:flex;justify-content:flex-end;gap:8px;margin-top:4px;";
+
+        const btnCancel = document.createElement("button");
+        btnCancel.type = "button";
+        btnCancel.textContent = cancelLabel;
+        btnCancel.style.cssText = `
+            height: 28px;
+            padding: 0 12px;
+            background: #202938;
+            color: #cbd5e1;
+            border: 1px solid #475569;
+            border-radius: 5px;
+            font-size: 11px;
+            font-weight: 600;
+            cursor: pointer;
+        `;
+        const btnOk = document.createElement("button");
+        btnOk.type = "button";
+        btnOk.textContent = confirmLabel;
+        btnOk.style.cssText = danger
+            ? `height:28px;padding:0 12px;background:#4c1d24;color:#fecdd3;border:1px solid #ef4444;border-radius:5px;font-size:11px;font-weight:700;cursor:pointer;`
+            : `height:28px;padding:0 12px;background:#1e3a5f;color:#e0f2fe;border:1px solid #38bdf8;border-radius:5px;font-size:11px;font-weight:700;cursor:pointer;`;
+
+        let settled = false;
+        const cleanup = (val) => {
+            if (settled) return;
+            settled = true;
+            window.removeEventListener("keydown", onKey, true);
+            overlay.remove();
+            resolve(Boolean(val));
+        };
+        const onKey = (ev) => {
+            if (ev.key === "Escape") {
+                ev.preventDefault();
+                ev.stopPropagation();
+                cleanup(false);
+            } else if (ev.key === "Enter") {
+                ev.preventDefault();
+                ev.stopPropagation();
+                cleanup(true);
+            }
+        };
+        overlay.addEventListener("pointerdown", (ev) => {
+            ev.stopPropagation();
+            if (ev.target === overlay) cleanup(false);
+        });
+        card.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+        btnCancel.addEventListener("click", (ev) => { ev.stopPropagation(); cleanup(false); });
+        btnOk.addEventListener("click", (ev) => { ev.stopPropagation(); cleanup(true); });
+
+        btnRow.append(btnCancel, btnOk);
+        card.append(h, body, btnRow);
+        overlay.appendChild(card);
+        document.body.appendChild(overlay);
+        window.addEventListener("keydown", onKey, true);
+        try { btnCancel.focus(); } catch {}
+    });
+}
+
+function showNewFileModal({ defaultName = "prompts", defaultExt = ".txt" }) {
+    return new Promise((resolve) => {
+        const overlay = document.createElement("div");
+        overlay.style.cssText = `
+            position: fixed;
+            inset: 0;
+            z-index: 99999;
+            background: rgba(5, 8, 14, 0.68);
+            backdrop-filter: blur(2px);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        `;
+        const card = document.createElement("div");
+        card.style.cssText = `
+            width: min(380px, calc(100vw - 32px));
+            background: #171d28;
+            border: 1px solid #334155;
+            border-radius: 8px;
+            box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
+            padding: 14px 16px;
+            color: #e6ecf5;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            box-sizing: border-box;
+        `;
+        const h = document.createElement("div");
+        h.textContent = "Save New Prompt List (Tab-Separated)";
+        h.style.cssText = "font-size:13px;font-weight:700;color:#f8fafc;";
+
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;gap:6px;align-items:center;";
+
+        const nameInp = document.createElement("input");
+        nameInp.type = "text";
+        nameInp.value = defaultName;
+        nameInp.placeholder = "filename";
+        nameInp.style.cssText = `
+            flex: 1 1 auto;
+            min-width: 0;
+            height: 28px;
+            padding: 0 8px;
+            background: #0d1118;
+            color: #f1f5f9;
+            border: 1px solid #475569;
+            border-radius: 5px;
+            font-size: 12px;
+            outline: none;
+        `;
+
+        const extSel = document.createElement("select");
+        extSel.style.cssText = `
+            height: 28px;
+            padding: 0 8px;
+            background: #0d1118;
+            color: #f1f5f9;
+            border: 1px solid #475569;
+            border-radius: 5px;
+            font-size: 12px;
+            cursor: pointer;
+        `;
+        for (const ext of [".txt", ".tsv"]) {
+            const o = document.createElement("option");
+            o.value = ext;
+            o.textContent = ext;
+            o.style.background = "#14181f";
+            extSel.appendChild(o);
+        }
+        extSel.value = defaultExt === ".tsv" ? ".tsv" : ".txt";
+        row.append(nameInp, extSel);
+
+        const hint = document.createElement("div");
+        hint.textContent = "Format: Title [TAB] Prompt #0 [TAB] Prompt #1 ...";
+        hint.style.cssText = "font-size:10px;color:#94a3b8;";
+
+        const btnRow = document.createElement("div");
+        btnRow.style.cssText = "display:flex;justify-content:flex-end;gap:8px;margin-top:2px;";
+
+        const btnCancel = document.createElement("button");
+        btnCancel.type = "button";
+        btnCancel.textContent = "Cancel";
+        btnCancel.style.cssText = `
+            height: 28px;
+            padding: 0 12px;
+            background: #202938;
+            color: #cbd5e1;
+            border: 1px solid #475569;
+            border-radius: 5px;
+            font-size: 11px;
+            font-weight: 600;
+            cursor: pointer;
+        `;
+        const btnOk = document.createElement("button");
+        btnOk.type = "button";
+        btnOk.textContent = "Save";
+        btnOk.style.cssText = `
+            height: 28px;
+            padding: 0 14px;
+            background: #1e3a5f;
+            color: #e0f2fe;
+            border: 1px solid #38bdf8;
+            border-radius: 5px;
+            font-size: 11px;
+            font-weight: 700;
+            cursor: pointer;
+        `;
+
+        let settled = false;
+        const cleanup = (val) => {
+            if (settled) return;
+            settled = true;
+            window.removeEventListener("keydown", onKey, true);
+            overlay.remove();
+            resolve(val);
+        };
+        const submit = () => {
+            const nm = nameInp.value.trim();
+            if (!nm) {
+                nameInp.focus();
+                return;
+            }
+            cleanup({ name: nm, ext: extSel.value });
+        };
+        const onKey = (ev) => {
+            if (ev.key === "Escape") {
+                ev.preventDefault();
+                ev.stopPropagation();
+                cleanup(null);
+            } else if (ev.key === "Enter") {
+                ev.preventDefault();
+                ev.stopPropagation();
+                submit();
+            }
+        };
+        overlay.addEventListener("pointerdown", (ev) => {
+            ev.stopPropagation();
+            if (ev.target === overlay) cleanup(false);
+        });
+        card.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+        nameInp.addEventListener("keydown", (ev) => ev.stopPropagation());
+        btnCancel.addEventListener("click", (ev) => { ev.stopPropagation(); cleanup(null); });
+        btnOk.addEventListener("click", (ev) => { ev.stopPropagation(); submit(); });
+
+        btnRow.append(btnCancel, btnOk);
+        card.append(h, row, hint, btnRow);
+        overlay.appendChild(card);
+        document.body.appendChild(overlay);
+        window.addEventListener("keydown", onKey, true);
+        try {
+            nameInp.focus();
+            nameInp.select();
+        } catch {}
+    });
+}
+
+// =========================================================================
 // Hub Node UI
 // =========================================================================
 
@@ -712,6 +906,23 @@ function attachPromptListHubUI(node) {
         return s;
     };
 
+    const toggleSlotsBtn = document.createElement("button");
+    toggleSlotsBtn.type = "button";
+    toggleSlotsBtn.title = "Collapse / expand I/O slots";
+    toggleSlotsBtn.style.cssText = `
+        padding: 3px 7px;
+        background: #202938;
+        color: #93c5fd;
+        border: 1px solid #38465e;
+        border-radius: 4px;
+        font-size: 9.5px;
+        font-weight: 700;
+        cursor: pointer;
+        white-space: nowrap;
+        flex-shrink: 0;
+    `;
+    toggleSlotsBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+
     const countInput = document.createElement("input");
     countInput.type = "number";
     countInput.min = "1";
@@ -739,25 +950,6 @@ function attachPromptListHubUI(node) {
         color: #eefbf3;
     `;
 
-    const themeSelect = document.createElement("select");
-    themeSelect.title = "Theme Color";
-    themeSelect.style.cssText = `
-        padding: 2px 5px;
-        border-radius: 4px;
-        font-size: 10px;
-        color: #eefbf3;
-        cursor: pointer;
-    `;
-    for (const [key, cfg] of Object.entries(THEMES)) {
-        const opt = document.createElement("option");
-        opt.value = key;
-        opt.textContent = cfg.name;
-        opt.style.background = "#14181f";
-        opt.style.color = "#e5edf5";
-        themeSelect.appendChild(opt);
-    }
-    themeSelect.value = state.theme;
-
     const layoutBtn = document.createElement("button");
     layoutBtn.type = "button";
     layoutBtn.title = "Toggle Stack (vertical) / Side (right result) layout";
@@ -780,10 +972,33 @@ function attachPromptListHubUI(node) {
         cursor: pointer;
     `;
 
+    const useLlmBtn = document.createElement("button");
+    useLlmBtn.type = "button";
+    useLlmBtn.title = "Toggle use_llm output (ON: run LLM / OFF: skip LLM via Switch & reuse saved Results)";
+    useLlmBtn.style.cssText = `
+        padding: 3px 7px;
+        border-radius: 4px;
+        font-size: 10px;
+        font-weight: 700;
+        cursor: pointer;
+    `;
+    useLlmBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+
     const toggleResBtn = document.createElement("button");
     toggleResBtn.type = "button";
     toggleResBtn.style.cssText = `
         padding: 3px 8px;
+        border-radius: 4px;
+        font-size: 10px;
+        font-weight: 600;
+        cursor: pointer;
+    `;
+
+    const fileToggleBtn = document.createElement("button");
+    fileToggleBtn.type = "button";
+    fileToggleBtn.title = "Open / close Tab-Separated (.txt / .tsv) Prompt File I/O bar";
+    fileToggleBtn.style.cssText = `
+        padding: 3px 7px;
         border-radius: 4px;
         font-size: 10px;
         font-weight: 600;
@@ -805,16 +1020,123 @@ function attachPromptListHubUI(node) {
     `;
 
     topBar.append(
+        toggleSlotsBtn,
         mkLabel("Count"),
         countInput,
         mkLabel("Ch"),
         chanInput,
-        themeSelect,
         layoutBtn,
         fitBtn,
+        useLlmBtn,
         toggleResBtn,
+        fileToggleBtn,
         clearResBtn
     );
+
+    // Collapsible Tab-Separated (.txt / .tsv) Prompt File I/O Bar
+    const fileBar = document.createElement("div");
+    fileBar.style.cssText = `
+        display: none;
+        flex-direction: column;
+        gap: 5px;
+        padding: 6px 7px;
+        border-radius: 5px;
+        flex-shrink: 0;
+    `;
+
+    const mkFileRow = () => {
+        const r = document.createElement("div");
+        r.style.cssText = "display:flex;align-items:center;gap:5px;min-width:0;";
+        return r;
+    };
+
+    const mkFileLbl = (txt) => {
+        const s = document.createElement("span");
+        s.textContent = txt;
+        s.style.cssText = "width:30px;flex-shrink:0;font-size:9.5px;font-weight:600;";
+        return s;
+    };
+
+    const mkFileBtn = (txt, title) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = txt;
+        if (title) b.title = title;
+        b.style.cssText = `
+            padding: 2px 7px;
+            border-radius: 4px;
+            font-size: 10px;
+            font-weight: 600;
+            cursor: pointer;
+            white-space: nowrap;
+            flex-shrink: 0;
+        `;
+        b.addEventListener("pointerdown", (e) => e.stopPropagation());
+        return b;
+    };
+
+    // Row 1: File selector, refresh, delete
+    const fileRow1 = mkFileRow();
+    const lblFile = mkFileLbl("File");
+    const fileSelect = document.createElement("select");
+    fileSelect.style.cssText = `
+        flex: 1 1 0%;
+        min-width: 0;
+        padding: 2px 6px;
+        border-radius: 4px;
+        font-size: 10.5px;
+        color: #eefbf3;
+        cursor: pointer;
+    `;
+    fileSelect.addEventListener("pointerdown", (e) => e.stopPropagation());
+    const fileRefreshBtn = mkFileBtn("↻", "Refresh file list");
+    const fileDeleteBtn = mkFileBtn("🗑 Del", "Delete selected file");
+    fileDeleteBtn.style.border = "1px solid #57333d";
+    fileDeleteBtn.style.background = "#2b1d23";
+    fileDeleteBtn.style.color = "#f4bccb";
+    fileRow1.append(lblFile, fileSelect, fileRefreshBtn, fileDeleteBtn);
+
+    // Row 2: Entry (Title) selector + Load
+    const fileRow2 = mkFileRow();
+    const lblEntry = mkFileLbl("Row");
+    const rowSelect = document.createElement("select");
+    rowSelect.style.cssText = `
+        flex: 1 1 0%;
+        min-width: 0;
+        padding: 2px 6px;
+        border-radius: 4px;
+        font-size: 10.5px;
+        color: #eefbf3;
+        cursor: pointer;
+    `;
+    rowSelect.addEventListener("pointerdown", (e) => e.stopPropagation());
+    const rowLoadBtn = mkFileBtn("Load", "Load selected row into Prompt boxes (auto-adjusts Count)");
+    fileRow2.append(lblEntry, rowSelect, rowLoadBtn);
+
+    // Row 3: Title input + Append + Save New
+    const fileRow3 = mkFileRow();
+    const lblTitle = mkFileLbl("Title");
+    const titleInput = document.createElement("input");
+    titleInput.type = "text";
+    titleInput.value = state.fileTitle || "";
+    titleInput.placeholder = "Row title (col 1)...";
+    titleInput.spellcheck = false;
+    titleInput.style.cssText = `
+        flex: 1 1 0%;
+        min-width: 0;
+        padding: 2px 6px;
+        border-radius: 4px;
+        font-size: 10.5px;
+        color: #eefbf3;
+        outline: none;
+    `;
+    titleInput.addEventListener("pointerdown", (e) => e.stopPropagation());
+    titleInput.addEventListener("keydown", (e) => e.stopPropagation());
+    const appendFileBtn = mkFileBtn("+ Append", "Append current prompts as a new TSV row to selected file");
+    const saveNewFileBtn = mkFileBtn("Save New", "Save current prompts to a new .txt / .tsv file");
+    fileRow3.append(lblTitle, titleInput, appendFileBtn, saveNewFileBtn);
+
+    fileBar.append(fileRow1, fileRow2, fileRow3);
 
     const listWrap = document.createElement("div");
     listWrap.style.cssText = `
@@ -827,10 +1149,10 @@ function attachPromptListHubUI(node) {
         padding-right: 3px;
     `;
 
-    root.append(topBar, listWrap);
+    root.append(topBar, fileBar, listWrap);
 
     function applyTopBarTheme() {
-        const t = getTheme(state.theme);
+        const t = UI_THEME;
         topBar.style.background = t.barBg;
         topBar.style.border = `1px solid ${t.barBorder}`;
 
@@ -839,10 +1161,6 @@ function attachPromptListHubUI(node) {
 
         chanInput.style.background = t.inputBg;
         chanInput.style.border = `1px solid ${t.inputBorder}`;
-
-        themeSelect.style.background = t.inputBg;
-        themeSelect.style.border = `1px solid ${t.inputBorder}`;
-        themeSelect.style.color = t.labelColor;
 
         const isSide = state.layout === "side";
         layoutBtn.textContent = isSide ? "⇆ Side" : "⇅ Stack";
@@ -856,10 +1174,38 @@ function attachPromptListHubUI(node) {
         fitBtn.style.border = `1px solid ${isFit ? t.btnOnBorder : t.btnBorder}`;
         fitBtn.style.color = t.btnText;
 
+        const isLlmOn = Boolean(state.useLlm);
+        useLlmBtn.textContent = isLlmOn ? "⚡ LLM: ON" : "⚡ LLM: OFF";
+        useLlmBtn.style.background = isLlmOn ? t.btnOnBg : t.btnBg;
+        useLlmBtn.style.border = `1px solid ${isLlmOn ? t.btnOnBorder : t.btnBorder}`;
+        useLlmBtn.style.color = isLlmOn ? t.labelColor : t.resLabel;
+
         toggleResBtn.textContent = state.showResults ? "▾ LLM Results: ON" : "▸ LLM Results: OFF";
         toggleResBtn.style.background = state.showResults ? t.btnOnBg : t.btnBg;
         toggleResBtn.style.border = `1px solid ${state.showResults ? t.btnOnBorder : t.btnBorder}`;
         toggleResBtn.style.color = t.btnText;
+
+        const isFileOpen = Boolean(state.showFileBar);
+        fileToggleBtn.textContent = isFileOpen ? "▾ File" : "▸ File";
+        fileToggleBtn.style.background = isFileOpen ? t.btnOnBg : t.btnBg;
+        fileToggleBtn.style.border = `1px solid ${isFileOpen ? t.btnOnBorder : t.btnBorder}`;
+        fileToggleBtn.style.color = t.btnText;
+
+        fileBar.style.display = isFileOpen ? "flex" : "none";
+        fileBar.style.background = t.barBg;
+        fileBar.style.border = `1px solid ${t.barBorder}`;
+        for (const l of [lblFile, lblEntry, lblTitle]) {
+            l.style.color = t.resLabel;
+        }
+        for (const el of [fileSelect, rowSelect, titleInput]) {
+            el.style.background = t.inputBg;
+            el.style.border = `1px solid ${t.inputBorder}`;
+        }
+        for (const b of [fileRefreshBtn, rowLoadBtn, appendFileBtn, saveNewFileBtn]) {
+            b.style.background = t.btnBg;
+            b.style.border = `1px solid ${t.btnBorder}`;
+            b.style.color = t.btnText;
+        }
     }
 
     function persistAndSyncReturn() {
@@ -913,7 +1259,7 @@ function attachPromptListHubUI(node) {
     function renderList() {
         ensureItemCount(state, state.count);
         applyTopBarTheme();
-        const t = getTheme(state.theme);
+        const t = UI_THEME;
         listWrap.innerHTML = "";
         applyBoxScaleToDom();
 
@@ -1177,9 +1523,9 @@ function attachPromptListHubUI(node) {
 
                 const initResBaseH = clamp(parseInt(item.resultH || DEFAULT_RESULT_H, 10) || DEFAULT_RESULT_H, MIN_BOX_H, MAX_BOX_H);
                 const resTa = document.createElement("textarea");
-                resTa.readOnly = true;
                 resTa.value = item.result || "";
-                resTa.placeholder = "(Waiting for LLM result...)";
+                resTa.placeholder = "(LLM result — editable, falls back to Prompt when empty)";
+                resTa.spellcheck = false;
                 resTa.dataset.role = "result";
                 resTa.dataset.baseH = String(initResBaseH);
                 resTa.style.cssText = `
@@ -1200,6 +1546,10 @@ function attachPromptListHubUI(node) {
                     line-height: 1.4;
                     outline: none;
                 `;
+                resTa.addEventListener("input", () => {
+                    item.result = resTa.value;
+                    saveHubState(node, state);
+                });
                 resTa.addEventListener("keydown", (e) => e.stopPropagation());
                 resPane.appendChild(resTa);
 
@@ -1370,13 +1720,6 @@ function attachPromptListHubUI(node) {
     });
     chanInput.addEventListener("keydown", (e) => e.stopPropagation());
 
-    themeSelect.addEventListener("change", () => {
-        state.theme = THEMES[themeSelect.value] ? themeSelect.value : DEFAULT_THEME;
-        saveHubState(node, state);
-        renderList();
-    });
-    themeSelect.addEventListener("pointerdown", (e) => e.stopPropagation());
-
     layoutBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         state.layout = state.layout === "side" ? "stack" : "side";
@@ -1400,6 +1743,14 @@ function attachPromptListHubUI(node) {
         node.setDirtyCanvas?.(true, true);
     });
 
+    useLlmBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.useLlm = !state.useLlm;
+        saveHubState(node, state);
+        applyTopBarTheme();
+        node.setDirtyCanvas?.(true, true);
+    });
+
     toggleResBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         state.showResults = !state.showResults;
@@ -1412,6 +1763,309 @@ function attachPromptListHubUI(node) {
         for (const it of state.items) it.result = "";
         saveHubState(node, state);
         renderList();
+    });
+
+    // =========================================================================
+    // Tab-Separated (.txt / .tsv) File I/O Logic
+    // =========================================================================
+    let loadedFileRows = [];
+    const btnFlashTimers = new WeakMap();
+
+    function flashFileBtn(btn, msg, origText, ms = 950) {
+        const prevT = btnFlashTimers.get(btn);
+        if (prevT) clearTimeout(prevT);
+        btn.textContent = msg;
+        const tid = setTimeout(() => {
+            btn.textContent = origText;
+            btnFlashTimers.delete(btn);
+        }, ms);
+        btnFlashTimers.set(btn, tid);
+    }
+
+    function getCurrentPromptsList() {
+        ensureItemCount(state, state.count);
+        const out = [];
+        for (let k = 0; k < state.count; k++) {
+            out.push(String(state.items[k]?.prompt || ""));
+        }
+        return out;
+    }
+
+    function populateRowSelect(rows, preferredIndex = 0) {
+        loadedFileRows = Array.isArray(rows) ? rows : [];
+        rowSelect.innerHTML = "";
+        if (loadedFileRows.length === 0) {
+            const o = document.createElement("option");
+            o.value = "";
+            o.textContent = "(No rows)";
+            o.style.background = "#14181f";
+            rowSelect.appendChild(o);
+            rowSelect.disabled = true;
+            rowLoadBtn.disabled = true;
+            rowLoadBtn.style.opacity = "0.5";
+            return;
+        }
+        rowSelect.disabled = false;
+        rowLoadBtn.disabled = false;
+        rowLoadBtn.style.opacity = "1";
+        loadedFileRows.forEach((r, idx) => {
+            const o = document.createElement("option");
+            o.value = String(idx);
+            const tLabel = (r.title || "").trim() || "(Untitled)";
+            const pCount = Array.isArray(r.prompts) ? r.prompts.length : 0;
+            o.textContent = `#${idx + 1}: ${tLabel} (${pCount})`;
+            o.style.background = "#14181f";
+            rowSelect.appendChild(o);
+        });
+        const selIdx = clamp(preferredIndex, 0, loadedFileRows.length - 1);
+        rowSelect.value = String(selIdx);
+    }
+
+    async function loadSelectedFileRows(fileName, preferredRowIndex = 0) {
+        if (!fileName) {
+            populateRowSelect([]);
+            return;
+        }
+        try {
+            const resp = await api.fetchApi(`/jvx_prompt_list/read?file=${encodeURIComponent(fileName)}`);
+            if (!resp.ok) {
+                populateRowSelect([]);
+                return;
+            }
+            const data = await resp.json();
+            populateRowSelect(data?.rows || [], preferredRowIndex);
+        } catch (err) {
+            console.warn(`[${EXT_NAME}] Failed to read prompt list file:`, err);
+            populateRowSelect([]);
+        }
+    }
+
+    async function refreshPromptFileList(preferredFile = null, preferredRowIndex = 0) {
+        try {
+            const resp = await api.fetchApi("/jvx_prompt_list/files");
+            if (!resp.ok) return;
+            const data = await resp.json();
+            const files = Array.isArray(data?.files) ? data.files : [];
+            if (data?.dir) {
+                fileSelect.title = `Folder: ${data.dir}`;
+            }
+
+            const prevChoice = preferredFile !== null ? preferredFile : (state.fileName || fileSelect.value || "");
+            fileSelect.innerHTML = "";
+
+            if (files.length === 0) {
+                const o = document.createElement("option");
+                o.value = "";
+                o.textContent = "(No .txt / .tsv files)";
+                o.style.background = "#14181f";
+                fileSelect.appendChild(o);
+                state.fileName = "";
+                fileDeleteBtn.disabled = true;
+                fileDeleteBtn.style.opacity = "0.45";
+                populateRowSelect([]);
+                return;
+            }
+
+            fileDeleteBtn.disabled = false;
+            fileDeleteBtn.style.opacity = "1";
+            for (const fn of files) {
+                const o = document.createElement("option");
+                o.value = fn;
+                o.textContent = fn;
+                o.style.background = "#14181f";
+                fileSelect.appendChild(o);
+            }
+            const chosen = files.includes(prevChoice) ? prevChoice : files[0];
+            fileSelect.value = chosen;
+            state.fileName = chosen;
+            await loadSelectedFileRows(chosen, preferredRowIndex);
+        } catch (err) {
+            console.warn(`[${EXT_NAME}] Failed to list prompt files:`, err);
+        }
+    }
+
+    fileToggleBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.showFileBar = !state.showFileBar;
+        saveHubState(node, state);
+        applyTopBarTheme();
+        if (state.showFileBar) {
+            refreshPromptFileList(state.fileName || null);
+        }
+        node.setDirtyCanvas?.(true, true);
+    });
+
+    fileSelect.addEventListener("change", () => {
+        state.fileName = fileSelect.value || "";
+        saveHubState(node, state);
+        loadSelectedFileRows(state.fileName, 0);
+    });
+
+    fileRefreshBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        await refreshPromptFileList(state.fileName || null);
+        flashFileBtn(fileRefreshBtn, "✓", "↻", 650);
+    });
+
+    titleInput.addEventListener("input", () => {
+        state.fileTitle = titleInput.value;
+        saveHubState(node, state);
+    });
+
+    rowLoadBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const idx = parseInt(rowSelect.value, 10);
+        if (!Number.isFinite(idx) || idx < 0 || idx >= loadedFileRows.length) return;
+        const row = loadedFileRows[idx];
+        const loadedPrompts = Array.isArray(row.prompts) && row.prompts.length > 0 ? row.prompts : [""];
+        const nextCount = clamp(loadedPrompts.length, 1, MAX_SLOTS);
+        state.count = nextCount;
+        countInput.value = String(nextCount);
+        ensureItemCount(state, nextCount);
+        for (let k = 0; k < nextCount; k++) {
+            state.items[k].prompt = String(loadedPrompts[k] ?? "");
+        }
+        state.fileTitle = String(row.title || "");
+        titleInput.value = state.fileTitle;
+        persistAndSyncReturn();
+        renderList();
+        flashFileBtn(rowLoadBtn, "Loaded!", "Load");
+    });
+
+    async function executeSaveNewFlow() {
+        const curBase = (state.fileName || "").replace(/\.(txt|tsv)$/i, "") || (state.channel || "prompts");
+        const curExt = (state.fileName || "").toLowerCase().endsWith(".tsv") ? ".tsv" : ".txt";
+        const res = await showNewFileModal({ defaultName: curBase, defaultExt: curExt });
+        if (!res || !res.name) return;
+
+        const titleVal = (titleInput.value || "").trim() || "Untitled";
+        const prompts = getCurrentPromptsList();
+
+        try {
+            let resp = await api.fetchApi("/jvx_prompt_list/save", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    file: res.name,
+                    ext: res.ext,
+                    mode: "new",
+                    title: titleVal,
+                    prompts,
+                }),
+            });
+            let data = await resp.json().catch(() => ({}));
+            if (resp.status === 409 && data?.exists) {
+                const okOverwrite = await showPromptListConfirmModal({
+                    title: "Overwrite Existing File?",
+                    message: `"${data.file || res.name}" already exists.
+Overwrite it with the current prompt set?`,
+                    confirmLabel: "Overwrite",
+                    cancelLabel: "Cancel",
+                    danger: true,
+                });
+                if (!okOverwrite) return;
+                resp = await api.fetchApi("/jvx_prompt_list/save", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        file: data.file || res.name,
+                        ext: res.ext,
+                        mode: "overwrite",
+                        title: titleVal,
+                        prompts,
+                    }),
+                });
+                data = await resp.json().catch(() => ({}));
+            }
+            if (!resp.ok || !data?.ok) {
+                flashFileBtn(saveNewFileBtn, "Error", "Save New", 1100);
+                return;
+            }
+            state.fileName = data.file || "";
+            state.fileTitle = titleVal;
+            titleInput.value = titleVal;
+            saveHubState(node, state);
+            await refreshPromptFileList(state.fileName, Math.max(0, (data.row_count || 1) - 1));
+            flashFileBtn(saveNewFileBtn, "Saved!", "Save New");
+        } catch (err) {
+            console.warn(`[${EXT_NAME}] Save new failed:`, err);
+            flashFileBtn(saveNewFileBtn, "Error", "Save New", 1100);
+        }
+    }
+
+    appendFileBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const targetFile = fileSelect.value || state.fileName || "";
+        if (!targetFile) {
+            await executeSaveNewFlow();
+            return;
+        }
+        const titleVal = (titleInput.value || "").trim() || `Row #${loadedFileRows.length + 1}`;
+        const prompts = getCurrentPromptsList();
+        try {
+            const resp = await api.fetchApi("/jvx_prompt_list/save", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    file: targetFile,
+                    mode: "append",
+                    title: titleVal,
+                    prompts,
+                }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || !data?.ok) {
+                flashFileBtn(appendFileBtn, "Error", "+ Append", 1100);
+                return;
+            }
+            state.fileName = data.file || targetFile;
+            state.fileTitle = titleVal;
+            titleInput.value = titleVal;
+            saveHubState(node, state);
+            await refreshPromptFileList(state.fileName, Math.max(0, (data.row_count || 1) - 1));
+            flashFileBtn(appendFileBtn, "Appended!", "+ Append");
+        } catch (err) {
+            console.warn(`[${EXT_NAME}] Append failed:`, err);
+            flashFileBtn(appendFileBtn, "Error", "+ Append", 1100);
+        }
+    });
+
+    saveNewFileBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        await executeSaveNewFlow();
+    });
+
+    fileDeleteBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const targetFile = fileSelect.value || state.fileName || "";
+        if (!targetFile) return;
+        const ok = await showPromptListConfirmModal({
+            title: "Delete Prompt List File",
+            message: `Permanently delete "${targetFile}"?`,
+            confirmLabel: "Delete",
+            cancelLabel: "Cancel",
+            danger: true,
+        });
+        if (!ok) return;
+        try {
+            const resp = await api.fetchApi("/jvx_prompt_list/delete", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ file: targetFile }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || !data?.ok) {
+                flashFileBtn(fileDeleteBtn, "Error", "🗑 Del", 1100);
+                return;
+            }
+            state.fileName = "";
+            saveHubState(node, state);
+            await refreshPromptFileList("", 0);
+            flashFileBtn(fileDeleteBtn, "Deleted!", "🗑 Del");
+        } catch (err) {
+            console.warn(`[${EXT_NAME}] Delete failed:`, err);
+            flashFileBtn(fileDeleteBtn, "Error", "🗑 Del", 1100);
+        }
     });
 
     node.__jvxApplyResults = (results) => {
@@ -1513,15 +2167,56 @@ function attachPromptListHubUI(node) {
         return res;
     };
 
+    const ioCtrl = installCollapsibleIoSlots(node, {
+        buttonEl: toggleSlotsBtn,
+        getRoot: () => root,
+        getCollapsed: () => Boolean(state.slotsCollapsed),
+        setCollapsed: (v) => {
+            state.slotsCollapsed = Boolean(v);
+        },
+        defaultW: 540,
+        slotPattern: /^(prompts|results|use_llm)$/i,
+        onAfterChange: () => {
+            applyTopBarTheme();
+            saveHubState(node, state);
+        },
+    });
+
+    const prevOnConnectionsChange = node.onConnectionsChange;
+    node.onConnectionsChange = function () {
+        const res = prevOnConnectionsChange?.apply(this, arguments);
+        ioCtrl.updateButtonLabel();
+        ioCtrl.refreshCanvasIfCollapsed();
+        return res;
+    };
+
+    const prevOnResize = node.onResize;
+    node.onResize = function () {
+        const res = prevOnResize?.apply(this, arguments);
+        ioCtrl.refreshCanvasIfCollapsed();
+        return res;
+    };
+
+    const prevOnSerialize = node.onSerialize;
+    node.onSerialize = function () {
+        saveHubState(this, state);
+        return prevOnSerialize?.apply(this, arguments);
+    };
+
     const prevConfigure = node.onConfigure;
     node.onConfigure = function () {
         const res = prevConfigure?.apply(this, arguments);
         const reloaded = loadHubState(this);
         state.count = reloaded.count;
         state.channel = reloaded.channel;
-        state.theme = reloaded.theme;
         state.layout = reloaded.layout;
+        state.useLlm = reloaded.useLlm;
         state.showResults = reloaded.showResults;
+        state.slotsCollapsed = reloaded.slotsCollapsed;
+        state.showFileBar = reloaded.showFileBar;
+        state.fileName = reloaded.fileName;
+        state.fileTitle = reloaded.fileTitle;
+        titleInput.value = state.fileTitle;
         state.fitWindow = reloaded.fitWindow;
         state.boxScale = reloaded.boxScale;
         baselineListH = 0;
@@ -1529,15 +2224,24 @@ function attachPromptListHubUI(node) {
         state.items = reloaded.items;
         countInput.value = String(state.count);
         chanInput.value = state.channel;
-        themeSelect.value = state.theme;
+        ensureHubOutputs(this);
         saveHubState(this, state);
         renderList();
+        ioCtrl.applyCollapse(true);
+        if (state.showFileBar) {
+            refreshPromptFileList(state.fileName || null);
+        }
         setTimeout(() => refreshAllReturnNodes(false), 60);
         return res;
     };
 
+    ensureHubOutputs(node);
     saveHubState(node, state);
     renderList();
+    ioCtrl.applyCollapse(false);
+    if (state.showFileBar) {
+        refreshPromptFileList(state.fileName || null);
+    }
     setTimeout(() => refreshAllReturnNodes(false), 60);
 }
 
