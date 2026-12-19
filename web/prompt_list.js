@@ -515,15 +515,16 @@ function createResizeHandle(theme, onResizeDelta) {
 // In-App Modal Helpers
 // =========================================================================
 
-function showPromptListConfirmModal({ title, message, confirmLabel = "Confirm", cancelLabel = "Cancel", danger = false }) {
+function showPromptListConfirmModal({ title, message, confirmLabel = "Confirm", cancelLabel = "Cancel", danger = false, dialogType = null }) {
     try {
         const dlg = app?.extensionManager?.dialog;
         if (dlg && typeof dlg.confirm === "function") {
+            const resolvedType = dialogType || (danger ? "delete" : "default");
             return Promise.resolve(
                 dlg.confirm({
                     title: title || "Confirm",
                     message: message || "",
-                    type: danger ? "delete" : "default",
+                    type: resolvedType,
                 })
             ).then((res) => Boolean(res));
         }
@@ -2040,6 +2041,7 @@ Overwrite it with the current prompt set?`,
                     confirmLabel: "Overwrite",
                     cancelLabel: "Cancel",
                     danger: true,
+                    dialogType: "overwrite",
                 });
                 if (!okOverwrite) return;
                 resp = await api.fetchApi("/jvx_prompt_list/save", {
