@@ -1025,10 +1025,11 @@ function attachPromptListHubUI(node) {
         cursor: pointer;
     `;
 
-    const clearResBtn = document.createElement("button");
-    clearResBtn.type = "button";
-    clearResBtn.textContent = "Clear Results";
-    clearResBtn.style.cssText = `
+    const clearAllBtn = document.createElement("button");
+    clearAllBtn.type = "button";
+    clearAllBtn.textContent = "Clear All";
+    clearAllBtn.title = "Clear all prompts and LLM results (slot labels are preserved)";
+    clearAllBtn.style.cssText = `
         margin-left: auto;
         padding: 3px 7px;
         border-radius: 4px;
@@ -1038,6 +1039,7 @@ function attachPromptListHubUI(node) {
         font-size: 10px;
         cursor: pointer;
     `;
+    clearAllBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
 
     topBar.append(
         toggleSlotsBtn,
@@ -1050,7 +1052,7 @@ function attachPromptListHubUI(node) {
         useLlmBtn,
         toggleResBtn,
         fileToggleBtn,
-        clearResBtn
+        clearAllBtn
     );
 
     // Collapsible Tab-Separated (.txt / .tsv) Prompt File I/O Bar
@@ -1782,11 +1784,26 @@ function attachPromptListHubUI(node) {
         renderList();
     });
 
-    clearResBtn.addEventListener("click", (e) => {
+    clearAllBtn.addEventListener("click", async (e) => {
         e.stopPropagation();
-        for (const it of state.items) it.result = "";
+        const hasAnyText = state.items.some((it) => (it?.prompt || "") !== "" || (it?.result || "") !== "");
+        if (!hasAnyText) return;
+        const ok = await showPromptListConfirmModal({
+            title: "Clear All Prompts & Results?",
+            message: "Clear all prompt inputs and LLM results across all slots?\n(Slot labels and count will be preserved.)",
+            confirmLabel: "Clear All",
+            cancelLabel: "Cancel",
+            danger: true,
+            dialogType: "default",
+        });
+        if (!ok) return;
+        for (const it of state.items) {
+            it.prompt = "";
+            it.result = "";
+        }
         saveHubState(node, state);
         renderList();
+        node.setDirtyCanvas?.(true, true);
     });
 
     // =========================================================================
