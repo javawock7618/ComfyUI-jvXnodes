@@ -4989,6 +4989,896 @@ class VideoStudioNode:
         return (canvas.contiguous(), audio_out, float(target_fps))
 
 
+
+# =============================================================================
+# jvX-Video Studio Streaming Direct MP4 Export (Constant Low-RAM Chunk Pipeline)
+# =============================================================================
+
+_STUDIO_EXPORT_JOBS: dict[str, dict] = {}
+_STUDIO_EXPORT_ORDER: list[str] = []
+_STUDIO_EXPORT_LOCK = _threading.Lock()
+_STUDIO_WORKING_ENCODER_CACHE: dict[tuple[str, str], tuple[str, bool]] = {}
+
+
+class _StreamingVideoClipReader:
+    """Lazy, sequential chunk-by-chunk video frame reader for low-RAM timeline export."""
+
+    def __init__(self, src_path: str, trim_s: float, trim_e: float, clip_frames: int):
+        self.src_path = src_path
+        self.trim_s = max(0.0, min(0.995, float(trim_s)))
+        self.trim_e = max(self.trim_s + 0.005, min(1.0, float(trim_e)))
+        self.clip_frames = max(1, int(clip_frames))
+        self.cap = None
+        self.native_fps = 24.0
+        self.total_frames = 0
+        self.f_start = 0
+        self.f_end = 1
+        self.span_frames = 1
+        self.next_read_pos = 0
+        self.last_decoded_idx = -1
+        self.last_rgb = None
+        self._opened = False
+
+    def _open(self) -> bool:
+        if self._opened:
+            return self.cap is not None
+        self._opened = True
+        if not HAS_CV2 or cv2 is None or not self.src_path or not os.path.isfile(self.src_path):
+            return False
+        cap = cv2.VideoCapture(self.src_path)
+        if not cap.isOpened():
+            try:
+                cap.release()
+            except Exception:
+                pass
+            return False
+        self.cap = cap
+        native_fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+        if native_fps <= 0.0:
+            native_fps = 24.0
+        self.native_fps = native_fps
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        self.total_frames = total_frames
+        full_duration = (total_frames / native_fps) if total_frames > 0 else 0.0
+        start_sec = self.trim_s * full_duration
+        end_sec = self.trim_e * full_duration if full_duration > 0 else start_sec
+        f_start = int(round(start_sec * native_fps))
+        f_end = max(f_start + 1, int(round(end_sec * native_fps)))
+        if total_frames > 0:
+            f_start = max(0, min(total_frames - 1, f_start))
+            f_end = max(f_start + 1, min(total_frames, f_end))
+        self.f_start = f_start
+        self.f_end = f_end
+        self.span_frames = max(1, f_end - f_start)
+        if f_start > 0:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, f_start)
+        self.next_read_pos = f_start
+        return True
+
+    def read_slice(self, local_start: int, local_end: int) -> torch.Tensor | None:
+        if local_end <= local_start:
+            return None
+        if not self._open() or self.cap is None:
+            return None
+        cap = self.cap
+        collected = []
+        denom = max(1, self.clip_frames)
+        for idx in range(local_start, local_end):
+            target_idx = min(
+                self.f_end - 1,
+                self.f_start + int(round((idx / denom) * self.span_frames)),
+            )
+            if target_idx == self.last_decoded_idx and self.last_rgb is not None:
+                collected.append(self.last_rgb)
+                continue
+            skip = target_idx - self.next_read_pos
+            if skip < 0 or skip > 16:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, target_idx)
+                self.next_read_pos = target_idx
+            elif skip > 0:
+                for _ in range(skip):
+                    if not cap.grab():
+                        break
+                    self.next_read_pos += 1
+            ok, bgr = cap.read()
+            self.next_read_pos += 1
+            if not ok or bgr is None:
+                if self.last_rgb is not None:
+                    collected.append(self.last_rgb)
+                continue
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
+            self.last_decoded_idx = target_idx
+            self.last_rgb = rgb
+            collected.append(rgb)
+        if not collected:
+            return None
+        return torch.from_numpy(np.stack(collected, axis=0))
+
+    def close(self) -> None:
+        if self.cap is not None:
+            try:
+                self.cap.release()
+            except Exception:
+                pass
+            self.cap = None
+        self.last_rgb = None
+        self._opened = False
+
+
+def _probe_ffmpeg_encoder_works(ffmpeg_exe: str, encoder: str, enc_args: list[str]) -> bool:
+    import subprocess
+
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-hide_banner",
+        "-loglevel", "error",
+        "-f", "lavfi",
+        "-i", "color=c=black:s=64x64:r=24:d=0.05",
+        "-frames:v", "1",
+        *enc_args,
+        "-f", "null",
+        "-",
+    ]
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _cpu_encoder_ffmpeg_args(encoder: str) -> list[str]:
+    if encoder == "libx264":
+        return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p"]
+    if encoder == "libx265":
+        return ["-c:v", "libx265", "-preset", "fast", "-crf", "22", "-tag:v", "hvc1", "-pix_fmt", "yuv420p"]
+    if encoder == "libopenh264":
+        return ["-c:v", "libopenh264", "-pix_fmt", "yuv420p"]
+    return ["-c:v", encoder, "-q:v", "4", "-pix_fmt", "yuv420p"]
+
+
+def _select_studio_ffmpeg_encoder(ffmpeg_exe: str, codec_family: str) -> tuple[str, list[str]]:
+    fam = _normalize_saver_codec_family(codec_family)
+    if fam not in ("h264", "hevc"):
+        fam = "h264"
+    cache_key = (ffmpeg_exe, fam)
+    cached = _STUDIO_WORKING_ENCODER_CACHE.get(cache_key)
+    if cached is not None:
+        enc_name, is_gpu = cached
+        args = _gpu_encoder_ffmpeg_args(enc_name) if is_gpu else _cpu_encoder_ffmpeg_args(enc_name)
+        if fam == "hevc" and "-tag:v" not in args:
+            args = [*args, "-tag:v", "hvc1"]
+        return enc_name, args
+
+    available = _get_ffmpeg_encoders(ffmpeg_exe)
+    for enc in _get_gpu_encoder_candidates(fam):
+        if enc not in available:
+            continue
+        args = _gpu_encoder_ffmpeg_args(enc)
+        if fam == "hevc" and "-tag:v" not in args:
+            args = [*args, "-tag:v", "hvc1"]
+        if _probe_ffmpeg_encoder_works(ffmpeg_exe, enc, args):
+            _STUDIO_WORKING_ENCODER_CACHE[cache_key] = (enc, True)
+            return enc, args
+
+    cpu_candidates = ["libx265", "libx264", "libopenh264", "mpeg4"] if fam == "hevc" else ["libx264", "libopenh264", "mpeg4"]
+    for enc in cpu_candidates:
+        if enc not in available:
+            continue
+        args = _cpu_encoder_ffmpeg_args(enc)
+        if _probe_ffmpeg_encoder_works(ffmpeg_exe, enc, args):
+            _STUDIO_WORKING_ENCODER_CACHE[cache_key] = (enc, False)
+            return enc, args
+
+    return "libx264", _cpu_encoder_ffmpeg_args("libx264")
+
+
+def _update_studio_job(job_id: str, **fields) -> None:
+    with _STUDIO_EXPORT_LOCK:
+        job = _STUDIO_EXPORT_JOBS.get(job_id)
+        if job is not None:
+            job.update(fields)
+
+
+def _prune_studio_jobs() -> None:
+    with _STUDIO_EXPORT_LOCK:
+        while len(_STUDIO_EXPORT_ORDER) > 12:
+            old_id = _STUDIO_EXPORT_ORDER[0]
+            old_job = _STUDIO_EXPORT_JOBS.get(old_id)
+            if old_job and old_job.get("status") == "running":
+                break
+            _STUDIO_EXPORT_ORDER.pop(0)
+            _STUDIO_EXPORT_JOBS.pop(old_id, None)
+
+
+def _run_studio_stream_export(
+    job_id: str,
+    width: int,
+    height: int,
+    method: str,
+    resample: str,
+    multiple: int,
+    fps: float,
+    state: dict,
+    filename_prefix: str = "video/jvx_studio",
+    codec: str = "h264",
+) -> None:
+    import subprocess
+    import time as _time
+
+    t0 = _time.perf_counter()
+    with _STUDIO_EXPORT_LOCK:
+        job = _STUDIO_EXPORT_JOBS.get(job_id)
+        cancel_ev = job["cancel_event"] if job else _threading.Event()
+
+    tmp_wav = None
+    full_path = None
+    proc = None
+    av_container = None
+    readers: list[_StreamingVideoClipReader] = []
+    export_succeeded = False
+
+    def _is_cancelled() -> bool:
+        return cancel_ev.is_set()
+
+    try:
+        _update_studio_job(job_id, phase="preparing", elapsed=0.0)
+        target_fps = max(1.0, min(120.0, float(fps or 24.0)))
+        target_sr = 44100
+        mult = max(1, int(multiple or 32))
+
+        raw_tracks = state.get("videoTracks") if isinstance(state, dict) else []
+        if not isinstance(raw_tracks, list) or len(raw_tracks) == 0:
+            raw_tracks = [{"id": "v1", "name": "V1", "visible": True, "muted": False}]
+
+        raw_clips = state.get("clips") if isinstance(state, dict) else []
+        if not isinstance(raw_clips, list):
+            raw_clips = []
+
+        orig_audio_enabled = bool(state.get("origAudioEnabled", True)) if isinstance(state, dict) else True
+        orig_audio_gain = max(0.0, min(3.0, float(state.get("origAudioGain", 1.0)))) if isinstance(state, dict) else 1.0
+
+        raw_layers = state.get("audioLayers") if isinstance(state, dict) else []
+        if not isinstance(raw_layers, list):
+            raw_layers = []
+
+        _IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
+
+        # 1. Probe metadata only for video clips (no full-video decoding into RAM)
+        prepared_clips = []
+        target_w = int(width or 0)
+        target_h = int(height or 0)
+
+        for order_idx, clip in enumerate(raw_clips):
+            if _is_cancelled():
+                _update_studio_job(job_id, status="cancelled", phase="cancelled", elapsed=round(_time.perf_counter() - t0, 2))
+                return
+            if not isinstance(clip, dict) or bool(clip.get("bypass", False)):
+                continue
+
+            track_idx = max(0, int(clip.get("trackIndex", 0) or 0))
+            track_cfg = raw_tracks[track_idx] if track_idx < len(raw_tracks) and isinstance(raw_tracks[track_idx], dict) else {}
+            if not bool(track_cfg.get("visible", True)):
+                continue
+            track_muted = bool(track_cfg.get("muted", False))
+
+            media_type = str(clip.get("mediaType") or "").strip().lower()
+            src_path = ""
+            if media_type != "text":
+                raw_path = str(clip.get("videoPath") or clip.get("videoName") or "").strip()
+                src_path = _resolve_video_source_path(raw_path)
+                if not src_path:
+                    continue
+                if media_type not in ("video", "image"):
+                    media_type = "image" if src_path.lower().endswith(_IMG_EXTS) else "video"
+
+            start_sec = max(0.0, float(clip.get("startSec", 0.0) or 0.0))
+            opacity = max(0.0, min(1.0, float(clip.get("opacity", 1.0))))
+            scale = max(0.05, min(4.0, float(clip.get("scale", 1.0))))
+            pos_x = max(-2.0, min(2.0, float(clip.get("posX", 0.0))))
+            pos_y = max(-2.0, min(2.0, float(clip.get("posY", 0.0))))
+            blend_mode = str(clip.get("blendMode") or "normal").strip().lower()
+            if blend_mode not in _STUDIO_BLEND_MODES:
+                blend_mode = "normal"
+
+            static_frame = None
+            ts = 0.0
+            te = 1.0
+            if media_type == "text":
+                txt_rgba = _render_text_rgba_tensor(
+                    text=str(clip.get("text") or ""),
+                    font_path=str(clip.get("fontPath") or ""),
+                    font_size=float(clip.get("fontSize", 64.0) or 64.0),
+                    text_color=str(clip.get("textColor") or "#ffffff"),
+                    stroke_color=str(clip.get("strokeColor") or "#000000"),
+                    stroke_width=float(clip.get("strokeWidth", 3.0) or 0.0),
+                    text_align=str(clip.get("textAlign") or "center"),
+                    bg_color=str(clip.get("bgColor") or "#000000"),
+                    bg_opacity=float(clip.get("bgOpacity", 0.0) or 0.0),
+                )
+                if txt_rgba is None or txt_rgba.numel() == 0:
+                    continue
+                clip_dur = max(1.0 / target_fps, float(clip.get("displayDuration", 3.0) or 3.0))
+                static_frame = txt_rgba
+                full_dur = clip_dur
+            elif media_type == "image":
+                img_rgba = _load_image_rgba_tensor(src_path)
+                if img_rgba is None or img_rgba.numel() == 0:
+                    continue
+                clip_dur = max(1.0 / target_fps, float(clip.get("displayDuration", 3.0) or 3.0))
+                static_frame = img_rgba
+                full_dur = clip_dur
+                _, ch_h, ch_w, _ = img_rgba.shape
+            else:
+                ts = max(0.0, min(0.995, float(clip.get("trimStart", 0.0))))
+                te = max(ts + 0.005, min(1.0, float(clip.get("trimEnd", 1.0))))
+                probed = _probe_video_clip_meta(src_path, ts, te, target_fps)
+                if probed is None:
+                    continue
+                ch_w, ch_h, clip_dur, full_dur = probed
+
+            if media_type != "text":
+                if target_w <= 0 and target_h <= 0:
+                    target_w = _snap_to_multiple(ch_w, mult)
+                    target_h = _snap_to_multiple(ch_h, mult)
+                elif target_w > 0 and target_h <= 0:
+                    target_w = _snap_to_multiple(target_w, mult)
+                    target_h = _snap_to_multiple(max(1, int(round(ch_h * (target_w / max(1, ch_w))))), mult)
+                elif target_h > 0 and target_w <= 0:
+                    target_h = _snap_to_multiple(target_h, mult)
+                    target_w = _snap_to_multiple(max(1, int(round(ch_w * (target_h / max(1, ch_h))))), mult)
+                else:
+                    target_w = _snap_to_multiple(target_w, mult)
+                    target_h = _snap_to_multiple(target_h, mult)
+
+            prepared_clips.append({
+                "order_idx": order_idx,
+                "track_idx": track_idx,
+                "media_type": media_type,
+                "src_path": src_path,
+                "static_frame": static_frame,
+                "start_sec": start_sec,
+                "clip_dur": clip_dur,
+                "full_dur": full_dur,
+                "trim_s": ts,
+                "trim_e": te,
+                "opacity": opacity,
+                "scale": scale,
+                "pos_x": pos_x,
+                "pos_y": pos_y,
+                "blend_mode": blend_mode,
+                "color": clip.get("color") if isinstance(clip.get("color"), dict) else None,
+                "audio_muted": bool(clip.get("audioMuted", False)) or track_muted,
+                "audio_gain": max(0.0, min(3.0, float(clip.get("audioGain", 1.0)))),
+            })
+
+        if not prepared_clips:
+            _update_studio_job(job_id, status="error", phase="error", error="No active clips on timeline", elapsed=round(_time.perf_counter() - t0, 2))
+            return
+
+        if target_w <= 0 and target_h <= 0:
+            target_w = _snap_to_multiple(1280, mult)
+            target_h = _snap_to_multiple(720, mult)
+        elif target_w > 0 and target_h <= 0:
+            target_w = _snap_to_multiple(target_w, mult)
+            target_h = _snap_to_multiple(max(1, int(round(target_w * 9.0 / 16.0))), mult)
+        elif target_h > 0 and target_w <= 0:
+            target_h = _snap_to_multiple(target_h, mult)
+            target_w = _snap_to_multiple(max(1, int(round(target_h * 16.0 / 9.0))), mult)
+        else:
+            target_w = _snap_to_multiple(target_w, mult)
+            target_h = _snap_to_multiple(target_h, mult)
+
+        ew = target_w - (target_w % 2) if target_w > 2 else max(2, target_w)
+        eh = target_h - (target_h % 2) if target_h > 2 else max(2, target_h)
+
+        total_video_sec = max(c["start_sec"] + c["clip_dur"] for c in prepared_clips)
+        total_frames = max(1, int(round(total_video_sec * target_fps)))
+        prepared_clips.sort(key=lambda c: (c["track_idx"], c["start_sec"], c["order_idx"]))
+
+        for c in prepared_clips:
+            dst_start = max(0, int(round(c["start_sec"] * target_fps)))
+            dst_end = min(
+                total_frames,
+                max(dst_start + 1, int(round((c["start_sec"] + c["clip_dur"]) * target_fps))),
+            )
+            c["dst_start"] = dst_start
+            c["dst_end"] = dst_end
+            c["reader"] = None
+            if c["media_type"] == "image" and c["static_frame"] is not None:
+                sc = max(0.05, min(4.0, float(c["scale"])))
+                fit_w = max(1, int(round(ew * sc)))
+                fit_h = max(1, int(round(eh * sc)))
+                fitted = _apply_media_size_method_rgba(c["static_frame"], fit_w, fit_h, method, resample)
+                if c.get("color"):
+                    fitted, _ = _apply_video_color_adjust(fitted, c["color"])
+                c["static_frame"] = fitted
+                c["comp_scale"] = 1.0
+            elif c["media_type"] == "text":
+                c["comp_scale"] = c["scale"]
+            else:
+                reader = _StreamingVideoClipReader(c["src_path"], c["trim_s"], c["trim_e"], max(1, dst_end - dst_start))
+                c["reader"] = reader
+                readers.append(reader)
+                c["comp_scale"] = 1.0
+
+        _update_studio_job(
+            job_id,
+            total_frames=int(total_frames),
+            width=int(ew),
+            height=int(eh),
+            fps=float(target_fps),
+            phase="mixing_audio",
+            elapsed=round(_time.perf_counter() - t0, 2),
+        )
+
+        # 2. Mix audio tracks and write to temporary WAV, then release audio RAM immediately
+        total_samples = max(1, int(round((float(total_frames) / float(target_fps)) * target_sr)))
+        mix_buffer = torch.zeros((2, total_samples), dtype=torch.float32)
+
+        if orig_audio_enabled and orig_audio_gain > 0.0:
+            for c in prepared_clips:
+                if _is_cancelled():
+                    del mix_buffer
+                    _update_studio_job(job_id, status="cancelled", phase="cancelled", elapsed=round(_time.perf_counter() - t0, 2))
+                    return
+                if c["media_type"] != "video" or c["audio_muted"] or c["audio_gain"] <= 0.0:
+                    continue
+                s_sec = c["trim_s"] * c["full_dur"]
+                e_sec = max(s_sec + 0.01, c["trim_e"] * c["full_dur"])
+                aud_dict = _extract_audio_av(c["src_path"], s_sec, e_sec)
+                wf_stereo = _resample_and_stereo_audio(
+                    aud_dict.get("waveform"),
+                    int(aud_dict.get("sample_rate") or target_sr),
+                    target_sr,
+                )
+                if wf_stereo.shape[1] <= 0:
+                    continue
+                dst_sample = max(0, int(round(c["start_sec"] * target_sr)))
+                if dst_sample >= total_samples:
+                    continue
+                clip_samples = max(1, int(round(c["clip_dur"] * target_sr)))
+                max_len = min(wf_stereo.shape[1], clip_samples, total_samples - dst_sample)
+                if max_len > 0:
+                    gain = float(c["audio_gain"]) * float(orig_audio_gain)
+                    mix_buffer[:, dst_sample : dst_sample + max_len] += wf_stereo[:, :max_len] * gain
+
+        for layer in raw_layers:
+            if _is_cancelled():
+                del mix_buffer
+                _update_studio_job(job_id, status="cancelled", phase="cancelled", elapsed=round(_time.perf_counter() - t0, 2))
+                return
+            if not isinstance(layer, dict) or not bool(layer.get("enabled", True)):
+                continue
+            gain = max(0.0, min(3.0, float(layer.get("gain", 1.0))))
+            if gain <= 0.0:
+                continue
+            a_path = _resolve_audio_source_path(layer.get("audioPath") or layer.get("audioName") or "")
+            if not a_path:
+                continue
+            wf_raw, src_sr = _load_audio_waveform(a_path)
+            wf_stereo = _resample_and_stereo_audio(wf_raw, src_sr, target_sr)
+            if wf_stereo.shape[1] <= 1:
+                continue
+            a_ts = max(0.0, min(0.995, float(layer.get("trimStart", 0.0))))
+            a_te = max(a_ts + 0.005, min(1.0, float(layer.get("trimEnd", 1.0))))
+            s_idx = max(0, min(wf_stereo.shape[1] - 1, int(round(a_ts * wf_stereo.shape[1]))))
+            e_idx = max(s_idx + 1, min(wf_stereo.shape[1], int(round(a_te * wf_stereo.shape[1]))))
+            seg = wf_stereo[:, s_idx:e_idx]
+            if seg.shape[1] <= 0:
+                continue
+            offset_sec = max(0.0, float(layer.get("offsetSec", 0.0)))
+            offset_samples = int(round(offset_sec * target_sr))
+            if offset_samples >= total_samples:
+                continue
+            avail = total_samples - offset_samples
+            if bool(layer.get("loop", False)) and seg.shape[1] < avail:
+                reps = math.ceil(avail / max(1, seg.shape[1]))
+                seg = seg.repeat(1, reps)[:, :avail]
+            use_len = min(seg.shape[1], avail)
+            if use_len > 0:
+                mix_buffer[:, offset_samples : offset_samples + use_len] += seg[:, :use_len] * gain
+
+        mix_buffer.nan_to_num_(nan=0.0, posinf=1.0, neginf=-1.0).clamp_(-1.0, 1.0)
+        has_audio = bool(torch.max(torch.abs(mix_buffer)).item() > 1e-6)
+
+        output_dir = folder_paths.get_output_directory()
+        full_output_folder, filename_stem, counter, subfolder, _ = folder_paths.get_save_image_path(
+            (filename_prefix or "video/jvx_studio").strip() or "video/jvx_studio",
+            output_dir,
+            int(ew),
+            int(eh),
+        )
+        os.makedirs(full_output_folder, exist_ok=True)
+        out_filename = f"{filename_stem}_{counter:05}_.mp4"
+        full_path = os.path.join(full_output_folder, out_filename)
+
+        if has_audio:
+            temp_dir = folder_paths.get_temp_directory()
+            os.makedirs(temp_dir, exist_ok=True)
+            tmp_wav = os.path.join(temp_dir, f"jvx_studio_export_{job_id}.wav")
+            wav_bytes = _build_wav_bytes(mix_buffer.numpy(), target_sr)
+            with open(tmp_wav, "wb") as wf:
+                wf.write(wav_bytes)
+            del wav_bytes
+        del mix_buffer
+
+        # 3. Start streaming FFmpeg (GPU-preferred, CPU fallback) or PyAV encoder
+        ffmpeg_exe = _find_ffmpeg_executable()
+        codec_family = _normalize_saver_codec_family(codec)
+        if codec_family not in ("h264", "hevc"):
+            codec_family = "h264"
+
+        stderr_chunks: list[bytes] = []
+        t_err = None
+        encoder_label = ""
+        av_vstream = None
+
+        if ffmpeg_exe:
+            enc_name, enc_args = _select_studio_ffmpeg_encoder(ffmpeg_exe, codec_family)
+            encoder_label = f"{enc_name} / ffmpeg"
+            cmd = [
+                ffmpeg_exe,
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-f", "rawvideo",
+                "-vcodec", "rawvideo",
+                "-s", f"{ew}x{eh}",
+                "-pix_fmt", "rgb24",
+                "-r", f"{float(target_fps):.6f}",
+                "-i", "-",
+            ]
+            if tmp_wav is not None:
+                cmd.extend(["-i", tmp_wav])
+            cmd.extend(enc_args)
+            cmd.extend(["-movflags", "+faststart"])
+            if tmp_wav is not None:
+                cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+            cmd.append(full_path)
+
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            with _STUDIO_EXPORT_LOCK:
+                if job_id in _STUDIO_EXPORT_JOBS:
+                    _STUDIO_EXPORT_JOBS[job_id]["proc"] = proc
+
+            def _drain_err(pipe):
+                try:
+                    data = pipe.read()
+                    if data:
+                        stderr_chunks.append(data)
+                except Exception:
+                    pass
+
+            t_err = _threading.Thread(target=_drain_err, args=(proc.stderr,), daemon=True)
+            t_err.start()
+        elif HAS_AV and av is not None:
+            from fractions import Fraction
+
+            av_container = av.open(full_path, mode="w", format="mp4", options={"movflags": "faststart"})
+            rate_frac = Fraction(float(target_fps)).limit_denominator(10000)
+            av_vstream = av_container.add_stream("libx264", rate=rate_frac)
+            av_vstream.width = int(ew)
+            av_vstream.height = int(eh)
+            av_vstream.pix_fmt = "yuv420p"
+            av_vstream.options = {"crf": "19", "preset": "veryfast"}
+            encoder_label = "libx264 / PyAV"
+        else:
+            raise RuntimeError("Neither ffmpeg nor PyAV is available for streaming MP4 export.")
+
+        _update_studio_job(
+            job_id,
+            phase="encoding",
+            encoder=encoder_label,
+            filename=out_filename,
+            subfolder=subfolder,
+            elapsed=round(_time.perf_counter() - t0, 2),
+        )
+
+        # 4. Stream-composite timeline in memory-bounded chunks (~256 MB canvas cap)
+        frame_bytes = max(1, ew * eh * 3 * 4)
+        chunk_frames = max(4, min(32, (256 * 1024 * 1024) // frame_bytes))
+
+        for chunk_start in range(0, total_frames, chunk_frames):
+            if _is_cancelled():
+                _update_studio_job(job_id, status="cancelled", phase="cancelled", elapsed=round(_time.perf_counter() - t0, 2))
+                return
+
+            chunk_end = min(total_frames, chunk_start + chunk_frames)
+            chunk_len = chunk_end - chunk_start
+            canvas_chunk = torch.zeros((chunk_len, eh, ew, 3), dtype=torch.float32)
+
+            for c in prepared_clips:
+                ds = c["dst_start"]
+                de = c["dst_end"]
+                if de <= chunk_start:
+                    if c["reader"] is not None:
+                        c["reader"].close()
+                        c["reader"] = None
+                    continue
+                if ds >= chunk_end:
+                    continue
+
+                ov_start = max(chunk_start, ds)
+                ov_end = min(chunk_end, de)
+                if ov_end <= ov_start:
+                    continue
+
+                dst_s_local = ov_start - chunk_start
+                dst_e_local = ov_end - chunk_start
+
+                if c["media_type"] in ("image", "text"):
+                    fitted = c["static_frame"]
+                    if fitted is None or fitted.numel() == 0:
+                        continue
+                    _composite_clip_onto_canvas(
+                        canvas_chunk,
+                        fitted,
+                        dst_s_local,
+                        dst_e_local,
+                        opacity=c["opacity"],
+                        scale=c["comp_scale"],
+                        pos_x=c["pos_x"],
+                        pos_y=c["pos_y"],
+                        resample=resample,
+                        blend_mode=c["blend_mode"],
+                    )
+                else:
+                    reader = c["reader"]
+                    if reader is None:
+                        continue
+                    frames_src = reader.read_slice(ov_start - ds, ov_end - ds)
+                    if frames_src is None or frames_src.numel() == 0:
+                        continue
+                    sc = max(0.05, min(4.0, float(c["scale"])))
+                    fit_w = max(1, int(round(ew * sc)))
+                    fit_h = max(1, int(round(eh * sc)))
+                    fitted = _apply_media_size_method_rgba(frames_src, fit_w, fit_h, method, resample)
+                    if c.get("color"):
+                        fitted, _ = _apply_video_color_adjust(fitted, c["color"])
+                    _composite_clip_onto_canvas(
+                        canvas_chunk,
+                        fitted,
+                        dst_s_local,
+                        dst_e_local,
+                        opacity=c["opacity"],
+                        scale=1.0,
+                        pos_x=c["pos_x"],
+                        pos_y=c["pos_y"],
+                        resample=resample,
+                        blend_mode=c["blend_mode"],
+                    )
+                    del fitted, frames_src
+
+                if ov_end >= de and c["reader"] is not None:
+                    c["reader"].close()
+                    c["reader"] = None
+
+            canvas_chunk.nan_to_num_(nan=0.0, posinf=1.0, neginf=0.0).clamp_(0.0, 1.0)
+            chunk_u8 = (canvas_chunk * 255.0).round().to(torch.uint8).cpu().numpy()
+            del canvas_chunk
+
+            if proc is not None:
+                assert proc.stdin is not None
+                proc.stdin.write(np.ascontiguousarray(chunk_u8).tobytes())
+            elif av_container is not None and av_vstream is not None:
+                for j in range(chunk_u8.shape[0]):
+                    vf = av.VideoFrame.from_ndarray(np.ascontiguousarray(chunk_u8[j]), format="rgb24")
+                    for pkt in av_vstream.encode(vf):
+                        av_container.mux(pkt)
+            del chunk_u8
+
+            _update_studio_job(
+                job_id,
+                done_frames=int(chunk_end),
+                progress=round(float(chunk_end) / float(total_frames), 4),
+                elapsed=round(_time.perf_counter() - t0, 2),
+            )
+
+        # 5. Finalize container
+        _update_studio_job(job_id, phase="finalizing", elapsed=round(_time.perf_counter() - t0, 2))
+        if proc is not None:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+            proc.wait(timeout=300)
+            if t_err is not None:
+                t_err.join(timeout=5)
+            if _is_cancelled():
+                _update_studio_job(job_id, status="cancelled", phase="cancelled", elapsed=round(_time.perf_counter() - t0, 2))
+                return
+            if proc.returncode != 0 or not os.path.isfile(full_path) or os.path.getsize(full_path) <= 0:
+                err_msg = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+                raise RuntimeError(err_msg or f"ffmpeg exited with code {proc.returncode}")
+        elif av_container is not None and av_vstream is not None:
+            for pkt in av_vstream.encode(None):
+                av_container.mux(pkt)
+            av_container.close()
+            av_container = None
+
+        export_succeeded = True
+        elapsed_final = round(_time.perf_counter() - t0, 2)
+        print(f"[jvX-Video Studio] Stream-exported {total_frames} frames ({ew}x{eh} @ {target_fps}fps) via {encoder_label} in {elapsed_final:.2f}s -> {out_filename}")
+        _update_studio_job(
+            job_id,
+            status="done",
+            phase="done",
+            done_frames=int(total_frames),
+            progress=1.0,
+            filename=out_filename,
+            subfolder=subfolder,
+            elapsed=elapsed_final,
+        )
+    except Exception as exc:
+        if _is_cancelled():
+            _update_studio_job(job_id, status="cancelled", phase="cancelled", elapsed=round(_time.perf_counter() - t0, 2))
+        else:
+            print(f"[jvX-Video Studio] Stream export error: {exc}")
+            _update_studio_job(job_id, status="error", phase="error", error=str(exc), elapsed=round(_time.perf_counter() - t0, 2))
+    finally:
+        for r in readers:
+            try:
+                r.close()
+            except Exception:
+                pass
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        if av_container is not None:
+            try:
+                av_container.close()
+            except Exception:
+                pass
+        if tmp_wav and os.path.isfile(tmp_wav):
+            try:
+                os.remove(tmp_wav)
+            except Exception:
+                pass
+        if not export_succeeded and full_path and os.path.isfile(full_path):
+            try:
+                os.remove(full_path)
+            except Exception:
+                pass
+        with _STUDIO_EXPORT_LOCK:
+            if job_id in _STUDIO_EXPORT_JOBS:
+                _STUDIO_EXPORT_JOBS[job_id]["proc"] = None
+
+
+def _register_video_studio_routes():
+    if not HAS_AIOHTTP or web is None or not HAS_SERVER or PromptServer is None:
+        return
+    server_inst = getattr(PromptServer, "instance", None)
+    if server_inst is None or not hasattr(server_inst, "routes"):
+        return
+    routes = server_inst.routes
+    if getattr(routes, "__jvx_video_studio_routes_registered", False):
+        return
+
+    @routes.post("/jvx_video_studio/export")
+    async def jvx_video_studio_export(request):
+        import uuid
+
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+
+        with _STUDIO_EXPORT_LOCK:
+            for existing in _STUDIO_EXPORT_JOBS.values():
+                if existing.get("status") == "running":
+                    return web.json_response(
+                        {"ok": False, "error": "Another Video Studio export is already running."},
+                        status=409,
+                    )
+
+        raw_state = payload.get("studio_state")
+        if isinstance(raw_state, str):
+            try:
+                state = json.loads(raw_state) if raw_state else {}
+            except Exception:
+                state = {}
+        elif isinstance(raw_state, dict):
+            state = raw_state
+        else:
+            state = {}
+
+        width = int(payload.get("width") or 0)
+        height = int(payload.get("height") or 0)
+        method = str(payload.get("method") or "crop")
+        resample = str(payload.get("resample") or "lanczos")
+        multiple = int(payload.get("multiple") or 32)
+        fps = float(payload.get("fps") or 24.0)
+        filename_prefix = str(payload.get("filename_prefix") or "video/jvx_studio").strip() or "video/jvx_studio"
+        codec = str(payload.get("codec") or "h264").strip().lower()
+
+        job_id = uuid.uuid4().hex[:12]
+        cancel_ev = _threading.Event()
+        with _STUDIO_EXPORT_LOCK:
+            _STUDIO_EXPORT_JOBS[job_id] = {
+                "job_id": job_id,
+                "status": "running",
+                "phase": "preparing",
+                "done_frames": 0,
+                "total_frames": 0,
+                "progress": 0.0,
+                "encoder": "",
+                "filename": "",
+                "subfolder": "",
+                "width": 0,
+                "height": 0,
+                "fps": fps,
+                "elapsed": 0.0,
+                "error": "",
+                "cancel_event": cancel_ev,
+                "proc": None,
+            }
+            _STUDIO_EXPORT_ORDER.append(job_id)
+        _prune_studio_jobs()
+
+        th = _threading.Thread(
+            target=_run_studio_stream_export,
+            args=(job_id, width, height, method, resample, multiple, fps, state, filename_prefix, codec),
+            daemon=True,
+        )
+        th.start()
+        return web.json_response({"ok": True, "job_id": job_id})
+
+    @routes.get("/jvx_video_studio/export_status")
+    async def jvx_video_studio_export_status(request):
+        job_id = request.query.get("job_id", "").strip()
+        with _STUDIO_EXPORT_LOCK:
+            job = _STUDIO_EXPORT_JOBS.get(job_id)
+            if job is None:
+                return web.json_response({"ok": False, "error": "Job not found"}, status=404)
+            snap = {
+                "ok": True,
+                "job_id": job["job_id"],
+                "status": job["status"],
+                "phase": job["phase"],
+                "done_frames": job["done_frames"],
+                "total_frames": job["total_frames"],
+                "progress": job["progress"],
+                "encoder": job["encoder"],
+                "filename": job["filename"],
+                "subfolder": job["subfolder"],
+                "width": job["width"],
+                "height": job["height"],
+                "fps": job["fps"],
+                "elapsed": job["elapsed"],
+                "error": job["error"],
+            }
+        return web.json_response(snap, headers={"Cache-Control": "no-store"})
+
+    @routes.post("/jvx_video_studio/export_cancel")
+    async def jvx_video_studio_export_cancel(request):
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        job_id = str(payload.get("job_id") or "").strip()
+        with _STUDIO_EXPORT_LOCK:
+            job = _STUDIO_EXPORT_JOBS.get(job_id)
+            if job is None:
+                return web.json_response({"ok": False, "error": "Job not found"}, status=404)
+            job["cancel_event"].set()
+            p = job.get("proc")
+        if p is not None and p.poll() is None:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        return web.json_response({"ok": True, "job_id": job_id})
+
+    routes.__jvx_video_studio_routes_registered = True
+
+
+_register_video_studio_routes()
+
+
 NODE_CLASS_MAPPINGS = {
     "jvX_MultiImageLoader": MultiImageLoaderNode,
     "jvX_VideoLoader": VideoLoaderNode,

@@ -513,6 +513,8 @@ function defaultState() {
         muted: false,
         origAudioEnabled: true,
         origAudioGain: 1.0,
+        exportPrefix: "video/jvx_studio",
+        exportCodec: "h264",
         videoTracks: [
             { id: "v1", name: "V1", visible: true, muted: false },
             { id: "v2", name: "V2", visible: true, muted: false },
@@ -556,6 +558,8 @@ function normalizeState(raw) {
         muted: Boolean(src.muted),
         origAudioEnabled: src.origAudioEnabled !== undefined ? Boolean(src.origAudioEnabled) : true,
         origAudioGain: clampNum(src.origAudioGain, 0.0, 3.0, 1.0),
+        exportPrefix: typeof src.exportPrefix === "string" && src.exportPrefix.trim() ? src.exportPrefix.trim() : "video/jvx_studio",
+        exportCodec: src.exportCodec === "hevc" ? "hevc" : "h264",
         videoTracks: rawTracks,
         clips,
         audioLayers,
@@ -571,6 +575,8 @@ function serializeForBackend(state) {
         muted: Boolean(state.muted),
         origAudioEnabled: Boolean(state.origAudioEnabled),
         origAudioGain: state.origAudioGain,
+        exportPrefix: typeof state.exportPrefix === "string" && state.exportPrefix.trim() ? state.exportPrefix.trim() : "video/jvx_studio",
+        exportCodec: state.exportCodec === "hevc" ? "hevc" : "h264",
         videoTracks: state.videoTracks.map((t, i) => ({
             id: t.id,
             name: t.name || `V${i + 1}`,
@@ -1857,12 +1863,18 @@ function attachVideoStudioUI(node) {
     hiddenProjectPicker.accept = ".jvxstudio.json,.json,application/json";
     hiddenProjectPicker.style.display = "none";
 
-    for (const b of [addMediaBtn, addTextBtn, addVTrackBtn, addAudioBtn, newProjBtn, saveProjBtn, loadProjBtn]) {
+    const exportMp4Btn = document.createElement("button");
+    exportMp4Btn.type = "button";
+    exportMp4Btn.textContent = "🎬 Export MP4 (Stream)";
+    exportMp4Btn.title = "Directly stream-export timeline to MP4 in low RAM (no IMAGE tensor expansion, ideal for long 720p/1080p videos)";
+    exportMp4Btn.style.cssText = flatBtnCss + "width:100%;height:22px;background:#102c26;border-color:#10b981;color:#6ee7b7;font-size:10px;";
+
+    for (const b of [addMediaBtn, addTextBtn, addVTrackBtn, addAudioBtn, newProjBtn, saveProjBtn, loadProjBtn, exportMp4Btn]) {
         b.addEventListener("pointerdown", (e) => e.stopPropagation());
         b.addEventListener("mousedown", (e) => e.stopPropagation());
     }
 
-    actionsSection.append(mediaBtnRow, layerBtnRow, projectBtnRow, hiddenMediaPicker, hiddenProjectPicker);
+    actionsSection.append(mediaBtnRow, layerBtnRow, projectBtnRow, exportMp4Btn, hiddenMediaPicker, hiddenProjectPicker);
 
     // --- Side Section 2: Output Settings (2-Column Grid) ---
     const settingsPanel = makeSideSection("Output");
@@ -2566,8 +2578,72 @@ function attachVideoStudioUI(node) {
     `;
     globalPlayhead.appendChild(playheadCap);
 
+    const exportStatusBar = document.createElement("div");
+    exportStatusBar.style.cssText = `
+        display: none;
+        flex-direction: column;
+        gap: 3px;
+        padding: 4px 6px;
+        background: #101925;
+        border-bottom: 1px solid #253449;
+        flex-shrink: 0;
+        box-sizing: border-box;
+    `;
+    const exportStatusRow = document.createElement("div");
+    exportStatusRow.style.cssText = "display:flex;align-items:center;gap:5px;min-width:0;";
+
+    const exportStatusText = document.createElement("span");
+    exportStatusText.style.cssText = `
+        flex: 1 1 0%;
+        min-width: 0;
+        font-size: 9.5px;
+        color: #cbd5e1;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    `;
+
+    const exportCancelBtn = document.createElement("button");
+    exportCancelBtn.type = "button";
+    exportCancelBtn.textContent = "✕ Cancel";
+    exportCancelBtn.style.cssText = tBtnCss + "height:18px;padding:0 6px;background:#3a1920;border-color:#ef4444;color:#fecdd3;font-size:9px;display:none;";
+
+    const exportOpenBtn = document.createElement("button");
+    exportOpenBtn.type = "button";
+    exportOpenBtn.textContent = "▶ Open";
+    exportOpenBtn.title = "Open exported MP4 in external player";
+    exportOpenBtn.style.cssText = tBtnCss + "height:18px;padding:0 6px;background:#102c26;border-color:#10b981;color:#6ee7b7;font-size:9px;display:none;";
+
+    const exportFolderBtn = document.createElement("button");
+    exportFolderBtn.type = "button";
+    exportFolderBtn.textContent = "📁 Folder";
+    exportFolderBtn.title = "Reveal exported MP4 in folder";
+    exportFolderBtn.style.cssText = tBtnCss + "height:18px;padding:0 6px;background:#192638;border-color:#38bdf8;color:#7dd3fc;font-size:9px;display:none;";
+
+    const exportDismissBtn = document.createElement("button");
+    exportDismissBtn.type = "button";
+    exportDismissBtn.textContent = "×";
+    exportDismissBtn.title = "Dismiss status bar";
+    exportDismissBtn.style.cssText = tBtnCss + "height:18px;min-width:18px;padding:0 4px;font-size:10px;display:none;";
+
+    for (const b of [exportCancelBtn, exportOpenBtn, exportFolderBtn, exportDismissBtn]) {
+        b.addEventListener("pointerdown", (e) => e.stopPropagation());
+        b.addEventListener("mousedown", (e) => e.stopPropagation());
+    }
+
+    exportStatusRow.append(exportStatusText, exportCancelBtn, exportOpenBtn, exportFolderBtn, exportDismissBtn);
+
+    const exportProgTrack = document.createElement("div");
+    exportProgTrack.style.cssText = "width:100%;height:3px;background:#1e293b;border-radius:2px;overflow:hidden;";
+    const exportProgFill = document.createElement("div");
+    exportProgFill.style.cssText = "width:0%;height:100%;background:#10b981;transition:width 0.2s ease;";
+    exportProgTrack.appendChild(exportProgFill);
+
+    exportStatusBar.append(exportStatusRow, exportProgTrack);
+
     timelineViewport.appendChild(timelineInner);
-    timelineSection.append(timelineToolbar, timelineViewport);
+    timelineSection.append(timelineToolbar, exportStatusBar, timelineViewport);
     root.append(workspaceRow, timelineSection);
 
     // =========================================================================
@@ -6062,6 +6138,373 @@ function attachVideoStudioUI(node) {
         hiddenProjectPicker.value = "";
     });
 
+    // =========================================================================
+    // Direct Streaming MP4 Export (Constant Low-RAM Backend Pipeline)
+    // =========================================================================
+    let activeExportJobId = "";
+    let exportPollTimer = null;
+    let lastExportResult = null;
+
+    function stopExportPolling() {
+        if (exportPollTimer !== null) {
+            window.clearInterval(exportPollTimer);
+            exportPollTimer = null;
+        }
+    }
+
+    function setExportUiRunning(running) {
+        exportMp4Btn.disabled = running;
+        exportMp4Btn.style.opacity = running ? "0.6" : "1";
+        exportMp4Btn.style.cursor = running ? "default" : "pointer";
+        exportMp4Btn.textContent = running ? "⏳ Exporting..." : "🎬 Export MP4 (Stream)";
+    }
+
+    function showExportMp4Modal() {
+        const stats = computeTimelineStats();
+        const { ow, oh } = getMonitorOutputDims();
+        const ew = ow > 2 ? ow - (ow % 2) : Math.max(2, ow);
+        const eh = oh > 2 ? oh - (oh % 2) : Math.max(2, oh);
+
+        return new Promise((resolve) => {
+            const overlay = document.createElement("div");
+            overlay.style.cssText = `
+                position: fixed;
+                inset: 0;
+                z-index: 99999;
+                background: rgba(5, 8, 14, 0.68);
+                backdrop-filter: blur(2px);
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                font-family: system-ui, -apple-system, sans-serif;
+            `;
+            const card = document.createElement("div");
+            card.style.cssText = `
+                width: min(400px, calc(100vw - 32px));
+                background: #171d28;
+                border: 1px solid #334155;
+                border-radius: 8px;
+                box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
+                padding: 14px 16px;
+                color: #e6ecf5;
+                display: flex;
+                flex-direction: column;
+                gap: 10px;
+                box-sizing: border-box;
+            `;
+            const h = document.createElement("div");
+            h.textContent = "🎬 Direct Stream Export MP4";
+            h.style.cssText = "font-size:13px;font-weight:700;color:#f8fafc;";
+
+            const infoBox = document.createElement("div");
+            infoBox.textContent = `Output: ${ew}×${eh} • ${stats.outFps.toFixed(1)}fps • ${formatClock(stats.totalSec)} (${stats.totalFrames.toLocaleString()}f)\nStreams in small chunks directly to FFmpeg (GPU-preferred) without loading all frames into RAM.`;
+            infoBox.style.cssText = "font-size:10.5px;line-height:1.45;color:#94a3b8;white-space:pre-line;padding:6px 8px;background:#0f141d;border:1px solid #263144;border-radius:5px;";
+
+            const prefixRow = document.createElement("div");
+            prefixRow.style.cssText = "display:flex;flex-direction:column;gap:4px;";
+            const prefixLbl = document.createElement("span");
+            prefixLbl.textContent = "Filename Prefix (saved under ComfyUI/output/)";
+            prefixLbl.style.cssText = "font-size:10px;font-weight:600;color:#cbd5e1;";
+            const prefixInp = document.createElement("input");
+            prefixInp.type = "text";
+            prefixInp.value = state.exportPrefix || "video/jvx_studio";
+            prefixInp.placeholder = "video/jvx_studio";
+            prefixInp.style.cssText = `
+                width: 100%;
+                height: 28px;
+                padding: 0 8px;
+                box-sizing: border-box;
+                background: #0d1118;
+                color: #f1f5f9;
+                border: 1px solid #475569;
+                border-radius: 5px;
+                font-size: 11.5px;
+                outline: none;
+                user-select: text;
+            `;
+            prefixRow.append(prefixLbl, prefixInp);
+
+            const codecRow = document.createElement("div");
+            codecRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;";
+            const codecLbl = document.createElement("span");
+            codecLbl.textContent = "Video Codec";
+            codecLbl.style.cssText = "font-size:10.5px;font-weight:600;color:#cbd5e1;";
+            const codecSel = document.createElement("select");
+            codecSel.style.cssText = `
+                flex: 1 1 0%;
+                height: 28px;
+                padding: 0 8px;
+                background: #0d1118;
+                color: #f1f5f9;
+                border: 1px solid #475569;
+                border-radius: 5px;
+                font-size: 11px;
+                cursor: pointer;
+            `;
+            for (const opt of [
+                { val: "h264", lbl: "H.264 / AVC (MP4 — best compatibility)" },
+                { val: "hevc", lbl: "H.265 / HEVC (MP4 — smaller files)" },
+            ]) {
+                const o = document.createElement("option");
+                o.value = opt.val;
+                o.textContent = opt.lbl;
+                o.style.background = "#141820";
+                codecSel.appendChild(o);
+            }
+            codecSel.value = state.exportCodec === "hevc" ? "hevc" : "h264";
+            codecRow.append(codecLbl, codecSel);
+
+            const btnRow = document.createElement("div");
+            btnRow.style.cssText = "display:flex;justify-content:flex-end;gap:8px;margin-top:2px;";
+
+            const btnCancel = document.createElement("button");
+            btnCancel.type = "button";
+            btnCancel.textContent = "Cancel";
+            btnCancel.style.cssText = `
+                height: 28px;
+                padding: 0 12px;
+                background: #202938;
+                color: #cbd5e1;
+                border: 1px solid #475569;
+                border-radius: 5px;
+                font-size: 11px;
+                font-weight: 600;
+                cursor: pointer;
+            `;
+
+            const btnStart = document.createElement("button");
+            btnStart.type = "button";
+            btnStart.textContent = "🎬 Start Export";
+            btnStart.style.cssText = `
+                height: 28px;
+                padding: 0 14px;
+                background: #102c26;
+                color: #6ee7b7;
+                border: 1px solid #10b981;
+                border-radius: 5px;
+                font-size: 11px;
+                font-weight: 700;
+                cursor: pointer;
+            `;
+
+            let settled = false;
+            const cleanup = (val) => {
+                if (settled) return;
+                settled = true;
+                window.removeEventListener("keydown", onKey, true);
+                overlay.remove();
+                resolve(val);
+            };
+            const submit = () => {
+                const pfx = prefixInp.value.trim() || "video/jvx_studio";
+                cleanup({ filename_prefix: pfx, codec: codecSel.value === "hevc" ? "hevc" : "h264" });
+            };
+            const onKey = (ev) => {
+                if (ev.key === "Escape") {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    cleanup(null);
+                } else if (ev.key === "Enter") {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    submit();
+                }
+            };
+            overlay.addEventListener("pointerdown", (ev) => {
+                ev.stopPropagation();
+                if (ev.target === overlay) cleanup(null);
+            });
+            card.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+            prefixInp.addEventListener("keydown", (ev) => ev.stopPropagation());
+            btnCancel.addEventListener("click", (ev) => { ev.stopPropagation(); cleanup(null); });
+            btnStart.addEventListener("click", (ev) => { ev.stopPropagation(); submit(); });
+
+            btnRow.append(btnCancel, btnStart);
+            card.append(h, infoBox, prefixRow, codecRow, btnRow);
+            overlay.appendChild(card);
+            document.body.appendChild(overlay);
+            window.addEventListener("keydown", onKey, true);
+            try {
+                prefixInp.focus();
+                prefixInp.select();
+            } catch {}
+        });
+    }
+
+    function updateExportStatusUi(data) {
+        if (!data) return;
+        exportStatusBar.style.display = "flex";
+        const st = data.status || "running";
+        const ph = data.phase || "";
+        const doneF = Number(data.done_frames) || 0;
+        const totalF = Number(data.total_frames) || 0;
+        const pct = Math.round(clampNum(Number(data.progress) || 0, 0, 1, 0) * 100);
+        const enc = data.encoder ? ` • ${data.encoder}` : "";
+        const elap = Number.isFinite(Number(data.elapsed)) ? ` • ${Number(data.elapsed).toFixed(1)}s` : "";
+
+        exportCancelBtn.style.display = st === "running" ? "inline-flex" : "none";
+        exportOpenBtn.style.display = st === "done" && data.filename ? "inline-flex" : "none";
+        exportFolderBtn.style.display = st === "done" && data.filename ? "inline-flex" : "none";
+        exportDismissBtn.style.display = st !== "running" ? "inline-flex" : "none";
+
+        if (st === "running") {
+            exportProgTrack.style.display = "block";
+            exportProgFill.style.background = ph === "mixing_audio" ? "#f59e0b" : "#38bdf8";
+            exportProgFill.style.width = ph === "encoding" ? `${Math.max(2, pct)}%` : (ph === "finalizing" ? "100%" : "8%");
+            exportStatusText.style.color = "#bae6fd";
+            if (ph === "preparing") {
+                exportStatusText.textContent = `⏳ Preparing timeline...${elap}`;
+            } else if (ph === "mixing_audio") {
+                exportStatusText.textContent = `🔊 Mixing audio tracks...${elap}`;
+            } else if (ph === "finalizing") {
+                exportStatusText.textContent = `📦 Finalizing MP4 (${totalF.toLocaleString()}f)${enc}${elap}`;
+            } else {
+                exportStatusText.textContent = `🎬 Encoding ${doneF.toLocaleString()} / ${totalF.toLocaleString()}f (${pct}%)${enc}${elap}`;
+            }
+        } else if (st === "done") {
+            lastExportResult = { filename: data.filename, subfolder: data.subfolder || "" };
+            exportProgTrack.style.display = "block";
+            exportProgFill.style.background = "#10b981";
+            exportProgFill.style.width = "100%";
+            exportStatusText.style.color = "#6ee7b7";
+            exportStatusText.textContent = `✓ Saved: ${data.filename} (${totalF.toLocaleString()}f • ${data.width}×${data.height}${enc}${elap})`;
+            setExportUiRunning(false);
+            stopExportPolling();
+            activeExportJobId = "";
+        } else if (st === "cancelled") {
+            exportProgTrack.style.display = "none";
+            exportStatusText.style.color = "#fcd34d";
+            exportStatusText.textContent = `⏹ Export cancelled${elap}`;
+            setExportUiRunning(false);
+            stopExportPolling();
+            activeExportJobId = "";
+        } else {
+            exportProgTrack.style.display = "none";
+            exportStatusText.style.color = "#fca5a5";
+            exportStatusText.textContent = `⚠ Export error: ${data.error || "Unknown error"}`;
+            setExportUiRunning(false);
+            stopExportPolling();
+            activeExportJobId = "";
+        }
+    }
+
+    async function startStreamExportFlow() {
+        if (activeExportJobId) return;
+        const stats = computeTimelineStats();
+        if (stats.activeCount <= 0 || stats.totalSec <= 0) {
+            updateExportStatusUi({ status: "error", error: "Add at least one active clip before exporting." });
+            return;
+        }
+        if (isPlayingTimeline) stopTimelinePlayback();
+
+        const cfg = await showExportMp4Modal();
+        if (!cfg) return;
+
+        state.exportPrefix = cfg.filename_prefix;
+        state.exportCodec = cfg.codec;
+        persistState(node, state);
+
+        setExportUiRunning(true);
+        updateExportStatusUi({ status: "running", phase: "preparing", progress: 0, elapsed: 0 });
+
+        try {
+            const resp = await api.fetchApi("/jvx_video_studio/export", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    width: Math.max(0, Math.round(Number(wWidth?.value ?? 0))),
+                    height: Math.max(0, Math.round(Number(wHeight?.value ?? 0))),
+                    method: String(wMethod?.value ?? "crop"),
+                    resample: String(wResample?.value ?? "lanczos"),
+                    multiple: Math.max(1, Math.round(Number(wMult?.value ?? 32))),
+                    fps: clampNum(Number(wFps?.value ?? 24.0), 1, 120, 24.0),
+                    studio_state: serializeForBackend(state),
+                    filename_prefix: cfg.filename_prefix,
+                    codec: cfg.codec,
+                }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || !data?.ok || !data?.job_id) {
+                updateExportStatusUi({ status: "error", error: data?.error || `HTTP ${resp.status}` });
+                return;
+            }
+            activeExportJobId = data.job_id;
+            stopExportPolling();
+            exportPollTimer = window.setInterval(async () => {
+                if (!activeExportJobId || !root.isConnected) {
+                    stopExportPolling();
+                    return;
+                }
+                try {
+                    const stResp = await api.fetchApi(`/jvx_video_studio/export_status?job_id=${encodeURIComponent(activeExportJobId)}`);
+                    if (!stResp.ok) {
+                        updateExportStatusUi({ status: "error", error: `Status check failed (${stResp.status})` });
+                        return;
+                    }
+                    const stData = await stResp.json();
+                    updateExportStatusUi(stData);
+                } catch (err) {
+                    updateExportStatusUi({ status: "error", error: String(err?.message || err) });
+                }
+            }, 400);
+        } catch (err) {
+            updateExportStatusUi({ status: "error", error: String(err?.message || err) });
+        }
+    }
+
+    exportMp4Btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        startStreamExportFlow();
+    });
+
+    exportCancelBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        if (!activeExportJobId) return;
+        exportCancelBtn.disabled = true;
+        exportCancelBtn.textContent = "Cancelling...";
+        try {
+            await api.fetchApi("/jvx_video_studio/export_cancel", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ job_id: activeExportJobId }),
+            });
+        } catch {}
+        exportCancelBtn.disabled = false;
+        exportCancelBtn.textContent = "✕ Cancel";
+    });
+
+    const openExportedOutput = async (action) => {
+        if (!lastExportResult?.filename) return;
+        try {
+            await api.fetchApi("/jvx_video_saver_open", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    action,
+                    filename: lastExportResult.filename,
+                    subfolder: lastExportResult.subfolder || "",
+                }),
+            });
+        } catch (err) {
+            console.warn(`[${EXT_NAME}] Open exported video failed:`, err);
+        }
+    };
+
+    exportOpenBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openExportedOutput("player");
+    });
+
+    exportFolderBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openExportedOutput("folder");
+    });
+
+    exportDismissBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        exportStatusBar.style.display = "none";
+    });
+
     // Global Drag & Drop onto the entire Studio UI (prevents ComfyUI canvas from hijacking .jvxstudio.json drops)
     root.addEventListener("dragover", (e) => {
         if (e.dataTransfer?.types?.includes("Files")) {
@@ -6242,6 +6685,7 @@ function attachVideoStudioUI(node) {
     const prevOnRemoved = node.onRemoved;
     node.onRemoved = function () {
         _studioInstances.delete(studioHandle);
+        stopExportPolling();
         stopTimelinePlayback();
         try { vpResizeObserver?.disconnect(); } catch {}
         for (const uid of [...mediaElements.keys()]) {
