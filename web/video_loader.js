@@ -179,6 +179,36 @@ function snapFrameCountFloor(rawFrames, step, offset) {
     return snapped;
 }
 
+function getNextSnappedFrame(curF, maxAvailF, step, offset) {
+    const cur = Math.max(1, Math.floor(Number(curF) || 1));
+    const maxA = Math.max(1, Math.floor(Number(maxAvailF) || 1));
+    const st = Math.max(1, Math.round(Number(step) || 1));
+    const off = Math.max(0, Math.round(Number(offset) || 0));
+    if (st === 1 && off === 0) return Math.min(maxA, cur + 1);
+    const minValid = off >= 1 ? off : st;
+    if (maxA < minValid) return Math.max(1, Math.min(maxA, cur + 1));
+    const maxValid = snapFrameCountFloor(maxA, st, off);
+    if (cur < minValid) return minValid;
+    const n = Math.floor((cur - off) / st);
+    let next = (n + 1) * st + off;
+    if (next <= cur) next += st;
+    return Math.min(next, maxValid);
+}
+
+function getPrevSnappedFrame(curF, maxAvailF, step, offset) {
+    const cur = Math.max(1, Math.floor(Number(curF) || 1));
+    const maxA = Math.max(1, Math.floor(Number(maxAvailF) || 1));
+    const st = Math.max(1, Math.round(Number(step) || 1));
+    const off = Math.max(0, Math.round(Number(offset) || 0));
+    if (st === 1 && off === 0) return Math.max(1, cur - 1);
+    const minValid = off >= 1 ? off : st;
+    if (maxA < minValid) return Math.max(1, cur - 1);
+    if (cur <= minValid) return minValid;
+    const curSnapped = snapFrameCountFloor(Math.min(cur, maxA), st, off);
+    if (curSnapped < cur) return Math.max(minValid, curSnapped);
+    return Math.max(minValid, curSnapped - st);
+}
+
 function parseRatio(label) {
     if (!label || label === "Free") return null;
     const parts = String(label).split(":");
@@ -265,6 +295,35 @@ function formatClock(sec) {
     return mins > 0 ? `${mins}:${rem.toFixed(1).padStart(4, "0")}s` : `${val.toFixed(2)}s`;
 }
 
+function formatTimeDisplay(sec) {
+    const val = Math.max(0, Number(sec) || 0);
+    if (val < 60) {
+        return `${val.toFixed(2)}s`;
+    }
+    const hrs = Math.floor(val / 3600);
+    const mins = Math.floor((val % 3600) / 60);
+    const rem = val - hrs * 3600 - mins * 60;
+    const remStr = rem.toFixed(2).padStart(5, "0");
+    if (hrs > 0) {
+        return `${hrs}:${String(mins).padStart(2, "0")}:${remStr}`;
+    }
+    return `${mins}:${remStr}`;
+}
+
+function parseTimeInputToSec(raw) {
+    const text = String(raw ?? "").trim().replace(/s$/i, "").trim();
+    if (!text) return NaN;
+    if (text.includes(":")) {
+        const parts = text.split(":").map((p) => Number(p.trim()));
+        if (parts.some((n) => !Number.isFinite(n) || n < 0)) return NaN;
+        if (parts.length === 2) return parts[0] * 60 + parts[1];
+        if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+        return NaN;
+    }
+    const num = Number(text);
+    return Number.isFinite(num) ? num : NaN;
+}
+
 function defaultState() {
     return {
         size: [BOUNDS.defaultW, BOUNDS.defaultH],
@@ -278,6 +337,7 @@ function defaultState() {
         frameSnapPreset: "free",
         frameSnapStep: 17,
         frameSnapOffset: 5,
+        trimInputUnit: "frame",
         crop: { x: 0.0, y: 0.0, w: 1.0, h: 1.0 },
         cropEnabled: true,
         filmstripEnabled: true,
@@ -302,6 +362,7 @@ function normalizeState(raw) {
     const frameSnapPreset = FRAME_SNAP_PRESET_MAP.has(rawSnapPreset) ? rawSnapPreset : "free";
     const frameSnapStep = Math.round(clampNum(src.frameSnapStep, 1, 1024, 17));
     const frameSnapOffset = Math.round(clampNum(src.frameSnapOffset, 0, 1023, 5));
+    const trimInputUnit = src.trimInputUnit === "time" ? "time" : "frame";
 
     const c = src.crop && typeof src.crop === "object" ? src.crop : {};
     const w = clampNum(c.w, 0.05, 1.0, 1.0);
@@ -324,6 +385,7 @@ function normalizeState(raw) {
         frameSnapPreset,
         frameSnapStep,
         frameSnapOffset,
+        trimInputUnit,
         crop: { x, y, w, h },
         cropEnabled: src.cropEnabled !== undefined ? Boolean(src.cropEnabled) : true,
         filmstripEnabled: src.filmstripEnabled !== undefined ? Boolean(src.filmstripEnabled) : true,
@@ -359,6 +421,7 @@ function persistState(node, state) {
             frameSnapPreset: state.frameSnapPreset || "free",
             frameSnapStep: Math.round(clampNum(state.frameSnapStep, 1, 1024, 17)),
             frameSnapOffset: Math.round(clampNum(state.frameSnapOffset, 0, 1023, 5)),
+            trimInputUnit: state.trimInputUnit === "time" ? "time" : "frame",
             crop: state.crop,
             cropEnabled: state.cropEnabled,
             filmstripEnabled: Boolean(state.filmstripEnabled),
@@ -699,6 +762,61 @@ function attachVideoLoaderUI(node) {
     summaryRight.style.cssText = "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex-shrink:0;";
     summaryLine.append(summaryLeft, summaryRight);
 
+    const selectionLine = document.createElement("div");
+    selectionLine.style.cssText = `
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 10.5px;
+        line-height: 1.25;
+        color: #cbd5e1;
+        font-variant-numeric: tabular-nums;
+        padding: 2px 5px;
+        background: #101622;
+        border: 1px solid #243044;
+        border-radius: 3px;
+        overflow: hidden;
+    `;
+    const selRangeWrap = document.createElement("div");
+    selRangeWrap.style.cssText = "display:flex;align-items:center;gap:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;";
+    const selPrefix = document.createElement("span");
+    selPrefix.textContent = "Range:";
+    selPrefix.style.cssText = "color:#94a3b8;font-size:9.5px;font-weight:600;";
+    const selStartVal = document.createElement("span");
+    selStartVal.style.cssText = "color:#4cc9f0;font-weight:700;";
+    const selArrow = document.createElement("span");
+    selArrow.textContent = "→";
+    selArrow.style.cssText = "color:#64748b;";
+    const selEndVal = document.createElement("span");
+    selEndVal.style.cssText = "color:#f472b6;font-weight:700;";
+    const selSep = document.createElement("span");
+    selSep.textContent = "|";
+    selSep.style.cssText = "color:#334155;margin:0 2px;";
+    const selCountLbl = document.createElement("span");
+    selCountLbl.textContent = "Length:";
+    selCountLbl.style.cssText = "color:#94a3b8;font-size:9.5px;font-weight:600;";
+    const selCountVal = document.createElement("span");
+    selCountVal.style.cssText = "color:#f8fafc;font-weight:700;";
+    selRangeWrap.append(selPrefix, selStartVal, selArrow, selEndVal, selSep, selCountLbl, selCountVal);
+
+    const selSnapBadge = document.createElement("span");
+    selSnapBadge.style.cssText = `
+        display: none;
+        padding: 0 5px;
+        height: 15px;
+        line-height: 15px;
+        border-radius: 3px;
+        font-size: 9px;
+        font-weight: 700;
+        color: #7dd3fc;
+        background: rgba(56, 189, 248, 0.14);
+        border: 1px solid rgba(56, 189, 248, 0.45);
+        white-space: nowrap;
+        flex-shrink: 0;
+    `;
+    selectionLine.append(selRangeWrap, selSnapBadge);
+
     const rulerTrack = document.createElement("div");
     rulerTrack.style.cssText = `
         position: relative;
@@ -824,8 +942,205 @@ function attachVideoLoaderUI(node) {
     colorToggleBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
     colorToggleBtn.addEventListener("mousedown", (e) => e.stopPropagation());
 
+    const trimInputRow = document.createElement("div");
+    trimInputRow.style.cssText = "display:flex;align-items:center;gap:5px;flex-wrap:wrap;";
+
+    const trimUnitBtn = document.createElement("button");
+    trimUnitBtn.type = "button";
+    trimUnitBtn.title = "Toggle Start / End input unit between Frames and Time (seconds / mm:ss)";
+    trimUnitBtn.style.cssText = flatBtnCss + "font-size:9.5px;font-weight:700;padding:0 6px;min-width:56px;color:#7dd3fc;border-color:#38bdf8;background:rgba(56,189,248,0.12);";
+    trimUnitBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+    trimUnitBtn.addEventListener("mousedown", (e) => e.stopPropagation());
+
+    const makeTrimInputBox = (labelText, labelColor, title, flexBasis = "108px", onStep = null) => {
+        const wrap = document.createElement("div");
+        wrap.title = title;
+        wrap.style.cssText = `
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            flex: 1 1 ${flexBasis};
+            min-width: 0;
+            height: 22px;
+            padding: 0 2px 0 5px;
+            background: #0f141d;
+            border: 1px solid #2c374c;
+            border-radius: 3px;
+            box-sizing: border-box;
+        `;
+        const lbl = document.createElement("span");
+        lbl.textContent = labelText;
+        lbl.style.cssText = `font-size:9.5px;font-weight:700;color:${labelColor};white-space:nowrap;flex-shrink:0;`;
+        const inp = document.createElement("input");
+        inp.type = "text";
+        inp.inputMode = "decimal";
+        inp.spellcheck = false;
+        inp.style.cssText = `
+            flex: 1 1 0%;
+            min-width: 28px;
+            width: 100%;
+            height: 18px;
+            background: transparent;
+            color: #e6ecf5;
+            border: none;
+            outline: none;
+            font-size: 10px;
+            font-variant-numeric: tabular-nums;
+            text-align: right;
+            padding: 0;
+            user-select: text;
+        `;
+        const unitEl = document.createElement("span");
+        unitEl.style.cssText = "font-size:9px;color:#64748b;flex-shrink:0;min-width:8px;";
+
+        const stepCol = document.createElement("div");
+        stepCol.style.cssText = `
+            display: flex;
+            flex-direction: column;
+            width: 14px;
+            height: 18px;
+            margin-left: 1px;
+            flex-shrink: 0;
+            border-left: 1px solid #232d3f;
+        `;
+
+        const makeStepBtn = (symbol, dir, ariaLbl) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.tabIndex = -1;
+            btn.textContent = symbol;
+            btn.setAttribute("aria-label", ariaLbl);
+            btn.title = `${ariaLbl} (Hold to repeat / Shift: ×5)`;
+            btn.style.cssText = `
+                width: 14px;
+                height: 9px;
+                padding: 0;
+                margin: 0;
+                border: none;
+                background: transparent;
+                color: #94a3b8;
+                font-size: 6.5px;
+                line-height: 9px;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                cursor: pointer;
+                user-select: none;
+            `;
+            btn.addEventListener("mouseenter", () => {
+                if (!btn.disabled) {
+                    btn.style.background = "rgba(148, 163, 184, 0.22)";
+                    btn.style.color = "#f8fafc";
+                }
+            });
+            btn.addEventListener("mouseleave", () => {
+                btn.style.background = "transparent";
+                btn.style.color = "#94a3b8";
+            });
+
+            let holdTimer = null;
+            let repeatTimer = null;
+            const stopRepeat = () => {
+                if (holdTimer !== null) {
+                    window.clearTimeout(holdTimer);
+                    holdTimer = null;
+                }
+                if (repeatTimer !== null) {
+                    window.clearInterval(repeatTimer);
+                    repeatTimer = null;
+                }
+            };
+            const onWinBlur = () => clearAllRepeat();
+            const clearAllRepeat = () => {
+                stopRepeat();
+                window.removeEventListener("blur", onWinBlur);
+            };
+
+            btn.addEventListener("pointerdown", (e) => {
+                if (e.button !== 0 || btn.disabled) return;
+                e.stopPropagation();
+                e.preventDefault();
+                clearAllRepeat();
+                try { btn.setPointerCapture(e.pointerId); } catch {}
+                window.addEventListener("blur", onWinBlur);
+                const isShift = Boolean(e.shiftKey);
+                if (typeof onStep === "function") onStep(dir, isShift);
+                holdTimer = window.setTimeout(() => {
+                    holdTimer = null;
+                    repeatTimer = window.setInterval(() => {
+                        if (btn.disabled || !btn.isConnected) {
+                            clearAllRepeat();
+                            return;
+                        }
+                        if (typeof onStep === "function") onStep(dir, isShift);
+                    }, 65);
+                }, 360);
+            });
+            btn.addEventListener("pointerup", (e) => {
+                e.stopPropagation();
+                try { btn.releasePointerCapture(e.pointerId); } catch {}
+                clearAllRepeat();
+            });
+            btn.addEventListener("pointercancel", (e) => {
+                try { btn.releasePointerCapture(e.pointerId); } catch {}
+                clearAllRepeat();
+            });
+            btn.addEventListener("mousedown", (e) => e.stopPropagation());
+            btn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                if (e.detail === 0 && !btn.disabled && typeof onStep === "function") {
+                    onStep(dir, Boolean(e.shiftKey));
+                }
+            });
+            return btn;
+        };
+
+        const btnUp = makeStepBtn("▲", 1, `Increase ${labelText}`);
+        const btnDn = makeStepBtn("▼", -1, `Decrease ${labelText}`);
+        stepCol.append(btnUp, btnDn);
+
+        inp.addEventListener("pointerdown", (e) => e.stopPropagation());
+        inp.addEventListener("mousedown", (e) => e.stopPropagation());
+        inp.addEventListener("keydown", (e) => e.stopPropagation());
+        wrap.append(lbl, inp, unitEl, stepCol);
+        return { wrap, inp, unitEl, btnUp, btnDn };
+    };
+
+    const trimStartBox = makeTrimInputBox(
+        "Start",
+        "#4cc9f0",
+        "Trim start (frames or seconds / mm:ss). ▲▼ / ↑↓ to step (Shift: ×5). When Snap is ON, preserves snapped duration.",
+        "108px",
+        (dir, shiftKey) => { stepTrimStart(dir, shiftKey); forceSyncTrimBoxInputs(); }
+    );
+    const trimEndBox = makeTrimInputBox(
+        "End",
+        "#f472b6",
+        "Trim end (frames or seconds / mm:ss). ▲▼ / ↑↓ to step (Shift: ×5). Auto-snaps (floor) when Snap is active.",
+        "108px",
+        (dir, shiftKey) => { stepTrimEndOrDuration(dir, shiftKey); forceSyncTrimBoxInputs(); }
+    );
+    const trimDurBox = makeTrimInputBox(
+        "Duration",
+        "#fde047",
+        "Selection length / duration (frames or seconds / mm:ss). ▲▼ / ↑↓ to step (Shift: ×5). Auto-snaps (floor) when Snap is active.",
+        "122px",
+        (dir, shiftKey) => { stepTrimEndOrDuration(dir, shiftKey); forceSyncTrimBoxInputs(); }
+    );
+
+    const trimResetBtn = document.createElement("button");
+    trimResetBtn.type = "button";
+    trimResetBtn.textContent = "Full";
+    trimResetBtn.title = "Reset trim range to full video (auto-snaps if Snap is enabled)";
+    trimResetBtn.style.cssText = flatBtnCss + "height:22px;font-size:9.5px;padding:0 6px;color:#94a3b8;";
+    trimResetBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+    trimResetBtn.addEventListener("mousedown", (e) => e.stopPropagation());
+
+    trimInputRow.append(trimUnitBtn, trimStartBox.wrap, trimEndBox.wrap, trimDurBox.wrap, trimResetBtn);
+    trimUnitBtn.style.height = "22px";
+
     controlsBar.append(playToggleBtn, positionSlider, colorToggleBtn, filmstripBtn, audioOutMuteBtn, speakerBtn, gainSlider);
-    timelinePanel.append(summaryLine, rulerTrack, stripContainer, controlsBar);
+    timelinePanel.append(summaryLine, selectionLine, rulerTrack, stripContainer, trimInputRow, controlsBar);
 
     // Compact 2-row settings panel replacing 7 tall vertical native widgets
     const getVW = (name) => node.widgets?.find((item) => item.name === name) || null;
@@ -1693,29 +2008,62 @@ function attachVideoLoaderUI(node) {
         audioOutMuteBtn.style.background = outMuted ? "rgba(239, 68, 68, 0.22)" : "rgba(16, 185, 129, 0.16)";
         audioOutMuteBtn.style.color = outMuted ? "#fca5a5" : "#6ee7b7";
 
-        const dur = Math.max(0, state.duration || 0);
-        const fps = activeFps();
-        const t0 = dur * state.trimStart;
-        const t1 = dur * state.trimEnd;
-        const span = Math.max(0, t1 - t0);
-        const snapSpec = getFrameSnapSpec(state);
-        const outF = (snapSpec.enabled && dur > 0)
-            ? snapFrameCountFloor(Math.max(1, Math.floor(span * fps + 0.05)), snapSpec.step, snapSpec.offset)
-            : Math.max(1, Math.round(span * fps));
-        const allF = Math.max(1, Math.round(dur * fps));
+        const info = getCurrentTrimInfo();
+        const dur = info.dur;
+        const fps = info.fps;
+        const snapSpec = info.snapSpec;
+        const allF = info.allF;
+        const dispStartF = info.startF;
+        const dispEndF = info.endF;
+        const dispOutF = info.outF;
+        const dispStartSec = info.startSec;
+        const dispEndSec = info.endSec;
+        const dispSpanSec = info.spanSec;
+        const isFrameUnit = state.trimInputUnit !== "time";
 
         const nowSec = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
         const nowRatio = dur > 0 ? clampNum(nowSec / dur, 0, 1, 0) : 0;
+        const nowF = dur > 0 ? clampNum(Math.round(nowSec * fps), 0, Math.max(0, allF), 0) : 0;
 
         applyColorFilterToVideo();
-        const snapTag = snapSpec.enabled ? ` • ${snapSpec.tag}` : "";
         const audioOutTag = state.audioOutputMuted ? " • AudioOut:OFF" : "";
         const colorTag = isColorConfigActive(state.color) ? " • Color" : "";
-        summaryLeft.textContent = `Out: ${span.toFixed(2)}s / ${dur.toFixed(2)}s (${outF}/${allF}f @ ${fps.toFixed(1)}fps${snapTag})${audioOutTag}${colorTag}`;
-        markStart.textContent = `${formatClock(t0)} (#${Math.round(t0 * fps)})`;
-        markCurrent.textContent = `${formatClock(nowSec)} (#${Math.round(nowSec * fps)})`;
-        markCurrent.style.left = `${clampNum(nowRatio * 100, 14, 86, 50)}%`;
-        markEnd.textContent = `${formatClock(t1)} (#${Math.round(t1 * fps)})`;
+        const fpsText = Number.isInteger(fps) ? `${fps.toFixed(0)}fps` : `${fps.toFixed(2).replace(/0$/, "")}fps`;
+        if (dur > 0) {
+            const totalText = isFrameUnit ? `${allF}f` : formatTimeDisplay(dur);
+            summaryLeft.textContent = `Total: ${totalText} • ${fpsText}${audioOutTag}${colorTag}`;
+            if (isFrameUnit) {
+                selStartVal.textContent = `${dispStartF}f`;
+                selEndVal.textContent = `${dispEndF}f`;
+                selCountVal.textContent = `${dispOutF}f`;
+                markStart.textContent = `Start ${dispStartF}f`;
+                markCurrent.textContent = `Now ${nowF}f`;
+                markEnd.textContent = `End ${dispEndF}f`;
+            } else {
+                selStartVal.textContent = formatTimeDisplay(dispStartSec);
+                selEndVal.textContent = formatTimeDisplay(dispEndSec);
+                selCountVal.textContent = formatTimeDisplay(dispSpanSec);
+                markStart.textContent = `Start ${formatTimeDisplay(dispStartSec)}`;
+                markCurrent.textContent = `Now ${formatTimeDisplay(nowSec)}`;
+                markEnd.textContent = `End ${formatTimeDisplay(dispEndSec)}`;
+            }
+        } else {
+            summaryLeft.textContent = `Total: -- • ${fpsText}${audioOutTag}${colorTag}`;
+            selStartVal.textContent = "--";
+            selEndVal.textContent = "--";
+            selCountVal.textContent = "--";
+            markStart.textContent = "Start --";
+            markCurrent.textContent = "Now --";
+            markEnd.textContent = "End --";
+        }
+        if (snapSpec.enabled) {
+            selSnapBadge.style.display = "inline-block";
+            selSnapBadge.textContent = `Snap: ${snapSpec.tag}`;
+        } else {
+            selSnapBadge.style.display = "none";
+            selSnapBadge.textContent = "";
+        }
+        markCurrent.style.left = `${clampNum(nowRatio * 100, 24, 76, 50)}%`;
 
         const ratioLabel = node.widgets?.find((item) => item.name === "aspect_ratio")?.value || "Free";
         const wVal = Number(node.widgets?.find((item) => item.name === "width")?.value ?? 0);
@@ -1738,6 +2086,36 @@ function attachVideoLoaderUI(node) {
         trimRangeBar.style.cursor = (state.trimEnd - state.trimStart) < 0.999 ? "grab" : "pointer";
         trimInPin.style.left = `calc(${state.trimStart * 100}% - 3.5px)`;
         trimOutPin.style.left = `calc(${state.trimEnd * 100}% - 3.5px)`;
+
+        trimUnitBtn.textContent = isFrameUnit ? "🎞 Frame" : "⏱ Time";
+        trimStartBox.unitEl.textContent = isFrameUnit ? "f" : "s";
+        trimEndBox.unitEl.textContent = isFrameUnit ? "f" : "s";
+        trimDurBox.unitEl.textContent = isFrameUnit ? "f" : "s";
+        const hasDur = dur > 0;
+        for (const box of [trimStartBox, trimEndBox, trimDurBox]) {
+            box.inp.disabled = !hasDur;
+            box.btnUp.disabled = !hasDur;
+            box.btnDn.disabled = !hasDur;
+            box.wrap.style.opacity = hasDur ? "1" : "0.5";
+            box.btnUp.style.cursor = hasDur ? "pointer" : "default";
+            box.btnDn.style.cursor = hasDur ? "pointer" : "default";
+        }
+        trimResetBtn.disabled = !hasDur;
+        if (hasDur) {
+            if (document.activeElement !== trimStartBox.inp) {
+                trimStartBox.inp.value = isFrameUnit ? String(dispStartF) : dispStartSec.toFixed(2);
+            }
+            if (document.activeElement !== trimEndBox.inp) {
+                trimEndBox.inp.value = isFrameUnit ? String(dispEndF) : dispEndSec.toFixed(2);
+            }
+            if (document.activeElement !== trimDurBox.inp) {
+                trimDurBox.inp.value = isFrameUnit ? String(dispOutF) : dispSpanSec.toFixed(2);
+            }
+        } else {
+            if (document.activeElement !== trimStartBox.inp) trimStartBox.inp.value = isFrameUnit ? "0" : "0.00";
+            if (document.activeElement !== trimEndBox.inp) trimEndBox.inp.value = isFrameUnit ? "0" : "0.00";
+            if (document.activeElement !== trimDurBox.inp) trimDurBox.inp.value = isFrameUnit ? "0" : "0.00";
+        }
 
         const b = getLocalVideoBounds(previewStage, videoEl);
         cropBox.style.display = "block";
@@ -2189,7 +2567,345 @@ function attachVideoLoaderUI(node) {
     hookTrimPin(true);
     hookTrimPin(false);
 
-    trimRangeBar.addEventListener("pointerdown", (e) => {
+    function getCurrentTrimInfo() {
+        const dur = Math.max(0, state.duration || 0);
+        const fps = activeFps();
+        const startSec = dur > 0 ? clampNum(state.trimStart * dur, 0, dur, 0) : 0;
+        const rawEndSec = dur > 0 ? clampNum(state.trimEnd * dur, startSec, dur, dur) : 0;
+        const rawSpanSec = Math.max(0, rawEndSec - startSec);
+        const snapSpec = getFrameSnapSpec(state);
+        const allF = dur > 0 ? Math.max(1, Math.round(dur * fps)) : 0;
+        const totalFloorF = dur > 0 ? Math.max(1, Math.floor(dur * fps + 0.05)) : 0;
+        const startF = dur > 0 ? clampNum(Math.round(startSec * fps), 0, Math.max(0, allF - 1), 0) : 0;
+
+        let outF = 0;
+        let endSec = rawEndSec;
+        let endF = 0;
+        if (dur > 0) {
+            if (snapSpec.enabled) {
+                outF = snapFrameCountFloor(Math.max(1, Math.floor(rawSpanSec * fps + 0.05)), snapSpec.step, snapSpec.offset);
+                endSec = Math.min(dur, startSec + outF / fps);
+                endF = Math.min(allF, startF + outF);
+            } else {
+                outF = Math.max(1, Math.round(rawSpanSec * fps));
+                endF = Math.min(allF, Math.max(startF + 1, Math.round(rawEndSec * fps)));
+            }
+        }
+        const spanSec = Math.max(0, endSec - startSec);
+        return { dur, fps, snapSpec, allF, totalFloorF, startSec, endSec, spanSec, startF, endF, outF };
+    }
+
+    const forceSyncTrimBoxInputs = () => {
+        const info = getCurrentTrimInfo();
+        const isFrameUnit = state.trimInputUnit !== "time";
+        if (info.dur > 0) {
+            trimStartBox.inp.value = isFrameUnit ? String(info.startF) : info.startSec.toFixed(2);
+            trimEndBox.inp.value = isFrameUnit ? String(info.endF) : info.endSec.toFixed(2);
+            trimDurBox.inp.value = isFrameUnit ? String(info.outF) : info.spanSec.toFixed(2);
+        }
+    };
+
+    const syncPlayheadInsideRange = (newStartSec, newEndSec, dur, preferStart = true) => {
+        if (!Number.isFinite(videoEl.duration) || videoEl.duration <= 0 || dur <= 0) return;
+        const curT = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
+        if (curT < newStartSec || curT > newEndSec) {
+            const targetT = preferStart ? newStartSec : clampNum(curT, newStartSec, newEndSec, newStartSec);
+            videoEl.currentTime = targetT;
+            const rNow = clampNum(targetT / dur, 0, 1, 0);
+            scubberPin.style.left = `${rNow * 100}%`;
+            positionSlider.value = String(Math.round(rNow * 1000));
+        }
+    };
+
+    const commitTrimRangeSec = (newStartSec, newEndSec, dur, seekPreferStart = true) => {
+        state.trimStart = clampNum(newStartSec / dur, 0, Math.max(0, 1 - 1e-4), 0);
+        state.trimEnd = clampNum(newEndSec / dur, Math.min(1, state.trimStart + 1e-4), 1, 1);
+        syncPlayheadInsideRange(newStartSec, newEndSec, dur, seekPreferStart);
+        redrawOverlay();
+        persistState(node, state);
+        node.setDirtyCanvas?.(true, true);
+    };
+
+    const stepTrimStart = (dir, shiftKey = false) => {
+        const info = getCurrentTrimInfo();
+        if (info.dur <= 0) return;
+        const isFrameUnit = state.trimInputUnit !== "time";
+        const deltaSec = isFrameUnit
+            ? ((dir * (shiftKey ? 5 : 1)) / info.fps)
+            : (dir * (shiftKey ? 1.0 : 0.1));
+
+        if (info.snapSpec.enabled) {
+            const keepSpanSec = info.outF / info.fps;
+            const maxStartSec = Math.max(0, info.dur - keepSpanSec);
+            const newStartSec = clampNum(info.startSec + deltaSec, 0, maxStartSec, info.startSec);
+            const newEndSec = Math.min(info.dur, newStartSec + keepSpanSec);
+            commitTrimRangeSec(newStartSec, newEndSec, info.dur, true);
+        } else {
+            const minSecGap = Math.min(info.dur, 1.0 / Math.max(1.0, info.fps));
+            const maxStartSec = Math.max(0, info.endSec - minSecGap);
+            const newStartSec = clampNum(info.startSec + deltaSec, 0, maxStartSec, info.startSec);
+            commitTrimRangeSec(newStartSec, info.endSec, info.dur, true);
+        }
+    };
+
+    const stepTrimEndOrDuration = (dir, shiftKey = false) => {
+        const info = getCurrentTrimInfo();
+        if (info.dur <= 0) return;
+        const isFrameUnit = state.trimInputUnit !== "time";
+        const availF = Math.max(1, Math.floor((info.dur - info.startSec) * info.fps + 0.05));
+
+        if (info.snapSpec.enabled) {
+            let nextF = info.outF;
+            const times = shiftKey ? 5 : 1;
+            for (let k = 0; k < times; k++) {
+                nextF = dir > 0
+                    ? getNextSnappedFrame(nextF, availF, info.snapSpec.step, info.snapSpec.offset)
+                    : getPrevSnappedFrame(nextF, availF, info.snapSpec.step, info.snapSpec.offset);
+            }
+            const newEndSec = Math.min(info.dur, info.startSec + nextF / info.fps);
+            commitTrimRangeSec(info.startSec, newEndSec, info.dur, false);
+        } else if (isFrameUnit) {
+            const maxAvailF = Math.max(1, info.allF - info.startF);
+            const nextF = clampNum(info.outF + dir * (shiftKey ? 5 : 1), 1, maxAvailF, info.outF);
+            const newEndSec = Math.min(info.dur, info.startSec + nextF / info.fps);
+            commitTrimRangeSec(info.startSec, newEndSec, info.dur, false);
+        } else {
+            const minSecGap = Math.min(info.dur, 1.0 / Math.max(1.0, info.fps));
+            const deltaSec = dir * (shiftKey ? 1.0 : 0.1);
+            const newEndSec = clampNum(info.endSec + deltaSec, Math.min(info.dur, info.startSec + minSecGap), info.dur, info.endSec);
+            commitTrimRangeSec(info.startSec, newEndSec, info.dur, false);
+        }
+    };
+
+    const applyTrimStartValue = (rawVal, seekToStart = true) => {
+        const info = getCurrentTrimInfo();
+        if (info.dur <= 0) return;
+        const isFrameUnit = state.trimInputUnit !== "time";
+        const parsed = isFrameUnit ? parseFloat(String(rawVal)) : parseTimeInputToSec(rawVal);
+        if (!Number.isFinite(parsed)) {
+            redrawOverlay();
+            return;
+        }
+
+        const minValid = info.snapSpec.enabled ? (info.snapSpec.offset >= 1 ? info.snapSpec.offset : info.snapSpec.step) : 1;
+        const prevSpanF = Math.max(minValid, info.outF);
+
+        let newStartSec = isFrameUnit ? (Math.round(parsed) / info.fps) : parsed;
+        const maxStartSec = Math.max(0, info.dur - Math.min(info.dur, minValid / info.fps));
+        newStartSec = clampNum(newStartSec, 0, maxStartSec, 0);
+
+        let newEndSec = info.endSec;
+        if (info.snapSpec.enabled) {
+            const availF = Math.max(1, Math.floor((info.dur - newStartSec) * info.fps + 0.05));
+            const desiredF = Math.min(prevSpanF, availF);
+            const targetF = availF < minValid
+                ? Math.max(1, availF)
+                : Math.max(minValid, snapFrameCountFloor(desiredF, info.snapSpec.step, info.snapSpec.offset));
+            newEndSec = Math.min(info.dur, newStartSec + targetF / info.fps);
+        } else {
+            const minSecGap = Math.min(info.dur, 1.0 / Math.max(1.0, info.fps));
+            if (newEndSec <= newStartSec + minSecGap * 0.5) {
+                newEndSec = Math.min(info.dur, newStartSec + Math.max(minSecGap, info.spanSec));
+            }
+        }
+
+        if (seekToStart) {
+            commitTrimRangeSec(newStartSec, newEndSec, info.dur, true);
+        } else {
+            state.trimStart = clampNum(newStartSec / info.dur, 0, Math.max(0, 1 - 1e-4), 0);
+            state.trimEnd = clampNum(newEndSec / info.dur, Math.min(1, state.trimStart + 1e-4), 1, 1);
+            redrawOverlay();
+            persistState(node, state);
+            node.setDirtyCanvas?.(true, true);
+        }
+    };
+
+    const applyTrimEndValue = (rawVal, seekToEnd = true) => {
+        const info = getCurrentTrimInfo();
+        if (info.dur <= 0) return;
+        const isFrameUnit = state.trimInputUnit !== "time";
+        const parsed = isFrameUnit ? parseFloat(String(rawVal)) : parseTimeInputToSec(rawVal);
+        if (!Number.isFinite(parsed)) {
+            redrawOverlay();
+            return;
+        }
+
+        const minValid = info.snapSpec.enabled ? (info.snapSpec.offset >= 1 ? info.snapSpec.offset : info.snapSpec.step) : 1;
+        let newStartSec = info.startSec;
+        let rawEndSec = isFrameUnit ? (Math.round(parsed) / info.fps) : parsed;
+        rawEndSec = clampNum(rawEndSec, Math.min(info.dur, 1.0 / Math.max(1.0, info.fps)), info.dur, info.dur);
+
+        let newEndSec = rawEndSec;
+        if (info.snapSpec.enabled) {
+            if (rawEndSec <= newStartSec + 1e-4) {
+                newStartSec = Math.max(0, rawEndSec - minValid / info.fps);
+            }
+            const availF = Math.max(1, Math.floor((info.dur - newStartSec) * info.fps + 0.05));
+            const rawSpanF = Math.max(1, Math.floor((rawEndSec - newStartSec) * info.fps + 0.05));
+            let targetF;
+            if (availF < minValid) {
+                targetF = Math.max(1, Math.min(rawSpanF, availF));
+            } else if (rawSpanF < minValid) {
+                targetF = minValid;
+            } else {
+                targetF = snapFrameCountFloor(Math.min(rawSpanF, availF), info.snapSpec.step, info.snapSpec.offset);
+            }
+            newEndSec = Math.min(info.dur, newStartSec + targetF / info.fps);
+        } else {
+            const minSecGap = Math.min(info.dur, 1.0 / Math.max(1.0, info.fps));
+            if (rawEndSec <= newStartSec + minSecGap * 0.5) {
+                newStartSec = Math.max(0, rawEndSec - minSecGap);
+            }
+            newEndSec = Math.min(info.dur, Math.max(newStartSec + minSecGap, rawEndSec));
+        }
+
+        if (seekToEnd) {
+            commitTrimRangeSec(newStartSec, newEndSec, info.dur, false);
+        } else {
+            state.trimStart = clampNum(newStartSec / info.dur, 0, Math.max(0, 1 - 1e-4), 0);
+            state.trimEnd = clampNum(newEndSec / info.dur, Math.min(1, state.trimStart + 1e-4), 1, 1);
+            redrawOverlay();
+            persistState(node, state);
+            node.setDirtyCanvas?.(true, true);
+        }
+    };
+
+    const applyTrimDurationValue = (rawVal, seekClamp = true) => {
+        const info = getCurrentTrimInfo();
+        if (info.dur <= 0) return;
+        const isFrameUnit = state.trimInputUnit !== "time";
+        const parsed = isFrameUnit ? parseFloat(String(rawVal)) : parseTimeInputToSec(rawVal);
+        if (!Number.isFinite(parsed)) {
+            redrawOverlay();
+            return;
+        }
+
+        const availSec = Math.max(0, info.dur - info.startSec);
+        const availF = Math.max(1, Math.floor(availSec * info.fps + 0.05));
+        let newEndSec;
+        if (info.snapSpec.enabled) {
+            const minValid = info.snapSpec.offset >= 1 ? info.snapSpec.offset : info.snapSpec.step;
+            const rawTargetF = isFrameUnit
+                ? Math.max(1, Math.round(parsed))
+                : Math.max(1, Math.floor(parsed * info.fps + 0.05));
+            const clampedF = Math.min(rawTargetF, availF);
+            let targetF;
+            if (availF < minValid) {
+                targetF = Math.max(1, clampedF);
+            } else if (clampedF < minValid) {
+                targetF = minValid;
+            } else {
+                targetF = snapFrameCountFloor(clampedF, info.snapSpec.step, info.snapSpec.offset);
+            }
+            newEndSec = Math.min(info.dur, info.startSec + targetF / info.fps);
+        } else {
+            const minSecGap = Math.min(info.dur, 1.0 / Math.max(1.0, info.fps));
+            const targetSec = isFrameUnit
+                ? (Math.max(1, Math.round(parsed)) / info.fps)
+                : Math.max(minSecGap, parsed);
+            newEndSec = Math.min(info.dur, Math.max(info.startSec + minSecGap, info.startSec + targetSec));
+        }
+
+        if (seekClamp) {
+            commitTrimRangeSec(info.startSec, newEndSec, info.dur, false);
+        } else {
+            state.trimEnd = clampNum(newEndSec / info.dur, Math.min(1, state.trimStart + 1e-4), 1, 1);
+            redrawOverlay();
+            persistState(node, state);
+            node.setDirtyCanvas?.(true, true);
+        }
+    };
+
+    trimUnitBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.trimInputUnit = state.trimInputUnit === "time" ? "frame" : "time";
+        redrawOverlay();
+        persistState(node, state);
+        node.setDirtyCanvas?.(true, true);
+    });
+
+    trimResetBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.trimStart = 0.0;
+        state.trimEnd = 1.0;
+        if (getFrameSnapSpec(state).enabled) {
+            applyFrameSnapToTrim("start");
+        }
+        redrawOverlay();
+        forceSyncTrimBoxInputs();
+        persistState(node, state);
+        node.setDirtyCanvas?.(true, true);
+    });
+
+    const bindTrimBoxEvents = (box, onApply, onStep) => {
+        box.inp.addEventListener("change", () => onApply(box.inp.value, true));
+        box.inp.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+                e.preventDefault();
+                onApply(box.inp.value, true);
+                box.inp.blur();
+            } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                onStep(1, Boolean(e.shiftKey));
+                forceSyncTrimBoxInputs();
+            } else if (e.key === "ArrowDown") {
+                e.preventDefault();
+                onStep(-1, Boolean(e.shiftKey));
+                forceSyncTrimBoxInputs();
+            }
+        });
+    };
+    bindTrimBoxEvents(trimStartBox, applyTrimStartValue, stepTrimStart);
+    bindTrimBoxEvents(trimEndBox, applyTrimEndValue, stepTrimEndOrDuration);
+    bindTrimBoxEvents(trimDurBox, applyTrimDurationValue, stepTrimEndOrDuration);
+
+    attachHorizontalDragNumber(trimStartBox.inp, {
+        min: 0,
+        max: 10000000,
+        step: () => (state.trimInputUnit !== "time" ? 1 : 0.1),
+        pxPerStep: 4,
+        onDragChange: (val) => {
+            if (document.activeElement === trimStartBox.inp) trimStartBox.inp.blur();
+            applyTrimStartValue(val, true);
+        },
+        onDragEnd: () => applyTrimStartValue(trimStartBox.inp.value, true),
+    });
+    attachHorizontalDragNumber(trimEndBox.inp, {
+        min: 0,
+        max: 10000000,
+        step: () => {
+            const snapSpec = getFrameSnapSpec(state);
+            if (state.trimInputUnit !== "time") {
+                return snapSpec.enabled ? snapSpec.step : 1;
+            }
+            return snapSpec.enabled ? (snapSpec.step / Math.max(1, activeFps())) : 0.1;
+        },
+        pxPerStep: 5,
+        onDragChange: (val) => {
+            if (document.activeElement === trimEndBox.inp) trimEndBox.inp.blur();
+            applyTrimEndValue(val, true);
+        },
+        onDragEnd: () => applyTrimEndValue(trimEndBox.inp.value, true),
+    });
+    attachHorizontalDragNumber(trimDurBox.inp, {
+        min: 0,
+        max: 10000000,
+        step: () => {
+            const snapSpec = getFrameSnapSpec(state);
+            if (state.trimInputUnit !== "time") {
+                return snapSpec.enabled ? snapSpec.step : 1;
+            }
+            return snapSpec.enabled ? (snapSpec.step / Math.max(1, activeFps())) : 0.1;
+        },
+        pxPerStep: 5,
+        onDragChange: (val) => {
+            if (document.activeElement === trimDurBox.inp) trimDurBox.inp.blur();
+            applyTrimDurationValue(val, true);
+        },
+        onDragEnd: () => applyTrimDurationValue(trimDurBox.inp.value, true),
+    });
+
+        trimRangeBar.addEventListener("pointerdown", (e) => {
         if (e.button !== 0) return;
         e.stopPropagation();
         e.preventDefault();
