@@ -42,7 +42,7 @@ A video loader with inline playback preview, visual crop box, trimming, and inde
 * **Filmstrip Toggle (`🎞 ON` / `🎞 OFF`):** Toggle timeline thumbnails on/off. Turning `🎞 OFF` skips background seek rendering and switches to a slim ruler bar for lighter loading and resizing.
 * **Real-Time Color Grading Side Panel (`🎨`):** Collapsible side panel beside the preview with 8 sRGB-matched parameters (**Exposure, Brightness, Contrast, Gamma, Saturation, Hue, Temperature, Tint**), live GPU SVG preview, one-click Before/After toggle (`Color: ON` / `OFF`), double-click per-item reset, and VRAM-safe GPU (CUDA/MPS) chunked backend acceleration.
 * **Audio Output Mute (`Out: ON` / `Out: OFF`):** Independent from preview speaker mute (`🔊`/`🔇`). Setting `Out: OFF` skips audio decoding, outputs **`None`** on `audio`, and strips audio from `video`.
-* **Chunked Upload Support:** Safely uploads large video files in chunks.
+* **Low-RAM Pre-Allocated Frame Loading & Chunked Upload:** Pre-allocates the output `float32` tensor directly during frame decoding (avoiding 2× RAM spikes on long videos), streams fallback MP4 exports in memory-bounded chunks, and safely uploads large video files in chunks.
 * **Outputs:** `images`, `audio`, `video`, `duration`, `frame_count`, `fps`.
 
 #### 3. `jvX-Audio Loader` (`jvX_AudioLoader`)
@@ -89,7 +89,7 @@ An execution gate built on `ExecutionBlocker`.
 #### 8. `jvX-Preview Video` (`jvX_PreviewVideo`)
 A lightweight inline video + audio preview player with on-demand MP4 download.
 * Streams JPEG frames and WAV audio from an in-memory cache with parallel prefetching for smooth playback and seeking, with a one-click reload button (`↻`) to force-refresh frames & audio.
-* **On-Demand Full-Resolution MP4 Download (`⬇`) & Low-RAM Stability:** Uses chunked in-place `float32 → uint8` conversion with automatic cache GC to prevent RAM spikes on long videos, and encodes full-resolution H.264 + AAC MP4 with capped CPU threads (`-threads 4`) only when clicked.
+* **On-Demand Full-Resolution MP4 Download (`⬇`) & Low-RAM Stability:** Uses chunked in-place `float32 → uint8` conversion, retains uncompressed raw frames only for the latest preview (`_PREVIEW_VIDEO_MAX_RAW_CACHE = 1`) with automatic cache GC to prevent RAM buildup across runs, and encodes full-resolution H.264 + AAC MP4 with capped CPU threads (`-threads 4`) only when clicked.
 
 ---
 

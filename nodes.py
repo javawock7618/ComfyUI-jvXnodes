@@ -932,12 +932,15 @@ class VideoLoaderNode:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, f_start)
             next_read_pos = f_start
             last_decoded_idx = -1
-            last_rgb = None
-            collected = []
+            last_rgb_slot = None
+            frames_tensor = None
+            written = 0
+            target_len = len(sample_indices)
 
             for target_idx in sample_indices:
-                if target_idx == last_decoded_idx and last_rgb is not None:
-                    collected.append(last_rgb.copy())
+                if target_idx == last_decoded_idx and last_rgb_slot is not None and frames_tensor is not None:
+                    frames_tensor[written].copy_(last_rgb_slot)
+                    written += 1
                     continue
 
                 skip = target_idx - next_read_pos
@@ -953,20 +956,32 @@ class VideoLoaderNode:
                 ok, bgr = cap.read()
                 next_read_pos += 1
                 if not ok or bgr is None:
-                    if last_rgb is not None:
-                        collected.append(last_rgb.copy())
+                    if last_rgb_slot is not None and frames_tensor is not None:
+                        frames_tensor[written].copy_(last_rgb_slot)
+                        written += 1
                     continue
-                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
+                rgb_u8 = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                if frames_tensor is None:
+                    fh, fw = int(rgb_u8.shape[0]), int(rgb_u8.shape[1])
+                    frames_tensor = torch.empty((target_len, fh, fw, 3), dtype=torch.float32)
+                slot = frames_tensor[written]
+                slot.copy_(torch.from_numpy(rgb_u8))
+                slot.mul_(1.0 / 255.0)
                 last_decoded_idx = target_idx
-                last_rgb = rgb
-                collected.append(rgb)
+                last_rgb_slot = slot
+                written += 1
+            last_rgb_slot = None
         finally:
             cap.release()
 
-        if not collected:
-            collected.append(np.zeros((64, 64, 3), dtype=np.float32))
+        if frames_tensor is None or written <= 0:
+            frames_tensor = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
+        elif written < frames_tensor.shape[0]:
+            trimmed_frames = frames_tensor[:written].clone()
+            del frames_tensor
+            frames_tensor = trimmed_frames
+            gc.collect()
 
-        frames_tensor = torch.from_numpy(np.stack(collected, axis=0))
         if crop_enabled:
             frames_tensor = _crop_video_frames(frames_tensor, crop_cfg, aspect_ratio)
         color_cfg = state.get("color") if isinstance(state.get("color"), dict) else None
@@ -1006,9 +1021,16 @@ class VideoLoaderNode:
             writer = cv2.VideoWriter(out_mp4, cv2.VideoWriter_fourcc(*"mp4v"), target_fps, (ew, eh))
             if writer.isOpened():
                 try:
-                    u8 = (torch.clamp(frames_tensor[:, :eh, :ew, :], 0.0, 1.0) * 255.0).to(torch.uint8).cpu().numpy()
-                    for i in range(u8.shape[0]):
-                        writer.write(cv2.cvtColor(u8[i], cv2.COLOR_RGB2BGR))
+                    n_fr = int(frames_tensor.shape[0])
+                    chunk_size = max(4, min(_STREAM_UINT8_CHUNK_FRAMES, (128 * 1024 * 1024) // max(1, ew * eh * 3 * 4)))
+                    for chunk_idx, start_i in enumerate(range(0, n_fr, chunk_size)):
+                        end_i = min(n_fr, start_i + chunk_size)
+                        chunk_np = _tensor_chunk_to_rgb_u8(frames_tensor[start_i:end_i], eh, ew)
+                        for j in range(chunk_np.shape[0]):
+                            writer.write(cv2.cvtColor(chunk_np[j], cv2.COLOR_RGB2BGR))
+                        del chunk_np
+                        if (chunk_idx & 15) == 15:
+                            gc.collect()
                 finally:
                     writer.release()
                 if os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 0:
@@ -1843,11 +1865,10 @@ class MultiSwitchNode:
 
 
 
-
 _PREVIEW_VIDEO_CACHE: dict[str, dict] = {}
 _PREVIEW_VIDEO_CACHE_ORDER: list[str] = []
 _PREVIEW_VIDEO_MAX_CACHE = 6
-_PREVIEW_VIDEO_MAX_RAW_CACHE = 2
+_PREVIEW_VIDEO_MAX_RAW_CACHE = 1
 _PREVIEW_VIDEO_MAX_DIM = 1280
 
 
