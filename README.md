@@ -89,7 +89,7 @@ An execution gate built on `ExecutionBlocker`.
 #### 8. `jvX-Preview Video` (`jvX_PreviewVideo`)
 A lightweight inline video + audio preview player with on-demand MP4 download.
 * Streams JPEG frames and WAV audio from an in-memory cache with parallel prefetching for smooth playback and seeking, with a one-click reload button (`↻`) to force-refresh frames & audio.
-* **On-Demand Full-Resolution MP4 Download (`⬇`):** Encodes and downloads a full-resolution H.264 + AAC MP4 only when clicked, keeping normal preview execution fast.
+* **On-Demand Full-Resolution MP4 Download (`⬇`) & Low-RAM Stability:** Uses chunked in-place `float32 → uint8` conversion with automatic cache GC to prevent RAM spikes on long videos, and encodes full-resolution H.264 + AAC MP4 with capped CPU threads (`-threads 4`) only when clicked.
 
 ---
 
@@ -124,7 +124,7 @@ Receives `result_prompts` (list) from an LLM or downstream processor, pushes the
 #### 13. `jvX-Video Saver` (`jvX_VideoSaver`)
 Combines ComfyUI's native `Create Video` and `Save Video` into a single node with GPU-accelerated encoding.
 * **Direct `IMAGE` + `AUDIO` Input:** Accepts `images`, optional `audio`, `fps`, and `filename_prefix` directly—no intermediate `Create Video` node required.
-* **GPU Hardware-Accelerated Fast Path:** Automatically detects and prioritizes GPU hardware encoders (**NVENC / AMF / QSV / VideoToolbox / Media Foundation**) with 16-frame chunked streaming for fast, low-memory exports on long videos (sRGB 8-bit 4:2:0 MP4 / MKV / MOV), while preserving workflow metadata and AAC audio.
+* **GPU Hardware-Accelerated Fast Path & Low-RAM Streaming:** Automatically detects and prioritizes GPU hardware encoders (**NVENC / AMF / QSV / VideoToolbox / Media Foundation**) with memory-bounded chunked in-place `float32 → uint8` streaming, capped CPU threads (`-threads 4`), and periodic GC across both GPU and CPU fallback paths (PyAV / ffmpeg / OpenCV) for stable, low-RAM exports on long videos while preserving workflow metadata and AAC audio.
 * **Full Native Encoding Options & Fallback:** Dynamically exposes ComfyUI's native `format` (container) and `codec` options alongside `bit_depth` (`auto` / `8` / `10`), `color_space` (`sRGB` / `HDR` / `HDR PQ`), and `chroma_subsampling` (`auto` / `444` / `422` / `420`), automatically falling back to native `save_to` (for HDR / 10-bit / 4:4:4 / ProRes / VP9 / WebM / CPU) and PyAV / ffmpeg / OpenCV.
 * **Inline Preview & Quick Open:** Plays saved videos directly inside the node with one-click buttons to open in the OS external player or reveal the file in its folder.
 
@@ -140,6 +140,7 @@ An interactive multi-layer non-linear video, image, text, and audio timeline edi
 * **Text Clips with OS Installed Fonts (`+ Text`):** Add multi-line text overlays with searchable OS installed fonts, font size, alignment (`left` / `center` / `right`), text color, outline stroke color/width, and background box color/opacity—previewed live via Web FontFace and rendered identically on the backend.
 * **Project Management & Undo/Redo:** Save and load lightweight `.jvxstudio.json` project files via `💾 Save` / `📂 Load` (or drag & drop directly onto the node), clear & reset via `📄 New` with an in-app ComfyUI confirmation dialog, and step through up to 50 history states with `↶` / `↷` buttons or `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`.
 * **Precision Editing, Performance & Shortcuts:** Magnetic edge snapping with hard non-overlapping collision, intentional gap support (rendered as black frames), per-video-clip filmstrip toggle (`🎞`), gray-out trim handles, `[In` / `Out]` / `↺Trim` buttons, `Dur` Out-point trimming, top-right zoom bar (`−` / `Fit` / `+`), `Ctrl + Wheel` zoom, `Shift + Wheel` horizontal scroll, `Space` play/pause, `←` / `→` frame stepping (`Shift` for ±5 frames), and optimized backend frame decoding & compositing.
+* **Direct Low-RAM MP4 Streaming Export (`🎬 Export MP4 (Stream)`):** Export long timelines (e.g., 720p/1080p 10+ min) directly to MP4 (`H.264` / `HEVC`, saved under `ComfyUI/output/`) in constant low RAM without expanding all frames into an `IMAGE` tensor. Uses pre-allocated frame decoding, in-place chunked `uint8` conversion, capped CPU threads (`-threads 4`), and periodic GC, streaming through GPU hardware encoders (**NVENC / AMF / QSV / VideoToolbox / Media Foundation**, with automatic CPU `libx264`/`libx265` & PyAV fallback), with live progress bar, `✕ Cancel`, and post-export `▶ Open` / `📁 Folder` buttons.
 * **Outputs:** `images`, `audio`, `fps`.
 
 ---

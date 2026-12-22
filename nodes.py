@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import json
 import math
 import os
@@ -1930,8 +1931,10 @@ def _cleanup_preview_mp4(entry: dict | None) -> None:
 
 
 def _store_preview_cache(cache_id: str, entry: dict) -> None:
+    freed_mem = False
     if cache_id in _PREVIEW_VIDEO_CACHE:
         _cleanup_preview_mp4(_PREVIEW_VIDEO_CACHE.get(cache_id))
+        freed_mem = True
         try:
             _PREVIEW_VIDEO_CACHE_ORDER.remove(cache_id)
         except ValueError:
@@ -1942,12 +1945,16 @@ def _store_preview_cache(cache_id: str, entry: dict) -> None:
         oldest = _PREVIEW_VIDEO_CACHE_ORDER.pop(0)
         old_entry = _PREVIEW_VIDEO_CACHE.pop(oldest, None)
         _cleanup_preview_mp4(old_entry)
+        freed_mem = True
     # Free uncompressed raw_frames on older entries beyond _PREVIEW_VIDEO_MAX_RAW_CACHE to bound RAM usage
     if len(_PREVIEW_VIDEO_CACHE_ORDER) > _PREVIEW_VIDEO_MAX_RAW_CACHE:
         for older_id in _PREVIEW_VIDEO_CACHE_ORDER[:-_PREVIEW_VIDEO_MAX_RAW_CACHE]:
             older_entry = _PREVIEW_VIDEO_CACHE.get(older_id)
             if isinstance(older_entry, dict) and older_entry.get("raw_frames") is not None:
                 older_entry["raw_frames"] = None
+                freed_mem = True
+    if freed_mem:
+        gc.collect()
 
 
 def _encode_preview_mp4_pyav(frames_u8: np.ndarray, audio_np, audio_sr: int, fps: float, out_path: str, metadata: dict | None = None) -> bool:
@@ -1977,7 +1984,7 @@ def _encode_preview_mp4_pyav(frames_u8: np.ndarray, audio_np, audio_sr: int, fps
             v_stream.height = int(eh)
             v_stream.pix_fmt = "yuv420p"
             if vcodec == "libx264":
-                v_stream.options = {"crf": "18", "preset": "veryfast"}
+                v_stream.options = {"crf": "18", "preset": "veryfast", "threads": str(_get_ffmpeg_cpu_threads(4))}
 
             a_stream = None
             resampler = None
@@ -2057,15 +2064,22 @@ def _encode_preview_mp4_ffmpeg(frames_u8: np.ndarray, audio_np, audio_sr: int, f
     if not ffmpeg_exe:
         return False
 
+    import threading
+
     _, h, w, _ = frames_u8.shape
     ew = w - (w % 2) if w > 2 else max(2, w)
     eh = h - (h % 2) if h > 2 else max(2, h)
+    cpu_threads = _get_ffmpeg_cpu_threads(4)
     tmp_wav = None
     tmp_meta = None
+    proc = None
     try:
         cmd = [
             ffmpeg_exe,
             "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-threads", str(cpu_threads),
             "-f", "rawvideo",
             "-vcodec", "rawvideo",
             "-s", f"{ew}x{eh}",
@@ -2106,6 +2120,7 @@ def _encode_preview_mp4_ffmpeg(frames_u8: np.ndarray, audio_np, audio_sr: int, f
 
         cmd.extend([
             "-c:v", "libx264",
+            "-threads", str(cpu_threads),
             "-pix_fmt", "yuv420p",
             "-preset", "veryfast",
             "-crf", "18",
@@ -2118,13 +2133,29 @@ def _encode_preview_mp4_ffmpeg(frames_u8: np.ndarray, audio_np, audio_sr: int, f
         cmd.append(out_path)
 
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+        def _drain(pipe):
+            try:
+                pipe.read()
+            except Exception:
+                pass
+
+        t_err = threading.Thread(target=_drain, args=(proc.stderr,), daemon=True)
+        t_err.start()
+
         assert proc.stdin is not None
         for i in range(frames_u8.shape[0]):
             proc.stdin.write(np.ascontiguousarray(frames_u8[i, :eh, :ew, :]).tobytes())
         proc.stdin.close()
         proc.wait(timeout=180)
+        t_err.join(timeout=5)
         return proc.returncode == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0
     except Exception:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
         return False
     finally:
         if tmp_wav and os.path.isfile(tmp_wav):
@@ -2383,18 +2414,24 @@ class PreviewVideoNode:
         if frames.ndim != 4 or frames.shape[0] <= 0:
             return {"ui": {"jvx_preview_video": []}}
 
-        _, orig_h, orig_w, c = frames.shape
-        if c > 3:
-            frames = frames[..., :3]
-        elif c == 1:
-            frames = frames.repeat(1, 1, 1, 3)
+        frame_count, orig_h, orig_w, _ = frames.shape
+        frame_count = int(frame_count)
+        orig_h = int(orig_h)
+        orig_w = int(orig_w)
 
-        frames_u8 = np.ascontiguousarray(
-            (torch.clamp(frames.to(torch.float32), 0.0, 1.0) * 255.0).round().to(torch.uint8).cpu().numpy()
-        )
-        frame_count = int(frames_u8.shape[0])
-
-        jpeg_frames = [_encode_frame_jpeg(frames_u8[i], quality=82) for i in range(frame_count)]
+        # Pre-allocate uint8 buffer and convert in memory-bounded chunks (avoids 3x float32 spike)
+        frames_u8 = np.empty((frame_count, orig_h, orig_w, 3), dtype=np.uint8)
+        jpeg_frames = []
+        chunk_size = max(4, min(_STREAM_UINT8_CHUNK_FRAMES, (128 * 1024 * 1024) // max(1, orig_h * orig_w * 3 * 4)))
+        for chunk_idx, start_i in enumerate(range(0, frame_count, chunk_size)):
+            end_i = min(frame_count, start_i + chunk_size)
+            chunk_np = _tensor_chunk_to_rgb_u8(frames[start_i:end_i], orig_h, orig_w)
+            frames_u8[start_i:end_i] = chunk_np
+            for j in range(chunk_np.shape[0]):
+                jpeg_frames.append(_encode_frame_jpeg(chunk_np[j], quality=82))
+            del chunk_np
+            if (chunk_idx & 15) == 15:
+                gc.collect()
 
         audio_np, audio_sr = _extract_audio_numpy(audio)
         wav_bytes = None
@@ -3328,6 +3365,321 @@ _register_video_saver_routes()
 
 
 
+_STREAM_UINT8_CHUNK_FRAMES = 32
+
+
+def _get_ffmpeg_cpu_threads(max_threads: int = 4) -> int:
+    try:
+        cnt = os.cpu_count() or max_threads
+    except Exception:
+        cnt = max_threads
+    return max(1, min(int(max_threads), int(cnt)))
+
+
+def _tensor_chunk_to_rgb_u8(chunk_bhwc: torch.Tensor, eh: int, ew: int) -> np.ndarray:
+    """Convert a small [B, H, W, C] frame slice to contiguous RGB uint8 [B, eh, ew, 3]
+    using in-place float32 ops on CPU to avoid 3x temporary float32 memory spikes.
+    """
+    sl = chunk_bhwc[:, :eh, :ew, :3].detach()
+    if sl.shape[-1] == 1:
+        sl = sl.expand(-1, -1, -1, 3)
+    if sl.dtype == torch.uint8:
+        return np.ascontiguousarray(sl.cpu().numpy())
+    buf = sl.to(device="cpu", dtype=torch.float32, copy=True)
+    buf.nan_to_num_(nan=0.0, posinf=1.0, neginf=0.0).clamp_(0.0, 1.0).mul_(255.0).round_()
+    out_u8 = np.ascontiguousarray(buf.to(torch.uint8).numpy())
+    del buf
+    return out_u8
+
+
+def _encode_video_stream_pyav(
+    frames_bhwc: torch.Tensor,
+    audio_np,
+    audio_sr: int,
+    fps: float,
+    out_path: str,
+    metadata: dict | None = None,
+    pbar=None,
+) -> bool:
+    """Memory-safe chunked PyAV MP4 (H.264 + AAC) fallback encoder with CPU thread cap."""
+    if not HAS_AV or av is None:
+        return False
+    from fractions import Fraction
+
+    frame_count, h, w, _ = frames_bhwc.shape
+    ew = w - (w % 2) if w > 2 else max(2, w)
+    eh = h - (h % 2) if h > 2 else max(2, h)
+    rate_frac = Fraction(float(fps)).limit_denominator(10000)
+    cpu_threads = _get_ffmpeg_cpu_threads(4)
+    chunk_size = max(4, min(_STREAM_UINT8_CHUNK_FRAMES, (128 * 1024 * 1024) // max(1, ew * eh * 3 * 4)))
+
+    for vcodec in ("libx264", "h264", "libopenh264"):
+        container = None
+        try:
+            try:
+                container = av.open(out_path, mode="w", format="mp4", options={"movflags": "faststart"})
+            except TypeError:
+                container = av.open(out_path, mode="w", format="mp4")
+            if isinstance(metadata, dict) and metadata:
+                try:
+                    container.metadata["comment"] = json.dumps(metadata, ensure_ascii=False)
+                except Exception:
+                    pass
+            v_stream = container.add_stream(vcodec, rate=rate_frac)
+            v_stream.width = int(ew)
+            v_stream.height = int(eh)
+            v_stream.pix_fmt = "yuv420p"
+            if vcodec == "libx264":
+                v_stream.options = {"crf": "18", "preset": "veryfast", "threads": str(cpu_threads)}
+
+            a_stream = None
+            resampler = None
+            target_sr = int(audio_sr)
+            if audio_np is not None and audio_np.shape[1] > 0:
+                ch = int(audio_np.shape[0])
+                layout = "mono" if ch == 1 else "stereo"
+                try:
+                    a_stream = container.add_stream("aac", rate=target_sr)
+                except Exception:
+                    target_sr = 44100
+                    a_stream = container.add_stream("aac", rate=target_sr)
+                try:
+                    a_stream.layout = layout
+                except Exception:
+                    pass
+                resampler = av.AudioResampler(format="fltp", layout=layout, rate=target_sr)
+
+            for chunk_idx, start_i in enumerate(range(0, frame_count, chunk_size)):
+                end_i = min(frame_count, start_i + chunk_size)
+                chunk_np = _tensor_chunk_to_rgb_u8(frames_bhwc[start_i:end_i], eh, ew)
+                for j in range(chunk_np.shape[0]):
+                    vf = av.VideoFrame.from_ndarray(chunk_np[j], format="rgb24")
+                    for pkt in v_stream.encode(vf):
+                        container.mux(pkt)
+                del chunk_np
+                if (chunk_idx & 15) == 15:
+                    gc.collect()
+                if pbar is not None:
+                    try:
+                        pbar.update_absolute(end_i, frame_count)
+                    except Exception:
+                        pass
+            for pkt in v_stream.encode(None):
+                container.mux(pkt)
+
+            if a_stream is not None and resampler is not None and audio_np is not None:
+                ch = int(audio_np.shape[0])
+                layout = "mono" if ch == 1 else "stereo"
+                total_samples = int(audio_np.shape[1])
+                a_chunk = max(1024, int(audio_sr // 4))
+                pts_cursor = 0
+                for start in range(0, total_samples, a_chunk):
+                    seg = np.ascontiguousarray(audio_np[:, start : start + a_chunk], dtype=np.float32)
+                    af = av.AudioFrame.from_ndarray(seg, format="fltp", layout=layout)
+                    af.sample_rate = int(audio_sr)
+                    af.pts = pts_cursor
+                    pts_cursor += int(seg.shape[1])
+                    for r_af in resampler.resample(af):
+                        for pkt in a_stream.encode(r_af):
+                            container.mux(pkt)
+                for r_af in resampler.resample(None):
+                    for pkt in a_stream.encode(r_af):
+                        container.mux(pkt)
+                for pkt in a_stream.encode(None):
+                    container.mux(pkt)
+
+            container.close()
+            container = None
+            if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+                return True
+        except Exception:
+            if container is not None:
+                try:
+                    container.close()
+                except Exception:
+                    pass
+            try:
+                if os.path.isfile(out_path):
+                    os.remove(out_path)
+            except Exception:
+                pass
+    return False
+
+
+def _encode_video_stream_ffmpeg(
+    frames_bhwc: torch.Tensor,
+    audio_np,
+    audio_sr: int,
+    fps: float,
+    out_path: str,
+    metadata: dict | None = None,
+    pbar=None,
+) -> bool:
+    """Memory-safe chunked CPU FFmpeg MP4 (libx264 + AAC) fallback encoder with -threads cap."""
+    import subprocess
+    import threading
+
+    ffmpeg_exe = _find_ffmpeg_executable()
+    if not ffmpeg_exe:
+        return False
+
+    frame_count, h, w, _ = frames_bhwc.shape
+    ew = w - (w % 2) if w > 2 else max(2, w)
+    eh = h - (h % 2) if h > 2 else max(2, h)
+    cpu_threads = _get_ffmpeg_cpu_threads(4)
+    chunk_size = max(4, min(_STREAM_UINT8_CHUNK_FRAMES, (128 * 1024 * 1024) // max(1, ew * eh * 3 * 4)))
+    tmp_wav = None
+    tmp_meta = None
+    proc = None
+    try:
+        cmd = [
+            ffmpeg_exe,
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-threads", str(cpu_threads),
+            "-f", "rawvideo",
+            "-vcodec", "rawvideo",
+            "-s", f"{ew}x{eh}",
+            "-pix_fmt", "rgb24",
+            "-r", f"{float(fps):.6f}",
+            "-i", "-",
+        ]
+        meta_input_idx = None
+        next_idx = 1
+        if audio_np is not None and audio_np.shape[1] > 0:
+            tmp_wav = out_path + ".wav"
+            with open(tmp_wav, "wb") as wf:
+                wf.write(_build_wav_bytes(audio_np, audio_sr))
+            cmd.extend(["-i", tmp_wav])
+            next_idx += 1
+
+        if isinstance(metadata, dict) and metadata:
+            try:
+                comment_json = json.dumps(metadata, ensure_ascii=False)
+                esc = (
+                    comment_json
+                    .replace("\\", "\\\\")
+                    .replace("=", "\\=")
+                    .replace(";", "\\;")
+                    .replace("#", "\\#")
+                    .replace("\n", "\\\n")
+                )
+                tmp_meta = out_path + ".ffmeta"
+                with open(tmp_meta, "w", encoding="utf-8") as mf:
+                    mf.write(";FFMETADATA1\n")
+                    mf.write(f"comment={esc}\n")
+                cmd.extend(["-f", "ffmetadata", "-i", tmp_meta])
+                meta_input_idx = next_idx
+                next_idx += 1
+            except Exception:
+                tmp_meta = None
+                meta_input_idx = None
+
+        cmd.extend([
+            "-c:v", "libx264",
+            "-threads", str(cpu_threads),
+            "-pix_fmt", "yuv420p",
+            "-preset", "veryfast",
+            "-crf", "18",
+            "-movflags", "+faststart",
+        ])
+        if tmp_wav is not None:
+            cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+        if meta_input_idx is not None:
+            cmd.extend(["-map_metadata", str(meta_input_idx)])
+        cmd.append(out_path)
+
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+        def _drain(pipe):
+            try:
+                pipe.read()
+            except Exception:
+                pass
+
+        t_err = threading.Thread(target=_drain, args=(proc.stderr,), daemon=True)
+        t_err.start()
+
+        assert proc.stdin is not None
+        for chunk_idx, start_i in enumerate(range(0, frame_count, chunk_size)):
+            end_i = min(frame_count, start_i + chunk_size)
+            chunk_np = _tensor_chunk_to_rgb_u8(frames_bhwc[start_i:end_i], eh, ew)
+            proc.stdin.write(chunk_np.tobytes())
+            del chunk_np
+            if (chunk_idx & 15) == 15:
+                gc.collect()
+            if pbar is not None:
+                try:
+                    pbar.update_absolute(end_i, frame_count)
+                except Exception:
+                    pass
+        proc.stdin.close()
+        proc.wait(timeout=300)
+        t_err.join(timeout=5)
+        return proc.returncode == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0
+    except Exception:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        return False
+    finally:
+        for tmp_p in (tmp_wav, tmp_meta):
+            if tmp_p and os.path.isfile(tmp_p):
+                try:
+                    os.remove(tmp_p)
+                except Exception:
+                    pass
+
+
+def _encode_video_stream_cv2(
+    frames_bhwc: torch.Tensor,
+    fps: float,
+    out_path: str,
+    pbar=None,
+) -> bool:
+    """Memory-safe chunked OpenCV MP4 fallback encoder."""
+    if not HAS_CV2 or cv2 is None:
+        return False
+    frame_count, h, w, _ = frames_bhwc.shape
+    ew = w - (w % 2) if w > 2 else max(2, w)
+    eh = h - (h % 2) if h > 2 else max(2, h)
+    chunk_size = max(4, min(_STREAM_UINT8_CHUNK_FRAMES, (128 * 1024 * 1024) // max(1, ew * eh * 3 * 4)))
+    for fourcc_str in ("avc1", "H264", "mp4v"):
+        writer = None
+        try:
+            writer = cv2.VideoWriter(out_path, cv2.VideoWriter_fourcc(*fourcc_str), float(fps), (int(ew), int(eh)))
+            if not writer.isOpened():
+                writer.release()
+                continue
+            for chunk_idx, start_i in enumerate(range(0, frame_count, chunk_size)):
+                end_i = min(frame_count, start_i + chunk_size)
+                chunk_np = _tensor_chunk_to_rgb_u8(frames_bhwc[start_i:end_i], eh, ew)
+                for j in range(chunk_np.shape[0]):
+                    writer.write(cv2.cvtColor(chunk_np[j], cv2.COLOR_RGB2BGR))
+                del chunk_np
+                if (chunk_idx & 15) == 15:
+                    gc.collect()
+                if pbar is not None:
+                    try:
+                        pbar.update_absolute(end_i, frame_count)
+                    except Exception:
+                        pass
+            writer.release()
+            writer = None
+            if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+                return True
+        except Exception:
+            if writer is not None:
+                try:
+                    writer.release()
+                except Exception:
+                    pass
+    return False
+
+
 _GPU_FFMPEG_EXE_CACHE: list = []  # [exe_or_None]
 _GPU_FFMPEG_ENCODERS_CACHE: dict[str, set[str]] = {}
 
@@ -3475,13 +3827,15 @@ def _encode_video_gpu_ffmpeg(
             except Exception:
                 tmp_meta = None
 
-        chunk_size = 16
+        cpu_threads = _get_ffmpeg_cpu_threads(4)
+        chunk_size = max(4, min(32, (128 * 1024 * 1024) // max(1, ew * eh * 3 * 4)))
         for encoder in candidates:
             cmd = [
                 ffmpeg_exe,
                 "-y",
                 "-hide_banner",
                 "-loglevel", "error",
+                "-threads", str(cpu_threads),
                 "-f", "rawvideo",
                 "-vcodec", "rawvideo",
                 "-s", f"{ew}x{eh}",
@@ -3525,15 +3879,13 @@ def _encode_video_gpu_ffmpeg(
                 t_err.start()
 
                 assert proc.stdin is not None
-                for start_i in range(0, frame_count, chunk_size):
+                for chunk_idx, start_i in enumerate(range(0, frame_count, chunk_size)):
                     end_i = min(frame_count, start_i + chunk_size)
-                    chunk = frames_bhwc[start_i:end_i, :eh, :ew, :3]
-                    if chunk.dtype != torch.uint8:
-                        chunk_u8 = (torch.clamp(chunk.to(torch.float32), 0.0, 1.0) * 255.0).round().to(torch.uint8)
-                    else:
-                        chunk_u8 = chunk
-                    raw_bytes = np.ascontiguousarray(chunk_u8.cpu().numpy()).tobytes()
-                    proc.stdin.write(raw_bytes)
+                    chunk_np = _tensor_chunk_to_rgb_u8(frames_bhwc[start_i:end_i], eh, ew)
+                    proc.stdin.write(chunk_np.tobytes())
+                    del chunk_np
+                    if (chunk_idx & 15) == 15:
+                        gc.collect()
                     if pbar is not None:
                         try:
                             pbar.update_absolute(end_i, frame_count)
@@ -3634,18 +3986,16 @@ def _encode_video_gpu_pyav(
                     pass
                 resampler = av.AudioResampler(format="fltp", layout=layout, rate=target_sr)
 
-            for start_i in range(0, frame_count, chunk_size):
+            for chunk_idx, start_i in enumerate(range(0, frame_count, chunk_size)):
                 end_i = min(frame_count, start_i + chunk_size)
-                chunk = frames_bhwc[start_i:end_i, :eh, :ew, :3]
-                if chunk.dtype != torch.uint8:
-                    chunk_u8 = (torch.clamp(chunk.to(torch.float32), 0.0, 1.0) * 255.0).round().to(torch.uint8)
-                else:
-                    chunk_u8 = chunk
-                chunk_np = np.ascontiguousarray(chunk_u8.cpu().numpy())
+                chunk_np = _tensor_chunk_to_rgb_u8(frames_bhwc[start_i:end_i], eh, ew)
                 for j in range(chunk_np.shape[0]):
                     vf = av.VideoFrame.from_ndarray(chunk_np[j], format="rgb24")
                     for pkt in v_stream.encode(vf):
                         container.mux(pkt)
+                del chunk_np
+                if (chunk_idx & 15) == 15:
+                    gc.collect()
                 if pbar is not None:
                     try:
                         pbar.update_absolute(end_i, frame_count)
@@ -3846,6 +4196,8 @@ class VideoSaverNode:
                 saved_ok, used_encoder_label = _encode_video_gpu_pyav(
                     frames, audio_np, audio_sr, safe_fps, full_path, ext, codec_family, metadata=saved_metadata, pbar=pbar
                 )
+            del audio_np
+            gc.collect()
             if saved_ok:
                 elapsed = _time.perf_counter() - t_save_start
                 print(f"[jvX-Video Saver] Saved {int(frame_count)} frames via GPU ({used_encoder_label}) in {elapsed:.2f}s")
@@ -3921,21 +4273,20 @@ class VideoSaverNode:
             except Exception as e:
                 print(f"[jvX-Video Saver] Native save_to fallback triggered: {e}")
                 saved_ok = False
-        # 2. Fallback to PyAV / ffmpeg / OpenCV encoder (MP4/H.264) with workflow metadata embedded
+        # 2. Fallback to chunked streaming PyAV / ffmpeg / OpenCV encoder (no full-frame float32->uint8 spike)
         if not saved_ok:
-            rgb_frames = frames[..., :3] if frames.shape[-1] > 3 else frames
-            frames_u8 = np.ascontiguousarray(
-                (torch.clamp(rgb_frames.to(torch.float32), 0.0, 1.0) * 255.0).round().to(torch.uint8).cpu().numpy()
-            )
-            audio_np, audio_sr = _extract_audio_numpy(audio)
+            gc.collect()
+            audio_np, audio_sr = _extract_audio_numpy(audio) if has_audio else (None, 44100)
             if ext != "mp4":
                 file_name = f"{filename}_{counter:05}_.mp4"
                 full_path = os.path.join(full_output_folder, file_name)
-            saved_ok = _encode_preview_mp4_pyav(frames_u8, audio_np, audio_sr, safe_fps, full_path, metadata=saved_metadata)
+            saved_ok = _encode_video_stream_pyav(frames, audio_np, audio_sr, safe_fps, full_path, metadata=saved_metadata, pbar=pbar)
             if not saved_ok:
-                saved_ok = _encode_preview_mp4_ffmpeg(frames_u8, audio_np, audio_sr, safe_fps, full_path, metadata=saved_metadata)
+                saved_ok = _encode_video_stream_ffmpeg(frames, audio_np, audio_sr, safe_fps, full_path, metadata=saved_metadata, pbar=pbar)
             if not saved_ok:
-                saved_ok = _encode_preview_mp4_cv2(frames_u8, safe_fps, full_path)
+                saved_ok = _encode_video_stream_cv2(frames, safe_fps, full_path, pbar=pbar)
+            del audio_np
+            gc.collect()
 
         if not saved_ok:
             raise RuntimeError(f"[jvX-Video Saver] Failed to save video to: {full_path}")
@@ -4575,12 +4926,14 @@ def _decode_video_clip_frames(src_path: str, trim_s: float, trim_e: float, targe
                     cap.set(cv2.CAP_PROP_POS_FRAMES, f_start)
                 next_read_pos = f_start
                 last_decoded_idx = -1
-                last_rgb = None
-                collected = []
+                last_rgb_t = None
+                out_tensor = None
+                written = 0
 
                 for target_idx in sample_indices:
-                    if target_idx == last_decoded_idx and last_rgb is not None:
-                        collected.append(last_rgb.copy())
+                    if target_idx == last_decoded_idx and last_rgb_t is not None and out_tensor is not None:
+                        out_tensor[written].copy_(last_rgb_t)
+                        written += 1
                         continue
 
                     skip = target_idx - next_read_pos
@@ -4596,18 +4949,26 @@ def _decode_video_clip_frames(src_path: str, trim_s: float, trim_e: float, targe
                     ok, bgr = cap.read()
                     next_read_pos += 1
                     if not ok or bgr is None:
-                        if last_rgb is not None:
-                            collected.append(last_rgb.copy())
+                        if last_rgb_t is not None and out_tensor is not None:
+                            out_tensor[written].copy_(last_rgb_t)
+                            written += 1
                         continue
-                    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
+                    rgb_u8 = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                    if out_tensor is None:
+                        fh, fw = int(rgb_u8.shape[0]), int(rgb_u8.shape[1])
+                        out_tensor = torch.empty((len(sample_indices), fh, fw, 3), dtype=torch.float32)
+                    frame_slot = out_tensor[written]
+                    frame_slot.copy_(torch.from_numpy(rgb_u8))
+                    frame_slot.mul_(1.0 / 255.0)
                     last_decoded_idx = target_idx
-                    last_rgb = rgb
-                    collected.append(rgb)
+                    last_rgb_t = frame_slot
+                    written += 1
 
-                if collected:
-                    tensor = torch.from_numpy(np.stack(collected, axis=0))
-                    clip_dur = float(tensor.shape[0]) / float(target_fps)
-                    return tensor, clip_dur, (full_duration if full_duration > 0 else clip_dur / max(0.005, te - ts))
+                if out_tensor is not None and written > 0:
+                    if written < out_tensor.shape[0]:
+                        out_tensor = out_tensor[:written].clone()
+                    clip_dur = float(out_tensor.shape[0]) / float(target_fps)
+                    return out_tensor, clip_dur, (full_duration if full_duration > 0 else clip_dur / max(0.005, te - ts))
             finally:
                 cap.release()
 
@@ -4912,6 +5273,8 @@ class VideoStudioNode:
             )
             del fitted, frames_src
             c["frames_raw"] = None
+            if c["media_type"] == "video":
+                gc.collect()
 
         # 4. Mix audio tracks synced to exact clip start_sec positions
         total_samples = max(1, int(round((float(total_frames) / float(target_fps)) * target_sr)))
@@ -4982,6 +5345,7 @@ class VideoStudioNode:
 
         mix_buffer.nan_to_num_(nan=0.0, posinf=1.0, neginf=-1.0).clamp_(-1.0, 1.0)
         canvas.nan_to_num_(nan=0.0, posinf=1.0, neginf=0.0).clamp_(0.0, 1.0)
+        gc.collect()
         audio_out = {
             "waveform": mix_buffer.unsqueeze(0).contiguous(),
             "sample_rate": target_sr,
@@ -5061,7 +5425,9 @@ class _StreamingVideoClipReader:
         if not self._open() or self.cap is None:
             return None
         cap = self.cap
-        collected = []
+        n_req = local_end - local_start
+        out_tensor = None
+        written = 0
         denom = max(1, self.clip_frames)
         for idx in range(local_start, local_end):
             target_idx = min(
@@ -5069,7 +5435,11 @@ class _StreamingVideoClipReader:
                 self.f_start + int(round((idx / denom) * self.span_frames)),
             )
             if target_idx == self.last_decoded_idx and self.last_rgb is not None:
-                collected.append(self.last_rgb)
+                if out_tensor is None:
+                    fh, fw = int(self.last_rgb.shape[0]), int(self.last_rgb.shape[1])
+                    out_tensor = torch.empty((n_req, fh, fw, 3), dtype=torch.float32)
+                out_tensor[written].copy_(self.last_rgb)
+                written += 1
                 continue
             skip = target_idx - self.next_read_pos
             if skip < 0 or skip > 16:
@@ -5084,15 +5454,27 @@ class _StreamingVideoClipReader:
             self.next_read_pos += 1
             if not ok or bgr is None:
                 if self.last_rgb is not None:
-                    collected.append(self.last_rgb)
+                    if out_tensor is None:
+                        fh, fw = int(self.last_rgb.shape[0]), int(self.last_rgb.shape[1])
+                        out_tensor = torch.empty((n_req, fh, fw, 3), dtype=torch.float32)
+                    out_tensor[written].copy_(self.last_rgb)
+                    written += 1
                 continue
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
+            rgb_u8 = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            if out_tensor is None:
+                fh, fw = int(rgb_u8.shape[0]), int(rgb_u8.shape[1])
+                out_tensor = torch.empty((n_req, fh, fw, 3), dtype=torch.float32)
+            slot = out_tensor[written]
+            slot.copy_(torch.from_numpy(rgb_u8))
+            slot.mul_(1.0 / 255.0)
             self.last_decoded_idx = target_idx
-            self.last_rgb = rgb
-            collected.append(rgb)
-        if not collected:
+            self.last_rgb = slot.clone()
+            written += 1
+        if out_tensor is None or written <= 0:
             return None
-        return torch.from_numpy(np.stack(collected, axis=0))
+        if written < out_tensor.shape[0]:
+            return out_tensor[:written].clone()
+        return out_tensor
 
     def close(self) -> None:
         if self.cap is not None:
@@ -5128,13 +5510,14 @@ def _probe_ffmpeg_encoder_works(ffmpeg_exe: str, encoder: str, enc_args: list[st
 
 
 def _cpu_encoder_ffmpeg_args(encoder: str) -> list[str]:
+    t = str(_get_ffmpeg_cpu_threads(4))
     if encoder == "libx264":
-        return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p"]
+        return ["-c:v", "libx264", "-threads", t, "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p"]
     if encoder == "libx265":
-        return ["-c:v", "libx265", "-preset", "fast", "-crf", "22", "-tag:v", "hvc1", "-pix_fmt", "yuv420p"]
+        return ["-c:v", "libx265", "-threads", t, "-preset", "fast", "-crf", "22", "-tag:v", "hvc1", "-pix_fmt", "yuv420p"]
     if encoder == "libopenh264":
-        return ["-c:v", "libopenh264", "-pix_fmt", "yuv420p"]
-    return ["-c:v", encoder, "-q:v", "4", "-pix_fmt", "yuv420p"]
+        return ["-c:v", "libopenh264", "-threads", t, "-pix_fmt", "yuv420p"]
+    return ["-c:v", encoder, "-threads", t, "-q:v", "4", "-pix_fmt", "yuv420p"]
 
 
 def _select_studio_ffmpeg_encoder(ffmpeg_exe: str, codec_family: str) -> tuple[str, list[str]]:
@@ -5502,6 +5885,7 @@ def _run_studio_stream_export(
                 wf.write(wav_bytes)
             del wav_bytes
         del mix_buffer
+        gc.collect()
 
         # 3. Start streaming FFmpeg (GPU-preferred, CPU fallback) or PyAV encoder
         ffmpeg_exe = _find_ffmpeg_executable()
@@ -5514,6 +5898,7 @@ def _run_studio_stream_export(
         encoder_label = ""
         av_vstream = None
 
+        cpu_threads = _get_ffmpeg_cpu_threads(4)
         if ffmpeg_exe:
             enc_name, enc_args = _select_studio_ffmpeg_encoder(ffmpeg_exe, codec_family)
             encoder_label = f"{enc_name} / ffmpeg"
@@ -5522,6 +5907,7 @@ def _run_studio_stream_export(
                 "-y",
                 "-hide_banner",
                 "-loglevel", "error",
+                "-threads", str(cpu_threads),
                 "-f", "rawvideo",
                 "-vcodec", "rawvideo",
                 "-s", f"{ew}x{eh}",
@@ -5561,7 +5947,7 @@ def _run_studio_stream_export(
             av_vstream.width = int(ew)
             av_vstream.height = int(eh)
             av_vstream.pix_fmt = "yuv420p"
-            av_vstream.options = {"crf": "19", "preset": "veryfast"}
+            av_vstream.options = {"crf": "19", "preset": "veryfast", "threads": str(cpu_threads)}
             encoder_label = "libx264 / PyAV"
         else:
             raise RuntimeError("Neither ffmpeg nor PyAV is available for streaming MP4 export.")
@@ -5579,7 +5965,7 @@ def _run_studio_stream_export(
         frame_bytes = max(1, ew * eh * 3 * 4)
         chunk_frames = max(4, min(32, (256 * 1024 * 1024) // frame_bytes))
 
-        for chunk_start in range(0, total_frames, chunk_frames):
+        for chunk_idx, chunk_start in enumerate(range(0, total_frames, chunk_frames)):
             if _is_cancelled():
                 _update_studio_job(job_id, status="cancelled", phase="cancelled", elapsed=round(_time.perf_counter() - t0, 2))
                 return
@@ -5654,8 +6040,8 @@ def _run_studio_stream_export(
                     c["reader"].close()
                     c["reader"] = None
 
-            canvas_chunk.nan_to_num_(nan=0.0, posinf=1.0, neginf=0.0).clamp_(0.0, 1.0)
-            chunk_u8 = (canvas_chunk * 255.0).round().to(torch.uint8).cpu().numpy()
+            canvas_chunk.nan_to_num_(nan=0.0, posinf=1.0, neginf=0.0).clamp_(0.0, 1.0).mul_(255.0).round_()
+            chunk_u8 = np.ascontiguousarray(canvas_chunk.to(torch.uint8).cpu().numpy())
             del canvas_chunk
 
             if proc is not None:
@@ -5667,6 +6053,8 @@ def _run_studio_stream_export(
                     for pkt in av_vstream.encode(vf):
                         av_container.mux(pkt)
             del chunk_u8
+            if (chunk_idx & 15) == 15:
+                gc.collect()
 
             _update_studio_job(
                 job_id,
@@ -5743,6 +6131,7 @@ def _run_studio_stream_export(
                 os.remove(full_path)
             except Exception:
                 pass
+        gc.collect()
         with _STUDIO_EXPORT_LOCK:
             if job_id in _STUDIO_EXPORT_JOBS:
                 _STUDIO_EXPORT_JOBS[job_id]["proc"] = None
