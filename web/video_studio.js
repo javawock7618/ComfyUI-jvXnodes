@@ -15,6 +15,9 @@ const PROP_KEY = "jvXVideoStudioState";
 const CHUNK_BYTES = 8 * 1024 * 1024;
 const MIN_DOM_H = 360;
 const TRACK_HEADER_W = 122;
+const MIN_ZOOM_PX_PER_SEC = 0.25;
+const MAX_ZOOM_PX_PER_SEC = 360;
+const MAX_CANVAS_BACKING_PX = 8192;
 
 const BOUNDS = {
     minW: 520,
@@ -816,13 +819,15 @@ function drawWaveformCanvas(canvasEl, peaks, opts) {
     const cw = Math.max(12, Math.floor(widthPx));
     const ch = Math.max(14, Math.floor(heightPx));
     const dpr = Math.min(2, window.devicePixelRatio || 1);
-    canvasEl.width = cw * dpr;
-    canvasEl.height = ch * dpr;
+    const backingW = Math.min(MAX_CANVAS_BACKING_PX, Math.max(12, Math.floor(cw * dpr)));
+    const backingH = Math.min(MAX_CANVAS_BACKING_PX, Math.max(14, Math.floor(ch * dpr)));
+    canvasEl.width = backingW;
+    canvasEl.height = backingH;
     const ctx = canvasEl.getContext("2d");
     if (!ctx) return;
 
     ctx.save();
-    ctx.scale(dpr, dpr);
+    ctx.scale(backingW / cw, backingH / ch);
     ctx.clearRect(0, 0, cw, ch);
 
     const midY = ch * 0.5;
@@ -834,8 +839,9 @@ function drawWaveformCanvas(canvasEl, peaks, opts) {
     const startBin = clampNum(Math.floor(trimStart * pLen), 0, pLen - 1, 0);
     const endBin = clampNum(Math.ceil(trimEnd * pLen), startBin + 1, pLen, pLen);
     const spanBins = Math.max(1, endBin - startBin);
-    const stepPx = 2;
+    const stepPx = Math.max(2, cw / 4096);
     const bars = Math.max(4, Math.floor(cw / stepPx));
+    const barW = Math.max(1.35, stepPx * 0.68);
     const segPx = Math.max(10, oneSegPx || cw);
 
     for (let i = 0; i < bars; i++) {
@@ -844,7 +850,7 @@ function drawWaveformCanvas(canvasEl, peaks, opts) {
         const bIdx = Math.min(pLen - 1, startBin + Math.floor(frac * spanBins));
         const amp = clampNum(peaks[bIdx] * gain, 0, 1.35, 0);
         const bh = Math.max(2, Math.min(ch - 6, amp * (ch - 6)));
-        ctx.fillRect(xPx, midY - bh * 0.5, 1.35, bh);
+        ctx.fillRect(xPx, midY - bh * 0.5, barW, bh);
     }
     ctx.restore();
 }
@@ -2525,8 +2531,8 @@ function attachVideoStudioUI(node) {
                 e.preventDefault();
                 e.stopPropagation();
                 const curPx = getTimelineLayoutMetrics().pxPerSec;
-                const factor = e.deltaY < 0 ? 1.2 : 0.82;
-                state.zoomPxPerSec = clampNum(curPx * factor, 14, 360, curPx);
+                const factor = e.deltaY < 0 ? 1.25 : 0.78;
+                state.zoomPxPerSec = clampNum(curPx * factor, MIN_ZOOM_PX_PER_SEC, MAX_ZOOM_PX_PER_SEC, curPx);
                 persistState(node, state);
                 renderTimeline();
                 return;
@@ -2545,6 +2551,15 @@ function attachVideoStudioUI(node) {
             }
         },
         { passive: false }
+    );
+
+    let activeRulerRedraw = null;
+    timelineViewport.addEventListener(
+        "scroll",
+        () => {
+            if (typeof activeRulerRedraw === "function") activeRulerRedraw();
+        },
+        { passive: true }
     );
 
     const timelineInner = document.createElement("div");
@@ -2728,13 +2743,13 @@ function attachVideoStudioUI(node) {
         let pxPerSec;
         let laneW;
         if (state.zoomPxPerSec > 0) {
-            pxPerSec = clampNum(state.zoomPxPerSec, 14, 360, 60);
+            pxPerSec = clampNum(state.zoomPxPerSec, MIN_ZOOM_PX_PER_SEC, MAX_ZOOM_PX_PER_SEC, 60);
             const neededW = Math.ceil(st.displaySec * pxPerSec) + 20;
             laneW = Math.max(fitLaneW, neededW);
         } else {
-            // Fit mode: zero excess width -> no stray horizontal scrollbar
+            // Fit mode: zero excess width -> no stray horizontal scrollbar even on long videos
             const usableW = Math.max(100, fitLaneW - 10);
-            pxPerSec = Math.max(6, usableW / Math.max(1.0, st.displaySec));
+            pxPerSec = Math.max(MIN_ZOOM_PX_PER_SEC, usableW / Math.max(1.0, st.displaySec));
             laneW = fitLaneW;
         }
         return {
@@ -3394,13 +3409,15 @@ function attachVideoStudioUI(node) {
         const cw = Math.max(24, Math.floor(widthPx));
         const ch = Math.max(20, Math.floor(heightPx));
         const dpr = Math.min(2, window.devicePixelRatio || 1);
-        canvasEl.width = cw * dpr;
-        canvasEl.height = ch * dpr;
+        const backingW = Math.min(MAX_CANVAS_BACKING_PX, Math.max(24, Math.floor(cw * dpr)));
+        const backingH = Math.min(MAX_CANVAS_BACKING_PX, Math.max(20, Math.floor(ch * dpr)));
+        canvasEl.width = backingW;
+        canvasEl.height = backingH;
         const ctx = canvasEl.getContext("2d");
         if (!ctx) return;
 
         ctx.save();
-        ctx.scale(dpr, dpr);
+        ctx.scale(backingW / cw, backingH / ch);
         ctx.clearRect(0, 0, cw, ch);
 
         if (clip.mediaType === "text") {
@@ -3428,11 +3445,12 @@ function attachVideoStudioUI(node) {
             const drawTiled = () => {
                 if (filmstripJobIds.get(clip.uid) !== jobId || clip.filmstrip === false) return;
                 if (!img || !img.naturalWidth || !img.naturalHeight) return;
-                const thumbW = Math.max(24, Math.round(ch * (img.naturalWidth / img.naturalHeight)));
-                const count = Math.max(1, Math.ceil(cw / thumbW));
+                const baseThumbW = Math.max(24, Math.round(ch * (img.naturalWidth / img.naturalHeight)));
+                const count = clampNum(Math.ceil(cw / baseThumbW), 1, 64, 1);
+                const drawW = cw / count;
                 for (let i = 0; i < count; i++) {
                     try {
-                        ctx.drawImage(img, i * thumbW, 0, thumbW, ch);
+                        ctx.drawImage(img, i * drawW, 0, drawW, ch);
                     } catch {}
                 }
             };
@@ -3627,39 +3645,86 @@ function attachVideoStudioUI(node) {
         `;
 
         const rulerCanvas = document.createElement("canvas");
-        rulerCanvas.style.cssText = "position:absolute;inset:0;width:100%;height:100%;pointer-events:none;";
+        rulerCanvas.style.cssText = "position:absolute;top:0;left:0;height:18px;pointer-events:none;";
         const dpr = Math.min(2, window.devicePixelRatio || 1);
-        rulerCanvas.width = laneW * dpr;
-        rulerCanvas.height = 18 * dpr;
-        const rCtx = rulerCanvas.getContext("2d");
-        if (rCtx) {
+        const rulerSteps = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600];
+        let majorStep = rulerSteps[rulerSteps.length - 1];
+        for (const s of rulerSteps) {
+            if (s * pxPerSec >= 52) {
+                majorStep = s;
+                break;
+            }
+        }
+        const minorDiv = (majorStep === 15 || majorStep === 30) ? 3 : (majorStep === 60 || majorStep === 120) ? 4 : 5;
+        const minorStep = majorStep / minorDiv;
+        const formatRulerLabel = (secVal) => {
+            if (majorStep < 1) return `${secVal.toFixed(1)}s`;
+            const s = Math.round(secVal);
+            if (s < 60) return `${s}s`;
+            const h = Math.floor(s / 3600);
+            const m = Math.floor((s % 3600) / 60);
+            const rem = s % 60;
+            if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+            return `${m}:${String(rem).padStart(2, "0")}`;
+        };
+
+        const drawRulerViewport = () => {
+            if (activeRulerRedraw !== drawRulerViewport) return;
+            const visibleLaneW = Math.max(metrics.fitLaneW, Math.floor((timelineViewport.clientWidth || 0) - TRACK_HEADER_W));
+            const viewW = Math.min(laneW, Math.min(Math.floor(MAX_CANVAS_BACKING_PX / dpr), Math.max(160, visibleLaneW + 64)));
+            const maxScrollX = Math.max(0, laneW - viewW);
+            const scrollX = Math.max(0, Math.min(maxScrollX, Math.floor(timelineViewport.scrollLeft || 0)));
+
+            rulerCanvas.style.left = `${scrollX}px`;
+            rulerCanvas.style.width = `${viewW}px`;
+            const targetW = Math.max(1, Math.floor(viewW * dpr));
+            const targetH = Math.max(1, Math.floor(18 * dpr));
+            if (rulerCanvas.width !== targetW || rulerCanvas.height !== targetH) {
+                rulerCanvas.width = targetW;
+                rulerCanvas.height = targetH;
+            }
+            const rCtx = rulerCanvas.getContext("2d");
+            if (!rCtx) return;
+
             rCtx.save();
             rCtx.scale(dpr, dpr);
-            const majorStep = pxPerSec >= 110 ? 0.5 : pxPerSec >= 45 ? 1 : pxPerSec >= 22 ? 2 : 5;
-            const minorStep = majorStep / 5;
+            rCtx.clearRect(0, 0, viewW, 18);
             rCtx.font = "8.5px system-ui, sans-serif";
             rCtx.fillStyle = "#8fa1bc";
-            for (let t = 0; t <= stats.displaySec + majorStep * 2; t += minorStep) {
-                const x = Math.round(t * pxPerSec) + 0.5;
-                if (x > laneW) break;
-                const isMajor = Math.abs(t / majorStep - Math.round(t / majorStep)) < 0.01;
+
+            const safePps = Math.max(MIN_ZOOM_PX_PER_SEC, pxPerSec);
+            const startSec = Math.max(0, (scrollX - 64) / safePps);
+            const endSec = (scrollX + viewW + 64) / safePps;
+            const kStart = Math.max(0, Math.floor(startSec / minorStep));
+            const kEnd = Math.ceil(endSec / minorStep);
+
+            for (let k = kStart; k <= kEnd; k++) {
+                const t = k * minorStep;
+                const globalX = t * pxPerSec;
+                if (globalX > laneW) break;
+                const localX = Math.round(globalX - scrollX) + 0.5;
+                if (localX < -60) continue;
+                if (localX > viewW + 2) break;
+                const isMajor = (k % minorDiv) === 0;
                 rCtx.strokeStyle = isMajor ? "#475569" : "#243044";
                 rCtx.beginPath();
-                rCtx.moveTo(x, isMajor ? 7 : 13);
-                rCtx.lineTo(x, 18);
+                rCtx.moveTo(localX, isMajor ? 7 : 13);
+                rCtx.lineTo(localX, 18);
                 rCtx.stroke();
                 if (isMajor) {
-                    const label = majorStep < 1 ? `${t.toFixed(1)}s` : `${Math.round(t)}s`;
-                    rCtx.fillText(label, x + 2, 9);
+                    rCtx.fillText(formatRulerLabel(t), localX + 2, 9);
                 }
             }
             rCtx.restore();
-        }
+        };
+
         rulerLane.appendChild(rulerCanvas);
         bindLaneScrub(rulerLane, pxPerSec, false);
 
         rulerRow.append(rulerHdr, rulerLane);
         timelineInner.appendChild(rulerRow);
+        activeRulerRedraw = drawRulerViewport;
+        drawRulerViewport();
 
         // ---------------------------------------------------------------------
         // VIDEO / IMAGE / TEXT LAYER TRACKS (Top = V1 Base/最下層 down to Vn Overlay/最前面)
@@ -3949,7 +4014,7 @@ function attachVideoStudioUI(node) {
             for (const clip of trackClips) {
                 const effDur = getClipEffectiveDuration(clip);
                 const leftPx = Math.round(clip.startSec * pxPerSec);
-                const blockW = Math.max(36, Math.round(effDur * pxPerSec));
+                const blockW = Math.max(10, Math.round(effDur * pxPerSec));
                 const isSel = clip.uid === state.selectedClipUid;
                 const isImg = clip.mediaType === "image";
                 const isTxt = clip.mediaType === "text";
@@ -4112,7 +4177,7 @@ function attachVideoStudioUI(node) {
                     top: 0;
                     bottom: 0;
                     left: 0;
-                    width: 6px;
+                    width: ${Math.min(6, Math.max(2, Math.floor(blockW / 4)))}px;
                     background: ${isTxt ? "rgba(20,184,166,0.9)" : (isImg ? "rgba(167,139,250,0.9)" : "rgba(76,201,240,0.88)")};
                     cursor: ew-resize;
                     z-index: 9;
@@ -4125,7 +4190,7 @@ function attachVideoStudioUI(node) {
                     top: 0;
                     bottom: 0;
                     right: 0;
-                    width: 6px;
+                    width: ${Math.min(6, Math.max(2, Math.floor(blockW / 4)))}px;
                     background: ${isTxt ? "rgba(45,212,191,0.9)" : (isImg ? "rgba(192,132,252,0.9)" : "rgba(244,114,182,0.88)")};
                     cursor: ew-resize;
                     z-index: 9;
@@ -4151,7 +4216,7 @@ function attachVideoStudioUI(node) {
                         const nativeDur = Math.max(0.1, clip.duration || 2.0);
                         const origRightEdgeSec = origStartSec + origEffDur;
                         const { prevEnd, nextStart } = getClipTrackBounds(state.clips, clip);
-                        const edgeSnapThresh = Math.min(0.22, 9 / Math.max(6, pxPerSec));
+                        const edgeSnapThresh = Math.min(2.5, 9 / Math.max(MIN_ZOOM_PX_PER_SEC, pxPerSec));
                         const guideColor = isStart
                             ? (isTxt ? "#14b8a6" : (isImg ? "#a78bfa" : "#4cc9f0"))
                             : (isTxt ? "#2dd4bf" : (isImg ? "#c084fc" : "#f472b6"));
@@ -4235,7 +4300,7 @@ function attachVideoStudioUI(node) {
 
                         const onMove = (ev) => {
                             const dxLogicalPx = (ev.clientX - startClientX) / Math.max(0.05, dragScale);
-                            const dxSec = dxLogicalPx / Math.max(6, pxPerSec);
+                            const dxSec = dxLogicalPx / Math.max(MIN_ZOOM_PX_PER_SEC, pxPerSec);
 
                             let cutSec = 0;
                             let extSec = 0;
@@ -4415,7 +4480,7 @@ function attachVideoStudioUI(node) {
                     const dragScale = getElementScale(tLane);
                     const origStartSec = clip.startSec;
                     const origTrackIdx = clip.trackIndex;
-                    const snapThreshSec = Math.min(0.25, 10 / Math.max(6, pxPerSec));
+                    const snapThreshSec = Math.min(2.5, 10 / Math.max(MIN_ZOOM_PX_PER_SEC, pxPerSec));
                     let dragged = false;
                     let hoveredTrackIdx = origTrackIdx;
 
@@ -4476,7 +4541,7 @@ function attachVideoStudioUI(node) {
                         }
 
                         const dxLogical = dxScreen / Math.max(0.05, dragScale);
-                        const desiredSec = Math.max(0, origStartSec + dxLogical / Math.max(6, pxPerSec));
+                        const desiredSec = Math.max(0, origStartSec + dxLogical / Math.max(MIN_ZOOM_PX_PER_SEC, pxPerSec));
 
                         const extraSnapPoints = [globalTimeSec];
                         if (ev.shiftKey) {
@@ -4636,7 +4701,7 @@ function attachVideoStudioUI(node) {
             const tr = state.videoTracks[clip.trackIndex];
             const effDur = getClipEffectiveDuration(clip);
             const leftPx = Math.round(clip.startSec * pxPerSec);
-            const segW = Math.max(24, Math.round(effDur * pxPerSec));
+            const segW = Math.max(8, Math.round(effDur * pxPerSec));
             const muted = clip.bypass || clip.audioMuted || Boolean(tr?.muted) || (tr && !tr.visible) || !state.origAudioEnabled;
 
             const seg = document.createElement("div");
@@ -4883,7 +4948,7 @@ function attachVideoStudioUI(node) {
             const trimmedDur = Math.max(0.05, audDur * Math.max(0.01, layer.trimEnd - layer.trimStart));
             const visualDur = layer.loop ? Math.max(trimmedDur, stats.totalSec - layer.offsetSec) : trimmedDur;
             const blockLeftPx = Math.round((layer.offsetSec || 0) * pxPerSec);
-            const blockW = Math.max(28, Math.round(visualDur * pxPerSec));
+            const blockW = Math.max(10, Math.round(visualDur * pxPerSec));
 
             const aBlock = document.createElement("div");
             aBlock.title = `Drag horizontally to move offset (${(layer.offsetSec || 0).toFixed(2)}s) • Drag edges to trim`;
@@ -4945,7 +5010,7 @@ function attachVideoStudioUI(node) {
 
                 const onMove = (ev) => {
                     const dxLogical = (ev.clientX - startX) / Math.max(0.05, dragScale);
-                    const dxSec = dxLogical / Math.max(6, pxPerSec);
+                    const dxSec = dxLogical / Math.max(MIN_ZOOM_PX_PER_SEC, pxPerSec);
                     layer.offsetSec = Math.max(0, Math.round((origOff + dxSec) * 20) / 20);
                     aBlock.style.left = `${Math.round(layer.offsetSec * pxPerSec)}px`;
                     aLblOverlay.textContent = `${layer.audioName || "Audio"} (+${layer.offsetSec.toFixed(2)}s)`;
@@ -5003,7 +5068,7 @@ function attachVideoStudioUI(node) {
 
                     const onMove = (ev) => {
                         const dxLogical = (ev.clientX - startX) / Math.max(0.05, dragScale);
-                        const dxSec = dxLogical / Math.max(6, pxPerSec);
+                        const dxSec = dxLogical / Math.max(MIN_ZOOM_PX_PER_SEC, pxPerSec);
                         let cutSec = 0;
 
                         if (isStart) {
@@ -5676,7 +5741,7 @@ function attachVideoStudioUI(node) {
     zoomOutBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         const cur = getTimelineLayoutMetrics().pxPerSec;
-        state.zoomPxPerSec = clampNum(cur * 0.72, 14, 360, cur);
+        state.zoomPxPerSec = clampNum(cur * 0.65, MIN_ZOOM_PX_PER_SEC, MAX_ZOOM_PX_PER_SEC, cur);
         persistState(node, state);
         renderTimeline();
     });
@@ -5691,7 +5756,7 @@ function attachVideoStudioUI(node) {
     zoomInBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         const cur = getTimelineLayoutMetrics().pxPerSec;
-        state.zoomPxPerSec = clampNum(cur * 1.4, 14, 360, cur);
+        state.zoomPxPerSec = clampNum(cur * 1.45, MIN_ZOOM_PX_PER_SEC, MAX_ZOOM_PX_PER_SEC, cur);
         persistState(node, state);
         renderTimeline();
     });
