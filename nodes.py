@@ -6354,6 +6354,396 @@ def _build_wav_bytes_ex(waveform_cs: np.ndarray, sample_rate: int, wav_codec: st
     return header + data_bytes + pad_byte, label
 
 
+def _encode_id3_synchsafe(val: int) -> bytes:
+    n = max(0, int(val))
+    return bytes([
+        (n >> 21) & 0x7F,
+        (n >> 14) & 0x7F,
+        (n >> 7) & 0x7F,
+        n & 0x7F,
+    ])
+
+
+def _decode_id3_synchsafe(raw: bytes) -> int:
+    if len(raw) < 4:
+        return 0
+    return (
+        ((raw[0] & 0x7F) << 21)
+        | ((raw[1] & 0x7F) << 14)
+        | ((raw[2] & 0x7F) << 7)
+        | (raw[3] & 0x7F)
+    )
+
+
+def _extract_id3_txxx_desc(payload: bytes) -> str:
+    if not payload:
+        return ""
+    enc = payload[0]
+    rest = payload[1:]
+    if enc in (1, 2):
+        # UTF-16: scan 2-byte aligned null terminator
+        for i in range(0, len(rest) - 1, 2):
+            if rest[i] == 0 and rest[i + 1] == 0:
+                codec = "utf-16" if enc == 1 else "utf-16-be"
+                try:
+                    return rest[:i].decode(codec, errors="ignore")
+                except Exception:
+                    return ""
+        return ""
+    nul_idx = rest.find(b"\x00")
+    if nul_idx < 0:
+        return ""
+    codec = "utf-8" if enc == 3 else "latin-1"
+    try:
+        return rest[:nul_idx].decode(codec, errors="ignore")
+    except Exception:
+        return ""
+
+
+def _build_id3v24_tag(tags: dict[str, str], extra_frames: list[bytes] | None = None) -> bytes:
+    frames: list[bytes] = list(extra_frames) if extra_frames else []
+    for k, v in (tags or {}).items():
+        key_b = str(k).encode("utf-8")
+        val_b = str(v).encode("utf-8")
+        payload = b"\x03" + key_b + b"\x00" + val_b + b"\x00"
+        if len(payload) > 0x0FFFFFFF:
+            continue
+        frames.append(b"TXXX" + _encode_id3_synchsafe(len(payload)) + b"\x00\x00" + payload)
+    body = b"".join(frames)
+    if len(body) > 0x0FFFFFFF:
+        return b""
+    return b"ID3\x04\x00\x00" + _encode_id3_synchsafe(len(body)) + body
+
+
+def _escape_ffmetadata_field(val: str) -> str:
+    return (
+        str(val)
+        .replace("\\", "\\\\")
+        .replace("=", "\\=")
+        .replace(";", "\\;")
+        .replace("#", "\\#")
+        .replace("\r", "")
+        .replace("\n", "\\\n")
+    )
+
+
+def _write_ffmetadata_temp_file(tags: dict[str, str]) -> str | None:
+    import tempfile
+
+    if not isinstance(tags, dict) or not tags:
+        return None
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix="jvx_audio_meta_", suffix=".ffmeta")
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as mf:
+            mf.write(";FFMETADATA1\n")
+            for k, v in tags.items():
+                key = _escape_ffmetadata_field(str(k).strip())
+                if not key:
+                    continue
+                val = _escape_ffmetadata_field(str(v))
+                mf.write(f"{key}={val}\n")
+        return tmp_path
+    except Exception:
+        if tmp_path and os.path.isfile(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+        return None
+
+
+def _collect_audio_player_metadata(prompt, extra_pnginfo) -> dict | None:
+    """Collect immutable ComfyUI workflow/prompt metadata respecting --disable-metadata."""
+    disable_meta = False
+    try:
+        from comfy.cli_args import args as _comfy_cli_args
+        disable_meta = bool(getattr(_comfy_cli_args, "disable_metadata", False))
+    except Exception:
+        disable_meta = False
+    if disable_meta:
+        return None
+
+    tags: dict[str, str] = {}
+    combined_obj: dict = {}
+
+    if isinstance(extra_pnginfo, dict):
+        for k, v in extra_pnginfo.items():
+            if v is None:
+                continue
+            key = str(k).strip()
+            if not key:
+                continue
+            if isinstance(v, str):
+                tags[key] = v
+                try:
+                    combined_obj[key] = json.loads(v)
+                except Exception:
+                    combined_obj[key] = v
+            else:
+                try:
+                    tags[key] = json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+                    combined_obj[key] = v
+                except Exception:
+                    pass
+
+    if prompt is not None:
+        if isinstance(prompt, str):
+            tags["prompt"] = prompt
+            try:
+                combined_obj["prompt"] = json.loads(prompt)
+            except Exception:
+                combined_obj["prompt"] = prompt
+        else:
+            try:
+                tags["prompt"] = json.dumps(prompt, ensure_ascii=False, separators=(",", ":"))
+                combined_obj["prompt"] = prompt
+            except Exception:
+                pass
+
+    if not tags:
+        return None
+
+    try:
+        combined_json = json.dumps(combined_obj, ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        combined_json = json.dumps(tags, ensure_ascii=False, separators=(",", ":"))
+
+    return {
+        "tags": tags,
+        "combined_json": combined_json,
+    }
+
+
+def _embed_mp3_id3v2_metadata(mp3_bytes: bytes, meta_bundle: dict | None) -> bytes:
+    """Embed workflow/prompt as ID3v2.4 UTF-8 TXXX frames while preserving unrelated frames."""
+    if not meta_bundle or not isinstance(meta_bundle, dict):
+        return mp3_bytes
+    tags = meta_bundle.get("tags")
+    if not isinstance(tags, dict) or not tags:
+        return mp3_bytes
+
+    replace_keys = {str(k).strip().lower() for k in tags.keys()}
+    preserved_frames: list[bytes] = []
+    audio_body = mp3_bytes
+
+    if len(mp3_bytes) >= 10 and mp3_bytes[:3] == b"ID3":
+        ver_major = mp3_bytes[3]
+        flags = mp3_bytes[5]
+        tag_size = _decode_id3_synchsafe(mp3_bytes[6:10])
+        footer_len = 10 if (flags & 0x10) else 0
+        tag_end = 10 + tag_size + footer_len
+        if tag_end <= len(mp3_bytes):
+            audio_body = mp3_bytes[tag_end:]
+            frames_data = mp3_bytes[10 : 10 + tag_size]
+            has_unsync = bool(flags & 0x80)
+            if not has_unsync and ver_major in (3, 4):
+                pos = 0
+                if flags & 0x40 and len(frames_data) >= 4:
+                    if ver_major == 4:
+                        ext_len = _decode_id3_synchsafe(frames_data[0:4])
+                        pos = ext_len if ext_len >= 6 else 4 + ext_len
+                    else:
+                        ext_len = int.from_bytes(frames_data[0:4], "big")
+                        pos = 4 + ext_len
+                v23_legacy_ids = {
+                    b"TYER", b"TDAT", b"TIME", b"TORY", b"TRDA",
+                    b"TSIZ", b"EQUA", b"RVAD", b"IPLS",
+                }
+                while pos + 10 <= len(frames_data):
+                    fid = frames_data[pos : pos + 4]
+                    if fid == b"\x00\x00\x00\x00":
+                        break
+                    if not all((65 <= b <= 90) or (48 <= b <= 57) for b in fid):
+                        break
+                    size_raw = frames_data[pos + 4 : pos + 8]
+                    fsize = _decode_id3_synchsafe(size_raw) if ver_major == 4 else int.from_bytes(size_raw, "big")
+                    fflags = frames_data[pos + 8 : pos + 10]
+                    if fsize < 0 or pos + 10 + fsize > len(frames_data):
+                        break
+                    fpayload = frames_data[pos + 10 : pos + 10 + fsize]
+                    pos += 10 + fsize
+                    if fid == b"TXXX":
+                        desc_low = _extract_id3_txxx_desc(fpayload).strip().lower()
+                        if desc_low in replace_keys:
+                            continue
+                    if ver_major == 3 and fid in v23_legacy_ids:
+                        continue
+                    if fsize <= 0x0FFFFFFF:
+                        preserved_frames.append(fid + _encode_id3_synchsafe(fsize) + fflags + fpayload)
+
+    tag_bytes = _build_id3v24_tag(tags, extra_frames=preserved_frames)
+    if not tag_bytes:
+        return mp3_bytes
+    return tag_bytes + audio_body
+
+
+def _embed_flac_vorbis_metadata(flac_bytes: bytes, meta_bundle: dict | None) -> bytes:
+    """Embed workflow/prompt into FLAC METADATA_BLOCK_VORBIS_COMMENT (type 4)."""
+    import struct
+
+    if not meta_bundle or not isinstance(meta_bundle, dict):
+        return flac_bytes
+    tags = meta_bundle.get("tags")
+    if not isinstance(tags, dict) or not tags:
+        return flac_bytes
+    if len(flac_bytes) < 4 or flac_bytes[:4] != b"fLaC":
+        return flac_bytes
+
+    pos = 4
+    blocks: list[tuple[int, bytes]] = []
+    while pos + 4 <= len(flac_bytes):
+        b0 = flac_bytes[pos]
+        is_last = bool(b0 & 0x80)
+        btype = b0 & 0x7F
+        blen = int.from_bytes(flac_bytes[pos + 1 : pos + 4], "big")
+        if pos + 4 + blen > len(flac_bytes):
+            return flac_bytes
+        blocks.append((btype, flac_bytes[pos + 4 : pos + 4 + blen]))
+        pos += 4 + blen
+        if is_last:
+            break
+
+    if not blocks:
+        return flac_bytes
+    audio_frames = flac_bytes[pos:]
+    replace_keys = {str(k).strip().lower() for k in tags.keys()}
+
+    vendor = b"ComfyUI-jvXnodes"
+    kept_comments: list[bytes] = []
+    vc_idx: int | None = None
+
+    new_blocks: list[tuple[int, bytes]] = []
+    for btype, payload in blocks:
+        if btype == 4:
+            if vc_idx is None:
+                vc_idx = len(new_blocks)
+                new_blocks.append((4, b""))
+            if len(payload) >= 8:
+                vlen = struct.unpack("<I", payload[0:4])[0]
+                cpos = 4 + vlen
+                if cpos + 4 <= len(payload):
+                    if payload[4:cpos]:
+                        vendor = payload[4:cpos]
+                    num_c = struct.unpack("<I", payload[cpos : cpos + 4])[0]
+                    cpos += 4
+                    for _ in range(num_c):
+                        if cpos + 4 > len(payload):
+                            break
+                        clen = struct.unpack("<I", payload[cpos : cpos + 4])[0]
+                        cpos += 4
+                        if cpos + clen > len(payload):
+                            break
+                        raw_c = payload[cpos : cpos + clen]
+                        cpos += clen
+                        eq_i = raw_c.find(b"=")
+                        if eq_i > 0:
+                            c_key = raw_c[:eq_i].decode("utf-8", errors="ignore").strip().lower()
+                            if c_key in replace_keys:
+                                continue
+                        kept_comments.append(raw_c)
+        else:
+            new_blocks.append((btype, payload))
+
+    all_comments = list(kept_comments)
+    for k, v in tags.items():
+        all_comments.append(f"{k}={v}".encode("utf-8"))
+
+    vc_parts = [struct.pack("<I", len(vendor)), vendor, struct.pack("<I", len(all_comments))]
+    for raw_c in all_comments:
+        vc_parts.append(struct.pack("<I", len(raw_c)))
+        vc_parts.append(raw_c)
+    new_vc_payload = b"".join(vc_parts)
+
+    # FLAC metadata block length is 24-bit big-endian (max 16 MiB - 1)
+    if len(new_vc_payload) > 0xFFFFFF:
+        return flac_bytes
+
+    if vc_idx is not None:
+        new_blocks[vc_idx] = (4, new_vc_payload)
+    else:
+        insert_at = 1 if len(new_blocks) >= 1 and new_blocks[0][0] == 0 else 0
+        new_blocks.insert(insert_at, (4, new_vc_payload))
+
+    out_parts = [b"fLaC"]
+    last_i = len(new_blocks) - 1
+    for i, (btype, payload) in enumerate(new_blocks):
+        hdr_b0 = (btype & 0x7F) | (0x80 if i == last_i else 0x00)
+        out_parts.append(bytes([hdr_b0]) + len(payload).to_bytes(3, "big") + payload)
+    out_parts.append(audio_frames)
+    return b"".join(out_parts)
+
+
+def _embed_wav_metadata(wav_bytes: bytes, meta_bundle: dict | None) -> bytes:
+    """Embed workflow/prompt into WAV via both RIFF LIST/INFO/ICMT and RIFF 'id3 ' (ID3v2.4 TXXX)."""
+    import struct
+
+    if not meta_bundle or not isinstance(meta_bundle, dict):
+        return wav_bytes
+    tags = meta_bundle.get("tags")
+    combined_json = str(meta_bundle.get("combined_json") or "")
+    if not isinstance(tags, dict) or not tags:
+        return wav_bytes
+    if len(wav_bytes) < 12 or wav_bytes[:4] != b"RIFF" or wav_bytes[8:12] != b"WAVE":
+        return wav_bytes
+
+    pos = 12
+    chunks: list[tuple[bytes, bytes]] = []
+    other_info_subs: list[tuple[bytes, bytes]] = []
+
+    while pos + 8 <= len(wav_bytes):
+        cid = wav_bytes[pos : pos + 4]
+        csize = struct.unpack("<I", wav_bytes[pos + 4 : pos + 8])[0]
+        if pos + 8 + csize > len(wav_bytes):
+            break
+        payload = wav_bytes[pos + 8 : pos + 8 + csize]
+        pos += 8 + csize + (csize & 1)
+
+        if cid in (b"id3 ", b"ID3 "):
+            continue
+        if cid == b"LIST" and len(payload) >= 4 and payload[:4] == b"INFO":
+            spos = 4
+            while spos + 8 <= len(payload):
+                scid = payload[spos : spos + 4]
+                scsize = struct.unpack("<I", payload[spos + 4 : spos + 8])[0]
+                if spos + 8 + scsize > len(payload):
+                    break
+                spayload = payload[spos + 8 : spos + 8 + scsize]
+                spos += 8 + scsize + (scsize & 1)
+                if scid != b"ICMT":
+                    other_info_subs.append((scid, spayload))
+            continue
+        chunks.append((cid, payload))
+
+    if not chunks:
+        return wav_bytes
+
+    # 1. RIFF LIST/INFO with ICMT containing combined JSON (compatible with ffprobe/ffmpeg comment tag)
+    if combined_json:
+        info_parts = [b"INFO"]
+        for scid, spayload in other_info_subs:
+            pad = b"\x00" if (len(spayload) & 1) == 1 else b""
+            info_parts.append(scid + struct.pack("<I", len(spayload)) + spayload + pad)
+        icmt_data = combined_json.encode("utf-8") + b"\x00"
+        icmt_pad = b"\x00" if (len(icmt_data) & 1) == 1 else b""
+        info_parts.append(b"ICMT" + struct.pack("<I", len(icmt_data)) + icmt_data + icmt_pad)
+        chunks.append((b"LIST", b"".join(info_parts)))
+
+    # 2. RIFF 'id3 ' chunk with ID3v2.4 UTF-8 TXXX frames (prompt, workflow, etc.)
+    id3_bytes = _build_id3v24_tag(tags)
+    if id3_bytes:
+        chunks.append((b"id3 ", id3_bytes))
+
+    body_parts = [b"WAVE"]
+    for cid, payload in chunks:
+        pad = b"\x00" if (len(payload) & 1) == 1 else b""
+        body_parts.append(cid + struct.pack("<I", len(payload)) + payload + pad)
+    body = b"".join(body_parts)
+    if len(body) > 0xFFFFFFFF:
+        return wav_bytes
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
 def _encode_audio_file_bytes(
     waveform_cs: np.ndarray,
     sample_rate: int,
@@ -6364,8 +6754,11 @@ def _encode_audio_file_bytes(
     mp3_mode: str = "cbr",
     mp3_bitrate: str = "192k",
     mp3_vbr_quality: int = 2,
+    metadata: dict | None = None,
 ) -> tuple[bytes, str, str, str]:
-    import io, subprocess, threading
+    import io
+    import subprocess
+    import threading
 
     f = str(fmt or "wav").strip().lower()
     if f not in ("wav", "flac", "mp3"):
@@ -6373,6 +6766,8 @@ def _encode_audio_file_bytes(
     sr = max(8000, int(sample_rate or 44100))
     if f == "wav":
         data, label = _build_wav_bytes_ex(waveform_cs, sr, wav_codec=wav_codec)
+        if metadata:
+            data = _embed_wav_metadata(data, metadata)
         return data, "wav", "audio/wav", label
 
     fl_bits = 24 if int(flac_bit_depth or 16) >= 24 else 16
@@ -6389,25 +6784,51 @@ def _encode_audio_file_bytes(
     detail_label = f"FLAC {fl_bits}-bit Lv{fl_comp}" if f == "flac" else (f"MP3 VBR V{vbr_q}" if m_mode == "vbr" else f"MP3 CBR {br_str}")
     mime_type = "audio/flac" if f == "flac" else "audio/mpeg"
 
+    def _apply_meta(raw_bytes: bytes) -> bytes:
+        if not metadata:
+            return raw_bytes
+        if f == "flac":
+            return _embed_flac_vorbis_metadata(raw_bytes, metadata)
+        return _embed_mp3_id3v2_metadata(raw_bytes, metadata)
+
+    meta_tags = metadata.get("tags") if isinstance(metadata, dict) and isinstance(metadata.get("tags"), dict) else None
+
     ffmpeg_exe = _find_ffmpeg_executable()
     if ffmpeg_exe:
         cpu_threads = _get_ffmpeg_cpu_threads(4)
         in_wav_bytes, _ = _build_wav_bytes_ex(waveform_cs, sr, wav_codec="pcm_s24le" if (f == "flac" and fl_bits == 24) else "pcm_f32le")
+        tmp_meta_path = _write_ffmetadata_temp_file(meta_tags) if (f == "mp3" and meta_tags) else None
         cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error", "-threads", str(cpu_threads), "-f", "wav", "-i", "pipe:0"]
+        if tmp_meta_path is not None:
+            cmd.extend(["-f", "ffmetadata", "-i", tmp_meta_path])
         if f == "flac":
             cmd.extend(["-c:a", "flac", "-compression_level", str(fl_comp), "-sample_fmt", "s32" if fl_bits == 24 else "s16", "-f", "flac", "pipe:1"])
         else:
-            cmd.extend(["-c:a", "libmp3lame", "-ar", str(mp3_target_sr), "-q:a" if m_mode == "vbr" else "-b:a", str(vbr_q) if m_mode == "vbr" else br_str, "-f", "mp3", "pipe:1"])
+            cmd.extend([
+                "-c:a", "libmp3lame",
+                "-ar", str(mp3_target_sr),
+                "-q:a" if m_mode == "vbr" else "-b:a",
+                str(vbr_q) if m_mode == "vbr" else br_str,
+                "-id3v2_version", "4",
+                "-write_id3v1", "0",
+            ])
+            if tmp_meta_path is not None:
+                cmd.extend(["-map_metadata", "1"])
+            cmd.extend(["-f", "mp3", "pipe:1"])
         proc = None
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            out_chunks, err_chunks = [], []
+            out_chunks: list[bytes] = []
+            err_chunks: list[bytes] = []
+
             def _rp(p, b):
                 try:
                     d = p.read()
-                    if d: b.append(d)
+                    if d:
+                        b.append(d)
                 except Exception:
                     pass
+
             t_o = threading.Thread(target=_rp, args=(proc.stdout, out_chunks), daemon=True)
             t_e = threading.Thread(target=_rp, args=(proc.stderr, err_chunks), daemon=True)
             t_o.start()
@@ -6421,16 +6842,28 @@ def _encode_audio_file_bytes(
             del in_wav_bytes
             encoded = b"".join(out_chunks)
             if proc.returncode == 0 and len(encoded) > 0:
-                return encoded, f, mime_type, detail_label
+                if f == "mp3" and tmp_meta_path is not None and encoded[:3] == b"ID3" and b"TXXX" in encoded[: min(len(encoded), 262144)]:
+                    return encoded, f, mime_type, detail_label
+                return _apply_meta(encoded), f, mime_type, detail_label
         except Exception:
             if proc is not None and proc.poll() is None:
-                try: proc.kill()
-                except Exception: pass
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        finally:
+            if tmp_meta_path and os.path.isfile(tmp_meta_path):
+                try:
+                    os.remove(tmp_meta_path)
+                except Exception:
+                    pass
 
     if HAS_AV and av is not None:
         arr = np.asarray(waveform_cs, dtype=np.float32)
-        if arr.ndim == 1: arr = arr[np.newaxis, :]
-        if arr.shape[0] > 2: arr = arr[:2, :]
+        if arr.ndim == 1:
+            arr = arr[np.newaxis, :]
+        if arr.shape[0] > 2:
+            arr = arr[:2, :]
         layout = "mono" if int(arr.shape[0]) == 1 else "stereo"
         total_samples = int(arr.shape[1])
         for codec_name in (("flac",) if f == "flac" else ("libmp3lame", "mp3")):
@@ -6438,16 +6871,23 @@ def _encode_audio_file_bytes(
             container = None
             try:
                 container = av.open(buf, mode="w", format=f)
+                if f == "mp3" and meta_tags:
+                    for mk, mv in meta_tags.items():
+                        container.metadata[str(mk)] = str(mv)
                 out_sr = mp3_target_sr if f == "mp3" else sr
                 stream = container.add_stream(codec_name, rate=out_sr)
-                try: stream.layout = layout
-                except Exception: pass
+                try:
+                    stream.layout = layout
+                except Exception:
+                    pass
                 if f == "flac":
                     stream.options = {"compression_level": str(fl_comp)}
                     resamp_fmt = "s32" if fl_bits == 24 else "s16"
                 else:
-                    if m_mode == "vbr": stream.options = {"q:a": str(vbr_q)}
-                    else: stream.bit_rate = int(valid_brs[br_str])
+                    if m_mode == "vbr":
+                        stream.options = {"q:a": str(vbr_q)}
+                    else:
+                        stream.bit_rate = int(valid_brs[br_str])
                     resamp_fmt = "fltp"
                 resampler = av.AudioResampler(format=resamp_fmt, layout=layout, rate=out_sr)
                 a_chunk = max(1024, int(sr // 4))
@@ -6459,30 +6899,38 @@ def _encode_audio_file_bytes(
                     af.pts = pts_cursor
                     pts_cursor += int(seg.shape[1])
                     for r_af in resampler.resample(af):
-                        for pkt in stream.encode(r_af): container.mux(pkt)
+                        for pkt in stream.encode(r_af):
+                            container.mux(pkt)
                 for r_af in resampler.resample(None):
-                    for pkt in stream.encode(r_af): container.mux(pkt)
-                for pkt in stream.encode(None): container.mux(pkt)
+                    for pkt in stream.encode(r_af):
+                        container.mux(pkt)
+                for pkt in stream.encode(None):
+                    container.mux(pkt)
                 container.close()
                 container = None
                 encoded = buf.getvalue()
                 if len(encoded) > 0:
-                    return encoded, f, mime_type, detail_label
+                    if f == "mp3" and meta_tags and encoded[:3] == b"ID3" and b"TXXX" in encoded[: min(len(encoded), 262144)]:
+                        return encoded, f, mime_type, detail_label
+                    return _apply_meta(encoded), f, mime_type, detail_label
             except Exception:
                 if container is not None:
-                    try: container.close()
-                    except Exception: pass
+                    try:
+                        container.close()
+                    except Exception:
+                        pass
 
     if f == "flac":
         try:
             import soundfile as sf
             buf = io.BytesIO()
             arr = np.asarray(waveform_cs, dtype=np.float32)
-            if arr.ndim == 1: arr = arr[np.newaxis, :]
+            if arr.ndim == 1:
+                arr = arr[np.newaxis, :]
             sf.write(buf, arr.T, sr, format="FLAC", subtype="PCM_24" if fl_bits == 24 else "PCM_16")
             encoded = buf.getvalue()
             if len(encoded) > 0:
-                return encoded, "flac", mime_type, detail_label
+                return _apply_meta(encoded), "flac", mime_type, detail_label
         except Exception:
             pass
 
@@ -6569,13 +7017,17 @@ def _register_audio_player_routes():
         if not entry or entry.get("waveform_np") is None:
             return web.json_response({"ok": False, "error": "Audio cache expired. Re-run the workflow."}, status=404)
         try:
+            meta_bundle = entry.get("metadata")
             encoded, ext, _, detail = await asyncio.to_thread(
                 _encode_audio_file_bytes, entry["waveform_np"], int(entry.get("sample_rate") or 44100),
                 str(payload.get("format") or "wav"), str(payload.get("wav_codec") or "pcm_s16le"),
                 int(payload.get("flac_bit_depth") or 16), int(payload.get("flac_compression") if payload.get("flac_compression") is not None else 5),
                 str(payload.get("mp3_mode") or "cbr"), str(payload.get("mp3_bitrate") or "192k"),
                 int(payload.get("mp3_vbr_quality") if payload.get("mp3_vbr_quality") is not None else 2),
+                meta_bundle,
             )
+            if meta_bundle and ext in ("flac", "mp3"):
+                detail = f"{detail} • wf"
             prefix = str(payload.get("filename_prefix") or "audio/jvx_audio").strip() or "audio/jvx_audio"
             full_folder, stem, counter, subfolder, _ = folder_paths.get_save_image_path(prefix, folder_paths.get_output_directory(), 0, 0)
             os.makedirs(full_folder, exist_ok=True)
@@ -6604,6 +7056,7 @@ def _register_audio_player_routes():
                 q.get("format", "wav"), q.get("wav_codec", "pcm_s16le"),
                 int(q.get("flac_bit_depth", "16") or 16), int(q.get("flac_compression", "5") or 5),
                 q.get("mp3_mode", "cbr"), q.get("mp3_bitrate", "192k"), int(q.get("mp3_vbr_quality", "2") or 2),
+                entry.get("metadata"),
             )
             dl_name = f"{safe_stem}_{cid[:6]}.{ext}"
             return web.Response(body=encoded, content_type=mime_type, headers={"Content-Disposition": f'attachment; filename="{dl_name}"', "Content-Length": str(len(encoded)), "Cache-Control": "no-store"})
@@ -6648,11 +7101,13 @@ class AudioPlayerNode:
         duration = round(float(num_samples) / float(max(1, audio_sr)), 4)
         peaks = _compute_waveform_peaks_list(audio_np, bins=480)
         preview_wav, _ = _build_wav_bytes_ex(audio_np, audio_sr, wav_codec="pcm_s16le")
+        saved_metadata = _collect_audio_player_metadata(prompt, extra_pnginfo)
         cache_id = uuid.uuid4().hex[:12]
         _store_audio_player_cache(cache_id, {
             "waveform_np": audio_np, "sample_rate": int(audio_sr), "channels": channels,
             "num_samples": num_samples, "duration": duration, "peaks": peaks,
             "preview_wav": preview_wav, "node_id": str(unique_id) if unique_id is not None else "",
+            "metadata": saved_metadata,
         })
         return {"ui": {"jvx_audio_player": [{
             "cache_id": cache_id, "sample_rate": int(audio_sr), "channels": channels,

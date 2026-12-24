@@ -100,6 +100,8 @@ An inline audio waveform player and multi-format exporter directly inside a Comf
   * **FLAC:** `16-bit` / `24-bit` depth with lossless compression level (`Lv 0`–`Lv 8`).
   * **MP3:** `CBR` (`128`–`320 kbps`) or `VBR` (`V0` / `V2` / `V4` / `V6`).
 * **Save to Output or Browser Download:** Save directly under `ComfyUI/output/` (`💾 Save`) with post-save `▶ Open` (OS default player) and `📁 Folder` buttons, or download immediately via browser (`⬇`).
+* **Workflow & Prompt Metadata Embedding:** Embeds `workflow` and `prompt` metadata into saved and downloaded **FLAC** (Vorbis Comment), **MP3** (native ID3v2.4 UTF-8 `TXXX` with binary fallback), and **WAV** (`LIST/INFO/ICMT` + `id3 ` `TXXX`) files (supports large 100KB+ workflows; respects `--disable-metadata`). Saved **FLAC / MP3** files show `• wf` in the status bar and can be dragged & dropped back into ComfyUI to restore the workflow *(WAV is not supported by ComfyUI's drag-and-drop loader, so `• wf` is omitted for WAV)*.
+
 ---
 
 ### Pipe (`jvX / Pipe`)
