@@ -49,7 +49,7 @@ A video loader with inline playback preview, visual crop box, trimming, and inde
 An audio loader with waveform trimming, range sliding, and pre/post audio extension.
 * **Waveform Trim & Range Slide:** Drag start/end handles or drag inside the selected range to slide the window while keeping duration fixed.
 * **Pre / Post Extension (`extension_mode`):** Add silence or another audio clip before/after via `none` / `before` / `after` / `both`. Drop an audio file onto an extension zone to loop/trim and concatenate it to the specified length.
-* **Inline Merged Preview:** Audition the final trimmed + extended audio right inside the node.
+* **Inline Merged Preview & Playhead Scrubbing:** Audition the final trimmed + extended audio right inside the node, and drag the yellow playhead guide mark (with live time tooltip) to scrub the playback position directly.
 * **Outputs:** `audio`, `duration`.
 
 #### 4. `jvX-LoRA Stack` (`jvX_LoraStack`)

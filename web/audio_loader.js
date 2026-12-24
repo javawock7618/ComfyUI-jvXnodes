@@ -545,15 +545,68 @@ function attachAudioLoaderUI(node) {
     extAfterGuide.innerHTML = `<div style="position:absolute;top:24px;left:0;padding:2px 3px;background:#f59e0b;color:#2a1200;font-size:8.5px;font-weight:900;border-radius:0 3px 3px 0;line-height:1;pointer-events:none;box-shadow:0 1px 3px rgba(0,0,0,0.5);">⇔</div>`;
 
     const playheadGuide = document.createElement("div");
+    playheadGuide.title = "Drag to scrub playback position";
     playheadGuide.style.cssText = `
         position: absolute;
         top: 0;
         bottom: 0;
-        width: 2px;
-        background: #facc15;
-        pointer-events: none;
-        z-index: 8;
+        width: 14px;
+        margin-left: -7px;
+        cursor: ew-resize;
+        pointer-events: auto;
+        touch-action: none;
+        z-index: 9;
     `;
+
+    const playheadLine = document.createElement("div");
+    playheadLine.style.cssText = `
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        left: 50%;
+        width: 2px;
+        transform: translateX(-50%);
+        background: #facc15;
+        box-shadow: 0 0 4px rgba(250, 204, 21, 0.45);
+        pointer-events: none;
+    `;
+
+    const playheadHead = document.createElement("div");
+    playheadHead.style.cssText = `
+        position: absolute;
+        top: 0;
+        left: 50%;
+        width: 12px;
+        height: 12px;
+        transform: translateX(-50%);
+        background: #facc15;
+        clip-path: polygon(0% 0%, 100% 0%, 100% 56%, 50% 100%, 0% 56%);
+        filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.85));
+        transition: transform 0.08s ease, background 0.08s ease;
+        pointer-events: none;
+    `;
+
+    const playheadTip = document.createElement("div");
+    playheadTip.style.cssText = `
+        position: absolute;
+        top: 14px;
+        left: 50%;
+        transform: translateX(-50%);
+        padding: 1px 4px;
+        background: rgba(10, 14, 22, 0.92);
+        border: 1px solid #facc15;
+        border-radius: 3px;
+        color: #fef08a;
+        font-size: 9px;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+        pointer-events: none;
+        display: none;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.6);
+    `;
+
+    playheadGuide.append(playheadLine, playheadHead, playheadTip);
 
     waveStage.append(
         waveCanvas,
@@ -1222,7 +1275,7 @@ function attachAudioLoaderUI(node) {
         return m.preSec + mainTrimDur;
     }
 
-    function seekToStageRatio(stageRatio) {
+    function seekToStageRatio(stageRatio, suppressRestart = false) {
         const m = getLayoutMetrics();
         const mainTrimDur = Math.max(0, m.realMainDur * (state.trimEnd - state.trimStart));
         const totalDur = m.preSec + mainTrimDur + m.postSec;
@@ -1237,7 +1290,7 @@ function attachAudioLoaderUI(node) {
         const snappedFrac = elapsedToStageFrac(currentElapsed, m, mainTrimDur);
         playheadGuide.style.left = `${clampNum(snappedFrac, 0, 1, 0) * 100}%`;
         seekSlider.value = String(Math.round(clampNum(currentElapsed / Math.max(0.01, totalDur), 0, 1, 0) * 1000));
-        if (isPlayingComposite) {
+        if (isPlayingComposite && !suppressRestart) {
             startCompositePlayback(currentElapsed);
         }
     }
@@ -1836,14 +1889,87 @@ function attachAudioLoaderUI(node) {
         trimInnerRegion.addEventListener("pointercancel", onUp);
     });
 
+    // Playhead Guide Mark & Line Drag Scrubbing
+    playheadGuide.addEventListener("pointerenter", () => {
+        playheadHead.style.transform = "translateX(-50%) scale(1.16)";
+        playheadHead.style.background = "#fde047";
+    });
+    playheadGuide.addEventListener("pointerleave", () => {
+        if (playheadTip.style.display === "none") {
+            playheadHead.style.transform = "translateX(-50%)";
+            playheadHead.style.background = "#facc15";
+        }
+    });
+    playheadGuide.addEventListener("mousedown", (e) => e.stopPropagation());
+    playheadGuide.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        e.stopPropagation();
+        e.preventDefault();
+        try { playheadGuide.setPointerCapture(e.pointerId); } catch {}
+
+        const wasPlaying = isPlayingComposite;
+        if (wasPlaying) {
+            stopCompositePlayback(false, true);
+        }
+        playheadHead.style.transform = "translateX(-50%) scale(1.22)";
+        playheadHead.style.background = "#fef08a";
+        playheadTip.style.display = "block";
+
+        const updateScrub = (ev) => {
+            const rect = waveStage.getBoundingClientRect();
+            const stageRatio = clampNum((ev.clientX - rect.left) / Math.max(1, rect.width), 0, 1, 0);
+            seekToStageRatio(stageRatio, true);
+            playheadTip.textContent = formatSec(currentElapsed);
+            const pct = clampNum(parseFloat(playheadGuide.style.left) || 0, 0, 100, 50);
+            if (pct < 12) {
+                playheadTip.style.left = "0px";
+                playheadTip.style.transform = "none";
+            } else if (pct > 88) {
+                playheadTip.style.left = "auto";
+                playheadTip.style.right = "0px";
+                playheadTip.style.transform = "none";
+            } else {
+                playheadTip.style.right = "auto";
+                playheadTip.style.left = "50%";
+                playheadTip.style.transform = "translateX(-50%)";
+            }
+        };
+
+        updateScrub(e);
+
+        const onMove = (ev) => {
+            ev.stopPropagation();
+            ev.preventDefault();
+            updateScrub(ev);
+        };
+        const onUp = (ev) => {
+            try { playheadGuide.releasePointerCapture(ev.pointerId); } catch {}
+            playheadGuide.removeEventListener("pointermove", onMove);
+            playheadGuide.removeEventListener("pointerup", onUp);
+            playheadGuide.removeEventListener("pointercancel", onUp);
+            playheadTip.style.display = "none";
+            playheadHead.style.transform = "translateX(-50%)";
+            playheadHead.style.background = "#facc15";
+            if (wasPlaying) {
+                startCompositePlayback(currentElapsed);
+            }
+        };
+
+        playheadGuide.addEventListener("pointermove", onMove);
+        playheadGuide.addEventListener("pointerup", onUp);
+        playheadGuide.addEventListener("pointercancel", onUp);
+    });
+
     waveStage.addEventListener("mousedown", (e) => e.stopPropagation());
     waveStage.addEventListener("pointerdown", (e) => {
         if (
+            e.target === playheadGuide ||
             e.target === trimStartGuide ||
             e.target === trimEndGuide ||
             e.target === extBeforeGuide ||
             e.target === extAfterGuide ||
             e.target === trimInnerRegion ||
+            playheadGuide.contains(e.target) ||
             trimStartGuide.contains(e.target) ||
             trimEndGuide.contains(e.target) ||
             extBeforeGuide.contains(e.target) ||
