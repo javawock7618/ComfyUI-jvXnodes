@@ -932,15 +932,12 @@ class VideoLoaderNode:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, f_start)
             next_read_pos = f_start
             last_decoded_idx = -1
-            last_rgb_slot = None
-            frames_tensor = None
-            written = 0
-            target_len = len(sample_indices)
+            last_rgb = None
+            collected = []
 
             for target_idx in sample_indices:
-                if target_idx == last_decoded_idx and last_rgb_slot is not None and frames_tensor is not None:
-                    frames_tensor[written].copy_(last_rgb_slot)
-                    written += 1
+                if target_idx == last_decoded_idx and last_rgb is not None:
+                    collected.append(last_rgb.copy())
                     continue
 
                 skip = target_idx - next_read_pos
@@ -956,32 +953,20 @@ class VideoLoaderNode:
                 ok, bgr = cap.read()
                 next_read_pos += 1
                 if not ok or bgr is None:
-                    if last_rgb_slot is not None and frames_tensor is not None:
-                        frames_tensor[written].copy_(last_rgb_slot)
-                        written += 1
+                    if last_rgb is not None:
+                        collected.append(last_rgb.copy())
                     continue
-                rgb_u8 = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                if frames_tensor is None:
-                    fh, fw = int(rgb_u8.shape[0]), int(rgb_u8.shape[1])
-                    frames_tensor = torch.empty((target_len, fh, fw, 3), dtype=torch.float32)
-                slot = frames_tensor[written]
-                slot.copy_(torch.from_numpy(rgb_u8))
-                slot.mul_(1.0 / 255.0)
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
                 last_decoded_idx = target_idx
-                last_rgb_slot = slot
-                written += 1
-            last_rgb_slot = None
+                last_rgb = rgb
+                collected.append(rgb)
         finally:
             cap.release()
 
-        if frames_tensor is None or written <= 0:
-            frames_tensor = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
-        elif written < frames_tensor.shape[0]:
-            trimmed_frames = frames_tensor[:written].clone()
-            del frames_tensor
-            frames_tensor = trimmed_frames
-            gc.collect()
+        if not collected:
+            collected.append(np.zeros((64, 64, 3), dtype=np.float32))
 
+        frames_tensor = torch.from_numpy(np.stack(collected, axis=0))
         if crop_enabled:
             frames_tensor = _crop_video_frames(frames_tensor, crop_cfg, aspect_ratio)
         color_cfg = state.get("color") if isinstance(state.get("color"), dict) else None
@@ -1021,16 +1006,9 @@ class VideoLoaderNode:
             writer = cv2.VideoWriter(out_mp4, cv2.VideoWriter_fourcc(*"mp4v"), target_fps, (ew, eh))
             if writer.isOpened():
                 try:
-                    n_fr = int(frames_tensor.shape[0])
-                    chunk_size = max(4, min(_STREAM_UINT8_CHUNK_FRAMES, (128 * 1024 * 1024) // max(1, ew * eh * 3 * 4)))
-                    for chunk_idx, start_i in enumerate(range(0, n_fr, chunk_size)):
-                        end_i = min(n_fr, start_i + chunk_size)
-                        chunk_np = _tensor_chunk_to_rgb_u8(frames_tensor[start_i:end_i], eh, ew)
-                        for j in range(chunk_np.shape[0]):
-                            writer.write(cv2.cvtColor(chunk_np[j], cv2.COLOR_RGB2BGR))
-                        del chunk_np
-                        if (chunk_idx & 15) == 15:
-                            gc.collect()
+                    u8 = (torch.clamp(frames_tensor[:, :eh, :ew, :], 0.0, 1.0) * 255.0).to(torch.uint8).cpu().numpy()
+                    for i in range(u8.shape[0]):
+                        writer.write(cv2.cvtColor(u8[i], cv2.COLOR_RGB2BGR))
                 finally:
                     writer.release()
                 if os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 0:
@@ -1865,10 +1843,11 @@ class MultiSwitchNode:
 
 
 
+
 _PREVIEW_VIDEO_CACHE: dict[str, dict] = {}
 _PREVIEW_VIDEO_CACHE_ORDER: list[str] = []
 _PREVIEW_VIDEO_MAX_CACHE = 6
-_PREVIEW_VIDEO_MAX_RAW_CACHE = 1
+_PREVIEW_VIDEO_MAX_RAW_CACHE = 2
 _PREVIEW_VIDEO_MAX_DIM = 1280
 
 
@@ -3307,7 +3286,7 @@ def _open_path_in_os(target_path: str, action: str) -> tuple[bool, str]:
     import sys
 
     act = str(action or "player").strip().lower()
-    allowed_exts = (".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".gif")
+    allowed_exts = (".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".gif", ".wav", ".flac", ".mp3", ".ogg", ".m4a", ".aac", ".opus")
 
     if act == "folder":
         if os.path.isfile(target_path):
@@ -6289,6 +6268,398 @@ def _register_video_studio_routes():
 _register_video_studio_routes()
 
 
+# =============================================================================
+# jvX-Audio Player (Inline Waveform Player & Multi-Format Exporter: WAV/FLAC/MP3)
+# =============================================================================
+
+_AUDIO_PLAYER_CACHE: dict[str, dict] = {}
+_AUDIO_PLAYER_CACHE_ORDER: list[str] = []
+_AUDIO_PLAYER_MAX_CACHE = 8
+
+
+def _store_audio_player_cache(cache_id: str, entry: dict) -> None:
+    freed = False
+    if cache_id in _AUDIO_PLAYER_CACHE:
+        freed = True
+        try:
+            _AUDIO_PLAYER_CACHE_ORDER.remove(cache_id)
+        except ValueError:
+            pass
+    _AUDIO_PLAYER_CACHE[cache_id] = entry
+    _AUDIO_PLAYER_CACHE_ORDER.append(cache_id)
+    while len(_AUDIO_PLAYER_CACHE_ORDER) > _AUDIO_PLAYER_MAX_CACHE:
+        oldest = _AUDIO_PLAYER_CACHE_ORDER.pop(0)
+        _AUDIO_PLAYER_CACHE.pop(oldest, None)
+        freed = True
+    if freed:
+        gc.collect()
+
+
+def _compute_waveform_peaks_list(waveform_cs: np.ndarray, bins: int = 480) -> list[float]:
+    n_bins = max(32, min(1024, int(bins or 480)))
+    if waveform_cs is None or waveform_cs.size == 0:
+        return []
+    arr = np.asarray(waveform_cs, dtype=np.float32)
+    mono_abs = np.max(np.abs(arr), axis=0) if arr.ndim == 2 else np.abs(arr.reshape(-1))
+    total_samples = int(mono_abs.size)
+    if total_samples <= 0:
+        return []
+    edges = np.linspace(0, total_samples, n_bins + 1, dtype=np.int64)
+    peaks: list[float] = []
+    for i in range(n_bins):
+        s0 = int(edges[i])
+        s1 = max(s0 + 1, int(edges[i + 1]))
+        seg = mono_abs[s0:min(total_samples, s1)]
+        val = float(np.max(seg)) if seg.size > 0 else 0.0
+        peaks.append(round(min(1.0, max(0.0, val if math.isfinite(val) else 0.0)), 4))
+    return peaks
+
+
+def _build_wav_bytes_ex(waveform_cs: np.ndarray, sample_rate: int, wav_codec: str = "pcm_s16le") -> tuple[bytes, str]:
+    """Encode float32 [C, S] audio to WAV bytes (PCM 16-bit, PCM 24-bit, IEEE Float 32-bit)."""
+    import struct
+
+    arr = np.asarray(waveform_cs, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr[np.newaxis, :]
+    if arr.shape[0] > 2:
+        arr = arr[:2, :]
+    channels = max(1, int(arr.shape[0]))
+    sr = max(8000, int(sample_rate or 44100))
+    interleaved = np.ascontiguousarray(np.clip(np.nan_to_num(arr.T, nan=0.0, posinf=1.0, neginf=-1.0), -1.0, 1.0), dtype=np.float32)
+
+    codec = str(wav_codec or "pcm_s16le").strip().lower()
+    if codec in ("pcm_f32le", "float32", "f32", "32f"):
+        audio_format, bits_per_sample, label = 3, 32, "WAV IEEE Float 32-bit"
+        data_bytes = np.ascontiguousarray(interleaved, dtype="<f4").tobytes()
+    elif codec in ("pcm_s24le", "24", "pcm24", "s24"):
+        audio_format, bits_per_sample, label = 1, 24, "WAV PCM 24-bit"
+        scaled = np.ascontiguousarray(np.rint(interleaved * 8388607.0), dtype="<i4")
+        data_bytes = np.ascontiguousarray(scaled.view(np.uint8).reshape(-1, 4)[:, :3]).tobytes()
+    else:
+        audio_format, bits_per_sample, label = 1, 16, "WAV PCM 16-bit"
+        data_bytes = np.ascontiguousarray(np.rint(interleaved * 32767.0), dtype="<i2").tobytes()
+
+    block_align = channels * (bits_per_sample // 8)
+    byte_rate = sr * block_align
+    data_size = len(data_bytes)
+    pad_byte = b"\x00" if (data_size % 2) == 1 else b""
+    riff_size = 4 + (8 + 16) + (8 + data_size + len(pad_byte))
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF", riff_size, b"WAVE", b"fmt ", 16,
+        audio_format, channels, sr, byte_rate, block_align, bits_per_sample,
+        b"data", data_size,
+    )
+    return header + data_bytes + pad_byte, label
+
+
+def _encode_audio_file_bytes(
+    waveform_cs: np.ndarray,
+    sample_rate: int,
+    fmt: str = "wav",
+    wav_codec: str = "pcm_s16le",
+    flac_bit_depth: int = 16,
+    flac_compression: int = 5,
+    mp3_mode: str = "cbr",
+    mp3_bitrate: str = "192k",
+    mp3_vbr_quality: int = 2,
+) -> tuple[bytes, str, str, str]:
+    import io, subprocess, threading
+
+    f = str(fmt or "wav").strip().lower()
+    if f not in ("wav", "flac", "mp3"):
+        f = "wav"
+    sr = max(8000, int(sample_rate or 44100))
+    if f == "wav":
+        data, label = _build_wav_bytes_ex(waveform_cs, sr, wav_codec=wav_codec)
+        return data, "wav", "audio/wav", label
+
+    fl_bits = 24 if int(flac_bit_depth or 16) >= 24 else 16
+    fl_comp = max(0, min(8, int(flac_compression if flac_compression is not None else 5)))
+    m_mode = "vbr" if str(mp3_mode or "cbr").strip().lower() == "vbr" else "cbr"
+    valid_brs = {"128k": 128000, "160k": 160000, "192k": 192000, "256k": 256000, "320k": 320000}
+    br_str = str(mp3_bitrate or "192k").strip().lower()
+    if br_str not in valid_brs:
+        br_str = "192k"
+    vbr_q = max(0, min(9, int(mp3_vbr_quality if mp3_vbr_quality is not None else 2)))
+
+    mp3_valid_srs = (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000)
+    mp3_target_sr = sr if sr in mp3_valid_srs else (48000 if sr > 44100 else 44100)
+    detail_label = f"FLAC {fl_bits}-bit Lv{fl_comp}" if f == "flac" else (f"MP3 VBR V{vbr_q}" if m_mode == "vbr" else f"MP3 CBR {br_str}")
+    mime_type = "audio/flac" if f == "flac" else "audio/mpeg"
+
+    ffmpeg_exe = _find_ffmpeg_executable()
+    if ffmpeg_exe:
+        cpu_threads = _get_ffmpeg_cpu_threads(4)
+        in_wav_bytes, _ = _build_wav_bytes_ex(waveform_cs, sr, wav_codec="pcm_s24le" if (f == "flac" and fl_bits == 24) else "pcm_f32le")
+        cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error", "-threads", str(cpu_threads), "-f", "wav", "-i", "pipe:0"]
+        if f == "flac":
+            cmd.extend(["-c:a", "flac", "-compression_level", str(fl_comp), "-sample_fmt", "s32" if fl_bits == 24 else "s16", "-f", "flac", "pipe:1"])
+        else:
+            cmd.extend(["-c:a", "libmp3lame", "-ar", str(mp3_target_sr), "-q:a" if m_mode == "vbr" else "-b:a", str(vbr_q) if m_mode == "vbr" else br_str, "-f", "mp3", "pipe:1"])
+        proc = None
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            out_chunks, err_chunks = [], []
+            def _rp(p, b):
+                try:
+                    d = p.read()
+                    if d: b.append(d)
+                except Exception:
+                    pass
+            t_o = threading.Thread(target=_rp, args=(proc.stdout, out_chunks), daemon=True)
+            t_e = threading.Thread(target=_rp, args=(proc.stderr, err_chunks), daemon=True)
+            t_o.start()
+            t_e.start()
+            assert proc.stdin is not None
+            proc.stdin.write(in_wav_bytes)
+            proc.stdin.close()
+            proc.wait(timeout=180)
+            t_o.join(timeout=5)
+            t_e.join(timeout=5)
+            del in_wav_bytes
+            encoded = b"".join(out_chunks)
+            if proc.returncode == 0 and len(encoded) > 0:
+                return encoded, f, mime_type, detail_label
+        except Exception:
+            if proc is not None and proc.poll() is None:
+                try: proc.kill()
+                except Exception: pass
+
+    if HAS_AV and av is not None:
+        arr = np.asarray(waveform_cs, dtype=np.float32)
+        if arr.ndim == 1: arr = arr[np.newaxis, :]
+        if arr.shape[0] > 2: arr = arr[:2, :]
+        layout = "mono" if int(arr.shape[0]) == 1 else "stereo"
+        total_samples = int(arr.shape[1])
+        for codec_name in (("flac",) if f == "flac" else ("libmp3lame", "mp3")):
+            buf = io.BytesIO()
+            container = None
+            try:
+                container = av.open(buf, mode="w", format=f)
+                out_sr = mp3_target_sr if f == "mp3" else sr
+                stream = container.add_stream(codec_name, rate=out_sr)
+                try: stream.layout = layout
+                except Exception: pass
+                if f == "flac":
+                    stream.options = {"compression_level": str(fl_comp)}
+                    resamp_fmt = "s32" if fl_bits == 24 else "s16"
+                else:
+                    if m_mode == "vbr": stream.options = {"q:a": str(vbr_q)}
+                    else: stream.bit_rate = int(valid_brs[br_str])
+                    resamp_fmt = "fltp"
+                resampler = av.AudioResampler(format=resamp_fmt, layout=layout, rate=out_sr)
+                a_chunk = max(1024, int(sr // 4))
+                pts_cursor = 0
+                for start_i in range(0, total_samples, a_chunk):
+                    seg = np.ascontiguousarray(arr[:, start_i : start_i + a_chunk], dtype=np.float32)
+                    af = av.AudioFrame.from_ndarray(seg, format="fltp", layout=layout)
+                    af.sample_rate = sr
+                    af.pts = pts_cursor
+                    pts_cursor += int(seg.shape[1])
+                    for r_af in resampler.resample(af):
+                        for pkt in stream.encode(r_af): container.mux(pkt)
+                for r_af in resampler.resample(None):
+                    for pkt in stream.encode(r_af): container.mux(pkt)
+                for pkt in stream.encode(None): container.mux(pkt)
+                container.close()
+                container = None
+                encoded = buf.getvalue()
+                if len(encoded) > 0:
+                    return encoded, f, mime_type, detail_label
+            except Exception:
+                if container is not None:
+                    try: container.close()
+                    except Exception: pass
+
+    if f == "flac":
+        try:
+            import soundfile as sf
+            buf = io.BytesIO()
+            arr = np.asarray(waveform_cs, dtype=np.float32)
+            if arr.ndim == 1: arr = arr[np.newaxis, :]
+            sf.write(buf, arr.T, sr, format="FLAC", subtype="PCM_24" if fl_bits == 24 else "PCM_16")
+            encoded = buf.getvalue()
+            if len(encoded) > 0:
+                return encoded, "flac", mime_type, detail_label
+        except Exception:
+            pass
+
+    raise RuntimeError(f"Unable to encode audio as {f.upper()} (neither ffmpeg nor PyAV codec available).")
+
+
+def _register_audio_player_routes():
+    if not HAS_AIOHTTP or web is None or not HAS_SERVER or PromptServer is None:
+        return
+    server_inst = getattr(PromptServer, "instance", None)
+    if server_inst is None or not hasattr(server_inst, "routes"):
+        return
+    routes = server_inst.routes
+    if getattr(routes, "__jvx_audio_player_routes_registered", False):
+        return
+
+    @routes.get("/jvx_audio_player/stream")
+    async def jvx_audio_player_stream(request):
+        cid = request.query.get("id", "").strip()
+        entry = _AUDIO_PLAYER_CACHE.get(cid)
+        if not entry:
+            return web.Response(status=404, text="Audio preview cache expired")
+        wav_bytes = entry.get("preview_wav")
+        if not wav_bytes:
+            wf_np = entry.get("waveform_np")
+            sr = int(entry.get("sample_rate") or 44100)
+            if wf_np is None:
+                return web.Response(status=404, text="Audio data missing")
+            wav_bytes, _ = await asyncio.to_thread(_build_wav_bytes_ex, wf_np, sr, "pcm_s16le")
+            entry["preview_wav"] = wav_bytes
+        total_len = len(wav_bytes)
+        range_header = request.headers.get("Range")
+        if range_header and range_header.startswith("bytes="):
+            try:
+                spec = range_header[6:].split(",")[0].strip()
+                s_s, e_s = spec.split("-", 1)
+                start = max(0, min(int(s_s) if s_s else 0, total_len - 1))
+                end = max(start, min(int(e_s) if e_s else total_len - 1, total_len - 1))
+                chunk = wav_bytes[start : end + 1]
+                return web.Response(
+                    status=206, body=chunk, content_type="audio/wav",
+                    headers={"Accept-Ranges": "bytes", "Content-Range": f"bytes {start}-{end}/{total_len}", "Content-Length": str(len(chunk)), "Cache-Control": "public, max-age=3600"},
+                )
+            except Exception:
+                pass
+        return web.Response(body=wav_bytes, content_type="audio/wav", headers={"Accept-Ranges": "bytes", "Content-Length": str(total_len), "Cache-Control": "public, max-age=3600"})
+
+    @routes.get("/jvx_audio_player/latest")
+    async def jvx_audio_player_latest(request):
+        req_nid = request.query.get("node_id", "").strip()
+        force_any = request.query.get("any", "").strip().lower() in ("1", "true", "yes")
+        chosen_cid, chosen_entry = None, None
+        if req_nid and not force_any:
+            for cid in reversed(_AUDIO_PLAYER_CACHE_ORDER):
+                entry = _AUDIO_PLAYER_CACHE.get(cid)
+                if not isinstance(entry, dict): continue
+                enid = str(entry.get("node_id") or "").strip()
+                if enid and (enid == req_nid or enid.endswith(f":{req_nid}") or req_nid.endswith(f":{enid}")):
+                    chosen_cid, chosen_entry = cid, entry
+                    break
+        if chosen_entry is None and force_any:
+            for cid in reversed(_AUDIO_PLAYER_CACHE_ORDER):
+                entry = _AUDIO_PLAYER_CACHE.get(cid)
+                if isinstance(entry, dict):
+                    chosen_cid, chosen_entry = cid, entry
+                    break
+        if not chosen_cid or not chosen_entry:
+            return web.json_response({"ok": False, "item": None})
+        return web.json_response({"ok": True, "item": {
+            "cache_id": chosen_cid,
+            "sample_rate": int(chosen_entry.get("sample_rate") or 44100),
+            "channels": int(chosen_entry.get("channels") or 1),
+            "duration": float(chosen_entry.get("duration") or 0.0),
+            "num_samples": int(chosen_entry.get("num_samples") or 0),
+            "peaks": chosen_entry.get("peaks") or [],
+        }}, headers={"Cache-Control": "no-store"})
+
+    @routes.post("/jvx_audio_player/save")
+    async def jvx_audio_player_save(request):
+        try: payload = await request.json()
+        except Exception: payload = {}
+        cid = str(payload.get("cache_id") or "").strip()
+        entry = _AUDIO_PLAYER_CACHE.get(cid)
+        if not entry or entry.get("waveform_np") is None:
+            return web.json_response({"ok": False, "error": "Audio cache expired. Re-run the workflow."}, status=404)
+        try:
+            encoded, ext, _, detail = await asyncio.to_thread(
+                _encode_audio_file_bytes, entry["waveform_np"], int(entry.get("sample_rate") or 44100),
+                str(payload.get("format") or "wav"), str(payload.get("wav_codec") or "pcm_s16le"),
+                int(payload.get("flac_bit_depth") or 16), int(payload.get("flac_compression") if payload.get("flac_compression") is not None else 5),
+                str(payload.get("mp3_mode") or "cbr"), str(payload.get("mp3_bitrate") or "192k"),
+                int(payload.get("mp3_vbr_quality") if payload.get("mp3_vbr_quality") is not None else 2),
+            )
+            prefix = str(payload.get("filename_prefix") or "audio/jvx_audio").strip() or "audio/jvx_audio"
+            full_folder, stem, counter, subfolder, _ = folder_paths.get_save_image_path(prefix, folder_paths.get_output_directory(), 0, 0)
+            os.makedirs(full_folder, exist_ok=True)
+            out_name = f"{stem}_{counter:05}_.{ext}"
+            with open(os.path.join(full_folder, out_name), "wb") as fp:
+                fp.write(encoded)
+            sz = len(encoded)
+            del encoded
+            return web.json_response({"ok": True, "filename": out_name, "subfolder": subfolder, "size_bytes": sz, "format": ext, "detail": detail})
+        except Exception as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=500)
+
+    @routes.get("/jvx_audio_player/download")
+    async def jvx_audio_player_download(request):
+        cid = request.query.get("id", "").strip()
+        entry = _AUDIO_PLAYER_CACHE.get(cid)
+        if not entry or entry.get("waveform_np") is None:
+            return web.Response(status=404, text="Audio cache expired")
+        q = request.query
+        raw_prefix = q.get("prefix", "jvx_audio").strip()
+        base_stem = os.path.basename(raw_prefix.replace("\\", "/")) or "jvx_audio"
+        safe_stem = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in base_stem).strip("_") or "jvx_audio"
+        try:
+            encoded, ext, mime_type, _ = await asyncio.to_thread(
+                _encode_audio_file_bytes, entry["waveform_np"], int(entry.get("sample_rate") or 44100),
+                q.get("format", "wav"), q.get("wav_codec", "pcm_s16le"),
+                int(q.get("flac_bit_depth", "16") or 16), int(q.get("flac_compression", "5") or 5),
+                q.get("mp3_mode", "cbr"), q.get("mp3_bitrate", "192k"), int(q.get("mp3_vbr_quality", "2") or 2),
+            )
+            dl_name = f"{safe_stem}_{cid[:6]}.{ext}"
+            return web.Response(body=encoded, content_type=mime_type, headers={"Content-Disposition": f'attachment; filename="{dl_name}"', "Content-Length": str(len(encoded)), "Cache-Control": "no-store"})
+        except Exception as e:
+            return web.Response(status=500, text=str(e))
+
+    @routes.post("/jvx_audio_player/open")
+    async def jvx_audio_player_open(request):
+        try: payload = await request.json()
+        except Exception: payload = {}
+        target = _resolve_saved_output_video_path(str(payload.get("filename") or "").strip(), str(payload.get("subfolder") or "").strip())
+        if not target:
+            return web.json_response({"ok": False, "error": "Invalid output path"}, status=400)
+        ok, msg = _open_path_in_os(target, str(payload.get("action") or "player").strip().lower())
+        return web.json_response({"ok": True} if ok else {"ok": False, "error": msg}, status=200 if ok else 404)
+
+    routes.__jvx_audio_player_routes_registered = True
+
+
+_register_audio_player_routes()
+
+
+class AudioPlayerNode:
+    CATEGORY = "jvX / Preview"
+    FUNCTION = "play_audio"
+    RETURN_TYPES = ()
+    OUTPUT_NODE = True
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {"audio": ("AUDIO",)},
+            "hidden": {"unique_id": "UNIQUE_ID", "prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO"},
+        }
+
+    def play_audio(self, audio, unique_id=None, prompt=None, extra_pnginfo=None):
+        import uuid
+        audio_np, audio_sr = _extract_audio_numpy(audio)
+        if audio_np is None or audio_np.shape[1] <= 0:
+            return {"ui": {"jvx_audio_player": []}}
+        channels, num_samples = int(audio_np.shape[0]), int(audio_np.shape[1])
+        duration = round(float(num_samples) / float(max(1, audio_sr)), 4)
+        peaks = _compute_waveform_peaks_list(audio_np, bins=480)
+        preview_wav, _ = _build_wav_bytes_ex(audio_np, audio_sr, wav_codec="pcm_s16le")
+        cache_id = uuid.uuid4().hex[:12]
+        _store_audio_player_cache(cache_id, {
+            "waveform_np": audio_np, "sample_rate": int(audio_sr), "channels": channels,
+            "num_samples": num_samples, "duration": duration, "peaks": peaks,
+            "preview_wav": preview_wav, "node_id": str(unique_id) if unique_id is not None else "",
+        })
+        return {"ui": {"jvx_audio_player": [{
+            "cache_id": cache_id, "sample_rate": int(audio_sr), "channels": channels,
+            "num_samples": num_samples, "duration": duration, "peaks": peaks,
+        }]}}
+
+
 NODE_CLASS_MAPPINGS = {
     "jvX_MultiImageLoader": MultiImageLoaderNode,
     "jvX_VideoLoader": VideoLoaderNode,
@@ -6304,6 +6675,7 @@ NODE_CLASS_MAPPINGS = {
     "jvX_PromptListReceiver": PromptListReceiverNode,
     "jvX_VideoSaver": VideoSaverNode,
     "jvX_VideoStudio": VideoStudioNode,
+    "jvX_AudioPlayer": AudioPlayerNode,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -6321,4 +6693,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "jvX_PromptListReceiver": "jvX-Prompt List Receiver",
     "jvX_VideoSaver": "jvX-Video Saver",
     "jvX_VideoStudio": "jvX-Video Studio",
+    "jvX_AudioPlayer": "jvX-Audio Player",
 }
