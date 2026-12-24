@@ -876,7 +876,71 @@ function attachVideoLoaderUI(node) {
     trimOutPin.style.cssText = "position:absolute;top:0;bottom:0;width:7px;background:#f472b6;cursor:ew-resize;z-index:4;";
 
     const scubberPin = document.createElement("div");
-    scubberPin.style.cssText = "position:absolute;top:0;bottom:0;width:2px;background:#facc15;pointer-events:none;z-index:5;";
+    scubberPin.title = "Drag to scrub playback position";
+    scubberPin.style.cssText = `
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        left: 0%;
+        width: 14px;
+        margin-left: -7px;
+        cursor: ew-resize;
+        pointer-events: auto;
+        touch-action: none;
+        z-index: 6;
+    `;
+
+    const scrubberLine = document.createElement("div");
+    scrubberLine.style.cssText = `
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        left: 50%;
+        width: 1.5px;
+        transform: translateX(-50%);
+        background: #facc15;
+        box-shadow: 0 0 4px rgba(250, 204, 21, 0.45);
+        pointer-events: none;
+    `;
+
+    const scrubberHead = document.createElement("div");
+    scrubberHead.style.cssText = `
+        position: absolute;
+        top: 0;
+        left: 50%;
+        width: 10px;
+        height: 7px;
+        transform: translateX(-50%);
+        transform-origin: top center;
+        background: #facc15;
+        clip-path: polygon(0% 0%, 100% 0%, 50% 100%);
+        filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.8));
+        transition: transform 0.08s ease, background 0.08s ease;
+        pointer-events: none;
+    `;
+
+    const scrubberTip = document.createElement("div");
+    scrubberTip.style.cssText = `
+        position: absolute;
+        top: 8px;
+        left: 50%;
+        transform: translateX(-50%);
+        padding: 0 4px;
+        line-height: 1.25;
+        background: rgba(10, 14, 22, 0.92);
+        border: 1px solid #facc15;
+        border-radius: 3px;
+        color: #fef08a;
+        font-size: 8.5px;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+        pointer-events: none;
+        display: none;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.6);
+    `;
+
+    scubberPin.append(scrubberLine, scrubberHead, scrubberTip);
 
     stripContainer.append(stripCanvas, shadeLeft, shadeRight, trimRangeBar, trimInPin, trimOutPin, scubberPin);
 
@@ -2977,8 +3041,115 @@ function attachVideoLoaderUI(node) {
         trimRangeBar.addEventListener("pointercancel", onUp);
     });
 
+    // Playhead Guide Mark & Line Drag Scrubbing
+    scubberPin.addEventListener("pointerenter", () => {
+        scrubberHead.style.transform = "translateX(-50%) scale(1.16)";
+        scrubberHead.style.background = "#fde047";
+    });
+    scubberPin.addEventListener("pointerleave", () => {
+        if (scrubberTip.style.display === "none") {
+            scrubberHead.style.transform = "translateX(-50%)";
+            scrubberHead.style.background = "#facc15";
+        }
+    });
+    scubberPin.addEventListener("mousedown", (e) => e.stopPropagation());
+    scubberPin.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        e.stopPropagation();
+        e.preventDefault();
+        try { scubberPin.setPointerCapture(e.pointerId); } catch {}
+
+        const wasPlaying = !videoEl.paused;
+        if (wasPlaying) {
+            try { videoEl.pause(); } catch {}
+        }
+        scrubberHead.style.transform = "translateX(-50%) scale(1.22)";
+        scrubberHead.style.background = "#fef08a";
+        scrubberTip.style.display = "block";
+
+        const updateScrub = (ev) => {
+            const rect = stripContainer.getBoundingClientRect();
+            const ratio = clampNum((ev.clientX - rect.left) / Math.max(1, rect.width), 0, 1, 0);
+            const dur = (Number.isFinite(videoEl.duration) && videoEl.duration > 0)
+                ? videoEl.duration
+                : Math.max(0, state.duration || 0);
+            const targetSec = dur > 0 ? ratio * dur : 0;
+
+            scubberPin.style.left = `${ratio * 100}%`;
+            positionSlider.value = String(Math.round(ratio * 1000));
+            if (Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
+                videoEl.currentTime = targetSec;
+            }
+
+            if (dur > 0) {
+                if (state.trimInputUnit !== "time") {
+                    const fps = activeFps();
+                    const allF = Math.max(1, Math.round(dur * fps));
+                    const curF = clampNum(Math.round(targetSec * fps), 0, allF, 0);
+                    scrubberTip.textContent = `${curF}f`;
+                } else {
+                    scrubberTip.textContent = formatTimeDisplay(targetSec);
+                }
+            } else {
+                scrubberTip.textContent = state.trimInputUnit !== "time" ? "0f" : "0.00s";
+            }
+
+            const pct = ratio * 100;
+            if (pct < 12) {
+                scrubberTip.style.right = "auto";
+                scrubberTip.style.left = "0px";
+                scrubberTip.style.transform = "none";
+            } else if (pct > 88) {
+                scrubberTip.style.left = "auto";
+                scrubberTip.style.right = "0px";
+                scrubberTip.style.transform = "none";
+            } else {
+                scrubberTip.style.right = "auto";
+                scrubberTip.style.left = "50%";
+                scrubberTip.style.transform = "translateX(-50%)";
+            }
+            redrawOverlay();
+        };
+
+        updateScrub(e);
+
+        const onMove = (ev) => {
+            ev.stopPropagation();
+            ev.preventDefault();
+            updateScrub(ev);
+        };
+        const onUp = (ev) => {
+            try { scubberPin.releasePointerCapture(ev.pointerId); } catch {}
+            scubberPin.removeEventListener("pointermove", onMove);
+            scubberPin.removeEventListener("pointerup", onUp);
+            scubberPin.removeEventListener("pointercancel", onUp);
+            scrubberTip.style.display = "none";
+            scrubberHead.style.transform = "translateX(-50%)";
+            scrubberHead.style.background = "#facc15";
+            if (wasPlaying && videoEl.src) {
+                videoEl.play().catch(() => {});
+            }
+        };
+
+        scubberPin.addEventListener("pointermove", onMove);
+        scubberPin.addEventListener("pointerup", onUp);
+        scubberPin.addEventListener("pointercancel", onUp);
+    });
+
+    stripContainer.addEventListener("mousedown", (e) => e.stopPropagation());
     stripContainer.addEventListener("pointerdown", (e) => {
-        if (e.target === trimInPin || e.target === trimOutPin || e.target === trimRangeBar) return;
+        if (
+            e.target === scubberPin ||
+            scubberPin.contains(e.target) ||
+            e.target === trimInPin ||
+            e.target === trimOutPin ||
+            e.target === trimRangeBar
+        ) {
+            return;
+        }
+        if (e.button !== 0) return;
+        e.stopPropagation();
+        e.preventDefault();
         const rect = stripContainer.getBoundingClientRect();
         const ratio = clampNum((e.clientX - rect.left) / Math.max(1, rect.width), 0, 1, 0);
         scubberPin.style.left = `${ratio * 100}%`;

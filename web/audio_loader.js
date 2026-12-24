@@ -564,7 +564,7 @@ function attachAudioLoaderUI(node) {
         top: 0;
         bottom: 0;
         left: 50%;
-        width: 2px;
+        width: 1.5px;
         transform: translateX(-50%);
         background: #facc15;
         box-shadow: 0 0 4px rgba(250, 204, 21, 0.45);
@@ -576,12 +576,13 @@ function attachAudioLoaderUI(node) {
         position: absolute;
         top: 0;
         left: 50%;
-        width: 12px;
-        height: 12px;
+        width: 10px;
+        height: 7px;
         transform: translateX(-50%);
+        transform-origin: top center;
         background: #facc15;
-        clip-path: polygon(0% 0%, 100% 0%, 100% 56%, 50% 100%, 0% 56%);
-        filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.85));
+        clip-path: polygon(0% 0%, 100% 0%, 50% 100%);
+        filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.8));
         transition: transform 0.08s ease, background 0.08s ease;
         pointer-events: none;
     `;
@@ -589,7 +590,7 @@ function attachAudioLoaderUI(node) {
     const playheadTip = document.createElement("div");
     playheadTip.style.cssText = `
         position: absolute;
-        top: 14px;
+        top: 9px;
         left: 50%;
         transform: translateX(-50%);
         padding: 1px 4px;
