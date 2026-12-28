@@ -20,7 +20,7 @@
 
 ---
 
-## 収録ノード一覧（全 16 ノード）
+## 収録ノード一覧（全 17 ノード）
 
 ### Loaders（`jvX / Loaders`）
 
@@ -60,24 +60,31 @@
 * **行ごとの外部接続展開（`🔌`）：** 必要な行だけ `🔌` を ON にすると、`lora{N}_on`（`BOOLEAN`）、`lora{N}_name`（`*`：`STRING` / `COMBO` / `easy loraNames` 等に対応）、`lora{N}_str`（`FLOAT`）の 3 スロットを展開できます。接続中の項目は外部値が優先され、行を並び替えてもワイヤーが自動追従します。
 * **I/O 折りたたみ・リスト再読込・キャッシュ：** `▾ I/O` 折りたたみ、`↻` リスト更新、読み込み済み LoRA のオンメモリキャッシュに対応。`model` 単体でも `clip` 併用でも動作します。
 
+#### 5. `jvX-HF Downloader`（`jvX_HFDownloader`）
+ComfyUI の生成キューをブロックせず、ワークフローを切り替えても継続動作する常駐型 Hugging Face モデルダウンローダーです。
+* **フローティング表示 ＆ 上部 Actionbar ドッキング：** ヘッダーを ComfyUI 上部 Actionbar に表示される **`Dock left`** / **`Dock right`** へドラッグ＆ドロップ（または **`—`** ボタン／**`Alt+Shift+H`**）すると、進捗と速度を表示するコンパクトな `🤗` ステータスバーとして格納できます。格納状態から外へドラッグすると再びフローティング表示に戻ります。
+* **自動消去トリガーノード：** ノード検索メニューから `jvX-HF Downloader` を追加するとパネルを開いてトリガーノード自体は自動削除されるため、キャンバスやワークフローを汚しません（Frontend 1.61+ のゴースト配置状態による自動パン暴発も確実に防止します）。
+* **リポジトリ閲覧 ＆ 保存先フォルダ自動推定：** Hugging Face の URL（`owner/repo` や `blob` / `resolve` / `tree` リンク）を貼るだけで、メタデータ・Gated/ライセンスバッジ・折りたたみ式 Model Card（`README.md`）・ファイル一覧を取得できます。`Models Only` 絞り込み、キーワード検索、複数ファイル選択に対応し、各ファイルの最適な ComfyUI モデルフォルダ（`diffusion_models` / `checkpoints` / `loras` / `vae` / `text_encoders` / `controlnet` 等、`extra_model_paths` やサブフォルダ指定にも対応）を自動提案します。
+* **バックグラウンドキュー ＆ 高速エンジン自動選択：** バックグラウンドスレッドで順次ダウンロードするため、実行中にワークフロー生成やタブ切替を自由に行えます。**`hf` CLI / `huggingface-cli`**（`hf_xet` / `hf_transfer` 併用）を優先使用し、未導入時は `huggingface_hub` や Range レジューム対応 HTTP ストリームへ自動フォールバック。Gated/Private リポジトリ向け HF Token 保存（`🔑`）、キャンセル＆再開、完了後の `📁 Folder` 開くボタン、ComfyUI モデル一覧の自動リフレッシュ（`🔄 Models`）を備えています。
+
 ---
 
 ### Logic & Routing（`jvX / Logic`）
 
-#### 5. `jvX-Multi Switch`（`jvX_MultiSwitch`）
+#### 6. `jvX-Multi Switch`（`jvX_MultiSwitch`）
 1 つの `BOOLEAN` で最大 **32 ペア** の任意データを一括切替できる、**Lazy 評価対応** マルチスイッチです。
 * **Lazy 評価（未選択ブランチを実行しない）：** `select_b = False` のときは `*_a` のみ、`True` のときは `*_b` のみ評価し、選ばれていない側の上流ノード群は一切処理しません。
 * **ネイティブスイッチ＋外部接続両対応：** ノード上のトグル操作と、外部 `BOOLEAN` ワイヤーの直接接続の両方に対応します。
 * **自動スロット拡張＆色分け：** ペアを繋ぐと型名ベースで自動リネーム（`image`, `latent`, `conditioning` 等）され、次の空きペアが追加されます（A 側：青、B 側：黄）。
 
-#### 6. `jvX-Group Controller`（`jvX_GroupController`）
+#### 7. `jvX-Group Controller`（`jvX_GroupController`）
 キャンバス上のグループ制御に特化した `BOOLEAN` 連動バイパス／ミュートコントローラーです。
 * **BOOLEAN 連動の Bypass / Mute：** 登録したグループごとに `BOOLEAN` 入力スロットが自動生成され、`True` で Active、`False` で Bypass（または Mute）に切り替わります。未接続行は手動クリックでも切替可能です。
 * **リレースイッチ（`INV` 反転）：** 2 つのグループに同じ `BOOLEAN` を接続し、片方の `INV` を ON にするだけで「A が Active のとき B が Bypass（逆も同様）」のリレースイッチを簡単に組めます。
 * **グループ名変更の自動追従：** グループ本体参照と ID で追跡しているため、キャンバス上でグループ名を変更するとリスト表示と入力スロット名が自動で更新されます。
 * **実行直前の確実同期：** UI 操作時だけでなく Queue Prompt 実行直前にも自動で状態を反映します。
 
-#### 7. `jvX-Boolean Gate`（`jvX_BooleanGate`）
+#### 8. `jvX-Boolean Gate`（`jvX_BooleanGate`）
 `ExecutionBlocker` を使った実行制御ゲートです。
 * `boolean = True` のときは `input` をそのまま通過させます。
 * `boolean = False` のときは `ExecutionBlocker(None)` を返し、下流ノードの実行を完全にブロックします（不要な後処理・解放トリガーの抑止などに便利です）。
@@ -86,13 +93,13 @@
 
 ### Preview（`jvX / Preview`）
 
-#### 8. `jvX-Preview Video`（`jvX_PreviewVideo`）
+#### 9. `jvX-Preview Video`（`jvX_PreviewVideo`）
 オンデマンド MP4 ダウンロード機能付きの軽量なノード内動画＋音声プレビュープレイヤーです。
 * メモリキャッシュから JPEG フレームと WAV 音声を並列プリフェッチして滑らかに再生・シークでき、リロードボタン（`↻`）でフレームと音声をワンクリック再読み込みできます。
 * **フル画質 MP4 ダウンロード（`⬇`）＆省メモリ安定化：** チャンク単位のインプレース `float32 → uint8` 変換とキャッシュ解放時の自動 GC により長尺プレビュー時の RAM スパイクを抑え、ダウンロードボタンを押したときだけ CPU スレッド上限（`-threads 4`）付きで元解像度の音声付き MP4（H.264 + AAC）を生成・保存します。
 
 
-#### 9. `jvX-Audio Player`（`jvX_AudioPlayer`）
+#### 10. `jvX-Audio Player`（`jvX_AudioPlayer`）
 ComfyUI ノード内でそのまま試聴・波形確認・マルチ形式保存ができるインラインオーディオプレイヤーです。
 * **インタラクティブ波形＆インライン再生：** `AUDIO` 入力を受け取るとサンプルレート・チャンネル数・再生時間と高精細波形を即時表示します。波形上のクリック／ドラッグシーク（ズーム倍率補正対応）、ホバー時刻表示、`Space` 再生／一時停止、先頭戻し（`⏮`）、ループ（`🔁`）、音量／ミュート、およびリロード後のキャッシュ自動復元（`↻`）に対応しています。
 * **対応形式（WAV / FLAC / MP3）と圧縮・ビットレート選択：** ワークフローを再実行せずに以下の出力設定を切り替えて書き出せます。
@@ -106,7 +113,7 @@ ComfyUI ノード内でそのまま試聴・波形確認・マルチ形式保存
 
 ### Pipe（`jvX / Pipe`）
 
-#### 10. `jvX-Pipe In`（`jvX_PipeIn`） / 11. `jvX-Pipe Out`（`jvX_PipeOut`）
+#### 11. `jvX-Pipe In`（`jvX_PipeIn`） / 12. `jvX-Pipe Out`（`jvX_PipeOut`）
 任意の型をまとめて 1 本の配線に束ねる動的ユニバーサルパイプです。
 * `jvX-Pipe In` に繋いだ配線からスロット名と型を自動取得し、`jvX-Pipe Out` 側へ接続すると同じ出力スロット構成が自動で復元されます。
 
@@ -114,7 +121,7 @@ ComfyUI ノード内でそのまま試聴・波形確認・マルチ形式保存
 
 ### Prompt（`jvX / Prompt`）
 
-#### 12. `jvX-Prompt List Hub`（`jvX_PromptListHub`）
+#### 13. `jvX-Prompt List Hub`（`jvX_PromptListHub`）
 複数のプロンプト入力欄と編集可能な LLM 実行結果欄を 1 ノードにまとめ、`prompts`（リスト）・`results`（保存済み結果リスト、空欄時は `prompt` へフォールバック）・`use_llm`（`BOOLEAN`）を出力できるバッチプロンプト管理ノードです。
 * **動的スロット増減＆ラベル変更：** `Count`（1〜32）の数だけ `Prompt #0`, `Prompt #1`... を増減可能（数を減らしても入力済みテキストは内部保持）。各カードのタイトルをクリックして任意の名前へリネームできます。
 * **縦積み／横並び切替（`⇅ Stack` / `⇆ Side`）＆結果欄折りたたみ：** 結果欄を下に積む `Stack` と右側に並べる `Side` をワンクリックで切替可能。`▾ LLM Results: ON / OFF` で結果欄の一括表示／非表示も切り替えられます。
@@ -123,7 +130,7 @@ ComfyUI ノード内でそのまま試聴・波形確認・マルチ形式保存
 * **タブ区切りテキスト入出力（`▸ File` / `▾ File`）：** プロンプト入力欄と LLM 実行結果欄の両方を `タイトル [TAB] Prompt #0 ... [TAB] __RESULTS__ [TAB] Result #0 ...` 形式で読み書きできる折りたたみ式ファイルバーを搭載（`.txt` / `.tsv` 両対応、結果がすべて空の場合は省略・既存プロンプトのみファイルとも後方互換、保存先：`ComfyUI/user/default/jvx_prompt_lists/`）。`+R` バッジ付きの行選択読み込み（`Count` 自動調整）・選択行の個別削除（`Row` 段の `🗑 Del`）・既存ファイルへの追記（`+ Append`）・新規保存（`Save New`）・確認ダイアログ付きファイル削除（`File` 段の `🗑 Del`）に対応しています。
 * **I/O 折りたたみ・前スロットコピー＆チャンネル連携：** 左上の `I/O` ボタンで出力スロットを折りたたみ可能。`Ch`（チャンネル名）設定、2 番目以降のスロットに 1 つ前のプロンプトを複製できる **`Copy Prev`** ボタン（`Shift + クリック` で末尾に追記、横表示時は文字数表示とともに `Prompt` 欄右上へ整列）、および `Copy Result` / `Clear All`（確認ダイアログ付き・ラベル保持で全入力欄＆結果欄を一括クリア）ボタンを備えています。
 
-#### 13. `jvX-Prompt List Receiver`（`jvX_PromptListReceiver`）
+#### 14. `jvX-Prompt List Receiver`（`jvX_PromptListReceiver`）
 LLM 等で処理された `result_prompts`（リスト）を受け取り、対応する `jvX-Prompt List Hub` へ結果を自動反映しつつ、下流ノード向けに個別出力へ展開するレシーバーノードです。
 * **チャンネル自動取得プルダウン：** ワークフロー内（サブグラフ含む）に配置された `jvX-Prompt List Hub` のチャンネル名を自動収集してプルダウンに表示します。
 * **出力スロットの自動同期：** 選択した Hub の `Count` とカスタムラベルに合わせて `prompt_0`〜`prompt_{N-1}` 出力スロットが自動増減・リネームされ、DAG の循環参照エラーを避けながら Hub 側の `LLM Result` 欄へ実行結果を流し込みます。
@@ -132,7 +139,7 @@ LLM 等で処理された `result_prompts`（リスト）を受け取り、対�
 
 ### Output（`jvX / Output`）
 
-#### 14. `jvX-Video Saver`（`jvX_VideoSaver`）
+#### 15. `jvX-Video Saver`（`jvX_VideoSaver`）
 ComfyUI ネイティブの `Create Video` と `Save Video` を 1 ノードに統合し、GPU ハードウェアエンコードに対応した動画保存ノードです。
 * **`IMAGE` ＋ `AUDIO` を直接入力：** 中間に `Create Video` を挟まず、`images`・`audio`（任意）・`fps`・`filename_prefix` をそのまま繋いで保存できます。
 * **GPU ハードウェアエンコード高速化＆省メモリ・ストリーミング変換：** `sRGB` / 8-bit / 4:2:0 の MP4・MKV・MOV 保存時に利用可能な GPU エンコーダ（**NVENC / AMF / QSV / VideoToolbox / Media Foundation**）を自動検出して最優先で使用します。GPU 経路・CPU フォールバック経路（PyAV / ffmpeg / OpenCV）のすべてでチャンク単位のインプレース `float32 → uint8` 変換・CPU スレッド上限（`-threads 4`）・定期 GC を行い、長尺動画も RAM スパイクや負荷暴走を抑えて安定・高速に書き出せます（ワークフローメタデータ埋め込み・AAC 音声合成を維持）。
@@ -140,7 +147,7 @@ ComfyUI ネイティブの `Create Video` と `Save Video` を 1 ノードに統
 * **ノード内プレビュー＆クイック起動：** 保存した動画をノード内でそのまま再生でき、外部プレイヤー起動や保存先フォルダを開くボタンも備えています。
 
 
-#### 15. `jvX-Image Saver`（`jvX_ImageSaver`）
+#### 16. `jvX-Image Saver`（`jvX_ImageSaver`）
 ComfyUI ネイティブの `Save Image (Advanced)` をベースにした、プレビュー優先の画像・ベクター確認＆マルチフォーマット保存ノードです。
 * **まず保存せずプレビュー＆パススルー出力：** 実行時は `ComfyUI/output/` へ自動保存せず、元精度（`float32` CPU バッファ）のままオンメモリキャッシュでプレビュー表示し、保存ボタンを押したときだけ書き出します（`images` / `svg` をそのまま下流へパススルー出力）。
 * **全 8 形式のマルチフォーマット書き出し：** **PNG**（`8-bit` / `16-bit`、`auto`/`RGB`/`RGBA`/`grayscale`）、**JPG**（`Q 1–100`）、**WebP**（`Lossless` / `Q 1–100`）、**AVIF**（`Bit`・`CS`・`CRF`・`still images`/`animated`）、**EXR**（`16-bit`/`32-bit float`・色空間指定）、**ICO**（`Multi 16–256` および単一サイズ、透過センタリング正方形化対応）、**GIF**（2 枚以上のバッチ入力時に `FPS`/`Loop` 指定でアニメーション GIF 書き出し）、**SVG**（`svg` ベクター入力時にプレビュー＆パススルー保存）に対応。`PNG`/`EXR`/`AVIF` は ComfyUI ネイティブの `SaveImageAdvanced` へ優先委譲します。
@@ -152,7 +159,7 @@ ComfyUI ネイティブの `Save Image (Advanced)` をベースにした、プ�
 
 ### Video（`jvX / Video`）
 
-#### 16. `jvX-Video Studio`（`jvX_VideoStudio`）
+#### 17. `jvX-Video Studio`（`jvX_VideoStudio`）
 ComfyUI ノード内で完結する、マルチレイヤー対応のノンリニア動画・画像・テキスト・音声タイムライン編集ノードです。
 * **マルチトラック映像・画像・テキスト＆音声タイムライン：** `V1`（ベース）および動的に追加できる `V2 / V3...`（オーバーレイ：`+ V-Layer`）トラックへ動画・画像・テキストを自由に配置でき、`⋮⋮` ハンドルのドラッグでレイヤーの前後順（上＝背景、下＝前面）を直感的に並び替えられます。元動画音声（`A0 Orig`）に加え、BGM・効果音・ボイスなどのカスタム音声レイヤー（`A1 / A2...`：`+ Audio`）を波形表示付きでミキシング可能です。
 * **リアルタイム合成プレビュー＆画面上の直接操作：** **14 種類のブレンドモード**（`Normal`, `Multiply`, `Screen`, `Add`, `Overlay`, `Soft Light`, `Hard Light`, `Darken`, `Lighten`, `Color Dodge`, `Color Burn`, `Difference`, `Exclusion`, `Subtract`）と不透明度・拡大縮小・位置調整を即時反映。プレビューモニター上のオブジェクトをクリックで選択、ドラッグで位置移動、四隅ハンドルで拡大縮小できます。

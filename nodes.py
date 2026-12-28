@@ -8419,6 +8419,1149 @@ class ImageSaverNode:
         return {"ui": {"jvx_image_saver": []}, "result": (images, svg)}
 
 
+
+# =============================================================================
+# jvX-HF Downloader (Sidebar Persistent Background Hugging Face Model Downloader)
+# =============================================================================
+
+_HF_DL_JOBS: dict[str, dict] = {}
+_HF_DL_ORDER: list[str] = []
+_HF_DL_QUEUE: list[str] = []
+_HF_DL_LOCK = _threading.Lock()
+_HF_DL_WORKER_ACTIVE = False
+_HF_DL_MAX_HISTORY = 40
+
+_HF_MODEL_EXTS = (".safetensors", ".gguf", ".ckpt", ".pth", ".pt", ".bin", ".onnx", ".sft")
+_HF_PREFERRED_FOLDERS = [
+    "diffusion_models",
+    "checkpoints",
+    "loras",
+    "vae",
+    "text_encoders",
+    "clip",
+    "clip_vision",
+    "controlnet",
+    "upscale_models",
+    "embeddings",
+    "unet",
+    "style_models",
+    "ipadapter",
+    "audio_encoders",
+    "latent_upscale_models",
+    "model_patches",
+]
+
+
+def _get_hf_config_path() -> str:
+    base_dir = ""
+    try:
+        if hasattr(folder_paths, "get_user_directory"):
+            u_dir = folder_paths.get_user_directory()
+            if u_dir:
+                base_dir = os.path.join(u_dir, "default")
+    except Exception:
+        base_dir = ""
+    if not base_dir:
+        base_dir = folder_paths.get_input_directory()
+    os.makedirs(base_dir, exist_ok=True)
+    return os.path.join(base_dir, "jvx_hf_downloader_config.json")
+
+
+def _load_hf_saved_token() -> str:
+    cfg_p = _get_hf_config_path()
+    if not os.path.isfile(cfg_p):
+        return ""
+    try:
+        with open(cfg_p, "r", encoding="utf-8") as fp:
+            data = json.load(fp)
+        return str(data.get("token") or "").strip() if isinstance(data, dict) else ""
+    except Exception:
+        return ""
+
+
+def _save_hf_token(token: str) -> None:
+    cfg_p = _get_hf_config_path()
+    clean = str(token or "").strip()
+    data = {}
+    if os.path.isfile(cfg_p):
+        try:
+            with open(cfg_p, "r", encoding="utf-8") as fp:
+                loaded = json.load(fp)
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+    if clean:
+        data["token"] = clean
+    else:
+        data.pop("token", None)
+    with open(cfg_p, "w", encoding="utf-8", newline="\n") as fp:
+        json.dump(data, fp, ensure_ascii=False, indent=2)
+
+
+def _resolve_hf_token(req_token: str = "") -> str:
+    t = str(req_token or "").strip()
+    if t:
+        return t
+    saved = _load_hf_saved_token()
+    if saved:
+        return saved
+    for env_key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACE_HUB_TOKEN"):
+        val = str(os.environ.get(env_key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _get_hf_token_status() -> dict:
+    saved = _load_hf_saved_token()
+    env_tok = ""
+    for env_key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACE_HUB_TOKEN"):
+        val = str(os.environ.get(env_key) or "").strip()
+        if val:
+            env_tok = val
+            break
+    if saved:
+        return {"has_token": True, "source": "saved", "masked": saved[:4] + "…" + saved[-4:] if len(saved) >= 10 else "****"}
+    if env_tok:
+        return {"has_token": True, "source": "env", "masked": env_tok[:4] + "…" + env_tok[-4:] if len(env_tok) >= 10 else "****"}
+    return {"has_token": False, "source": "none", "masked": ""}
+
+
+def _find_hf_cli_executable() -> tuple[str | None, str]:
+    """Locate `hf` CLI (preferred) or `huggingface-cli` in PATH or current Python env."""
+    import shutil
+    import sys
+
+    py_dir = os.path.dirname(os.path.abspath(sys.executable))
+    search_dirs = [
+        py_dir,
+        os.path.join(py_dir, "Scripts"),
+        os.path.join(py_dir, "bin"),
+        os.path.join(os.path.dirname(py_dir), "Scripts"),
+        os.path.join(os.path.dirname(py_dir), "bin"),
+    ]
+
+    for exe_base, label in (("hf", "hf CLI"), ("huggingface-cli", "huggingface-cli")):
+        found = shutil.which(exe_base)
+        if found and os.path.isfile(found):
+            return found, label
+        exts = (".exe", ".cmd", ".bat", "") if os.name == "nt" else ("",)
+        for d in search_dirs:
+            if not d or not os.path.isdir(d):
+                continue
+            for ext in exts:
+                cand = os.path.join(d, exe_base + ext)
+                if os.path.isfile(cand):
+                    return cand, label
+    return None, ""
+
+
+def _detect_hf_backend_info() -> dict:
+    import importlib.util
+
+    cli_exe, cli_label = _find_hf_cli_executable()
+    has_hub = importlib.util.find_spec("huggingface_hub") is not None
+    has_xet = importlib.util.find_spec("hf_xet") is not None
+    has_transfer = importlib.util.find_spec("hf_transfer") is not None
+    if cli_exe:
+        active = cli_label
+    elif has_hub:
+        active = "huggingface_hub"
+    else:
+        active = "HTTP stream"
+    return {
+        "active": active,
+        "cli_path": cli_exe or "",
+        "has_cli": bool(cli_exe),
+        "has_hub": has_hub,
+        "has_xet": has_xet,
+        "has_transfer": has_transfer,
+    }
+
+
+def _parse_hf_input(raw_url: str, default_revision: str = "main") -> dict:
+    """Parse Hugging Face URL or owner/repo into {repo_id, repo_type, revision, selected_file, subdir}."""
+    from urllib.parse import unquote, urlparse
+
+    text = str(raw_url or "").strip()
+    if not text:
+        raise ValueError("Please enter a Hugging Face repository URL or owner/repo.")
+
+    rev = str(default_revision or "main").strip() or "main"
+    repo_type = "model"
+    selected_file = ""
+    subdir = ""
+
+    if text.startswith("http://") or text.startswith("https://"):
+        parsed = urlparse(text)
+        host = (parsed.netloc or "").lower()
+        if "huggingface.co" not in host and "hf.co" not in host:
+            raise ValueError("URL must be a huggingface.co or hf.co repository URL.")
+        parts = [unquote(p) for p in parsed.path.strip("/").split("/") if p]
+    else:
+        clean = text.strip("/")
+        if clean.startswith("huggingface.co/") or clean.startswith("hf.co/"):
+            clean = clean.split("/", 1)[1]
+        parts = [unquote(p) for p in clean.split("/") if p]
+
+    if parts and parts[0].lower() in ("datasets", "spaces"):
+        repo_type = "dataset" if parts[0].lower() == "datasets" else "space"
+        parts = parts[1:]
+
+    if len(parts) < 2:
+        raise ValueError("Invalid Hugging Face repository format. Expected 'owner/repo' or full URL.")
+
+    repo_id = f"{parts[0]}/{parts[1]}"
+    rest = parts[2:]
+
+    if len(rest) >= 2 and rest[0] in ("blob", "resolve", "raw"):
+        rev = rest[1]
+        if len(rest) >= 3:
+            selected_file = "/".join(rest[2:])
+    elif len(rest) >= 2 and rest[0] == "tree":
+        rev = rest[1]
+        if len(rest) >= 3:
+            subdir = "/".join(rest[2:])
+
+    return {
+        "repo_id": repo_id,
+        "repo_type": repo_type,
+        "revision": rev,
+        "selected_file": selected_file,
+        "subdir": subdir,
+    }
+
+
+def _list_comfy_model_folders() -> list[dict]:
+    """List available ComfyUI model categories and their directories (including extra_model_paths)."""
+    fnp = getattr(folder_paths, "folder_names_and_paths", None)
+    folders: list[dict] = []
+
+    if isinstance(fnp, dict):
+        for cat, entry in fnp.items():
+            if not isinstance(cat, str) or not cat.strip():
+                continue
+            raw_paths = entry[0] if isinstance(entry, (list, tuple)) and len(entry) >= 1 else []
+            valid_paths: list[str] = []
+            for p in raw_paths:
+                if isinstance(p, str) and p.strip():
+                    norm = os.path.normpath(p.strip())
+                    if norm not in valid_paths:
+                        valid_paths.append(norm)
+            if not valid_paths:
+                continue
+            folders.append({"category": cat, "paths": valid_paths})
+
+    if not folders:
+        models_dir = os.path.join(os.path.dirname(folder_paths.get_output_directory()), "models")
+        for cat in _HF_PREFERRED_FOLDERS[:10]:
+            folders.append({"category": cat, "paths": [os.path.normpath(os.path.join(models_dir, cat))]})
+
+    pref_rank = {name: i for i, name in enumerate(_HF_PREFERRED_FOLDERS)}
+    folders.sort(key=lambda item: (pref_rank.get(item["category"], 999), item["category"].lower()))
+    return folders
+
+
+def _resolve_target_model_dir(category: str, base_path: str = "", subdir: str = "") -> str:
+    """Resolve and validate target directory inside registered ComfyUI model folders."""
+    folders = _list_comfy_model_folders()
+    cat_entry = None
+    for item in folders:
+        if item["category"] == category:
+            cat_entry = item
+            break
+    if cat_entry is None:
+        raise ValueError(f"Unknown model folder category: {category}")
+
+    allowed_roots = [os.path.realpath(p) for p in cat_entry["paths"]]
+    chosen_root = allowed_roots[0]
+    if base_path:
+        req_real = os.path.realpath(base_path)
+        for root_p in allowed_roots:
+            if req_real == root_p:
+                chosen_root = root_p
+                break
+
+    sub_clean = str(subdir or "").strip().replace("\\", "/")
+    sub_parts = [p.strip() for p in sub_clean.split("/") if p.strip() and p.strip() not in (".", "..")]
+    safe_parts = []
+    for p in sub_parts:
+        s = "".join(ch for ch in p if ch not in '<>:"|?*' and ord(ch) >= 32).strip(" .")
+        if s:
+            safe_parts.append(s)
+
+    target = os.path.realpath(os.path.join(chosen_root, *safe_parts)) if safe_parts else chosen_root
+    if os.path.commonpath([chosen_root, target]) != chosen_root:
+        raise ValueError("Invalid target subfolder path.")
+    return target
+
+
+def _guess_model_folder_for_file(repo_id: str, file_path: str, tags: list[str] | None = None, avail_cats: set[str] | None = None) -> str:
+    """Heuristically suggest the best ComfyUI model folder for a Hugging Face file."""
+    low_f = str(file_path or "").lower()
+    low_r = str(repo_id or "").lower()
+    low_all = f"{low_r} {low_f} {' '.join(str(t).lower() for t in (tags or []))}"
+
+    def _pick(*cands: str) -> str:
+        if not avail_cats:
+            return cands[0]
+        for c in cands:
+            if c in avail_cats:
+                return c
+        return next(iter(avail_cats))
+
+    if "lora" in low_f or "lycoris" in low_f or "lora" in low_r:
+        return _pick("loras", "checkpoints")
+    if "/vae" in low_f or "vae_" in low_f or "_vae" in low_f or "ae.safetensors" in low_f or "vae" in low_r.split("/")[-1]:
+        return _pick("vae", "checkpoints")
+    if "controlnet" in low_all or ("union" in low_f and "control" in low_all):
+        return _pick("controlnet", "checkpoints")
+    if "clip_vision" in low_all or "sigclip" in low_f or "siglip" in low_f:
+        return _pick("clip_vision", "clip", "text_encoders")
+    if "text_encoder" in low_f or "t5xxl" in low_f or "umt5" in low_f or "clip_l" in low_f or "clip_g" in low_f or ("qwen" in low_f and ("vl" in low_f or "encoder" in low_f)):
+        return _pick("text_encoders", "clip")
+    if "upscal" in low_all or "esrgan" in low_all or "4x_" in low_f or "2x_" in low_f:
+        return _pick("upscale_models", "latent_upscale_models")
+    if "audio_encoder" in low_f or "wav2vec" in low_all:
+        return _pick("audio_encoders", "checkpoints")
+    if "ip-adapter" in low_all or "ipadapter" in low_all:
+        return _pick("ipadapter", "checkpoints")
+    if "diffusion_models" in low_f or "unet" in low_f or low_f.endswith(".gguf") or "dit" in low_f:
+        return _pick("diffusion_models", "unet", "checkpoints")
+    return _pick("diffusion_models", "checkpoints")
+
+
+def _hf_http_get_bytes(url: str, token: str = "", timeout: int = 25) -> bytes:
+    import urllib.request
+
+    headers = {"User-Agent": "ComfyUI-jvXnodes/hf-downloader"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _strip_yaml_frontmatter(md_text: str) -> tuple[dict, str]:
+    """Split optional YAML frontmatter from README markdown and extract simple metadata."""
+    text = str(md_text or "")
+    meta: dict = {}
+    body = text
+    if text.startswith("---"):
+        lines = text.splitlines()
+        end_idx = None
+        for idx in range(1, min(len(lines), 120)):
+            if lines[idx].strip() == "---":
+                end_idx = idx
+                break
+        if end_idx is not None:
+            fm_lines = lines[1:end_idx]
+            body = "\n".join(lines[end_idx + 1 :]).strip()
+            for fl in fm_lines:
+                if ":" in fl and not fl.startswith(" ") and not fl.startswith("-"):
+                    k, v = fl.split(":", 1)
+                    k = k.strip().lower()
+                    v = v.strip().strip('"').strip("'")
+                    if k in ("license", "pipeline_tag", "base_model", "library_name") and v:
+                        meta[k] = v
+    return meta, body.strip()
+
+
+def _inspect_hf_repo(raw_url: str, token: str = "", revision: str = "main") -> dict:
+    from urllib.parse import quote
+    import urllib.error
+
+    parsed = _parse_hf_input(raw_url, default_revision=revision)
+    repo_id = parsed["repo_id"]
+    repo_type = parsed["repo_type"]
+    rev = parsed["revision"]
+    eff_token = _resolve_hf_token(token)
+
+    api_prefix = "models" if repo_type == "model" else ("datasets" if repo_type == "dataset" else "spaces")
+    meta_url = f"https://huggingface.co/api/{api_prefix}/{repo_id}"
+    try:
+        meta_raw = _hf_http_get_bytes(meta_url, token=eff_token, timeout=20)
+        meta_json = json.loads(meta_raw.decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as he:
+        if he.code in (401, 403):
+            raise RuntimeError(f"Access denied (HTTP {he.code}). This repo may be gated or private — set a valid HF Token.")
+        if he.code == 404:
+            raise RuntimeError(f"Repository not found: {repo_id}")
+        raise RuntimeError(f"Hugging Face API error: HTTP {he.code}")
+
+    tree_url = f"https://huggingface.co/api/{api_prefix}/{repo_id}/tree/{quote(rev, safe='')}?recursive=true"
+    tree_items = []
+    try:
+        tree_raw = _hf_http_get_bytes(tree_url, token=eff_token, timeout=25)
+        loaded_tree = json.loads(tree_raw.decode("utf-8", errors="replace"))
+        if isinstance(loaded_tree, list):
+            tree_items = loaded_tree
+    except Exception:
+        sibs = meta_json.get("siblings") if isinstance(meta_json, dict) else []
+        if isinstance(sibs, list):
+            for s in sibs:
+                if isinstance(s, dict) and s.get("rfilename"):
+                    tree_items.append({"type": "file", "path": s["rfilename"], "size": int(s.get("size") or 0)})
+
+    readme_raw_text = ""
+    raw_prefix = "" if repo_type == "model" else f"{api_prefix}/"
+    readme_url = f"https://huggingface.co/{raw_prefix}{repo_id}/raw/{quote(rev, safe='')}/README.md"
+    try:
+        readme_bytes = _hf_http_get_bytes(readme_url, token=eff_token, timeout=15)
+        readme_raw_text = readme_bytes[:65536].decode("utf-8", errors="replace")
+    except Exception:
+        readme_raw_text = ""
+
+    fm_meta, readme_body = _strip_yaml_frontmatter(readme_raw_text)
+    if len(readme_body) > 12000:
+        readme_body = readme_body[:12000] + "\n\n... (truncated)"
+
+    tags = meta_json.get("tags") if isinstance(meta_json.get("tags"), list) else []
+    card_data = meta_json.get("cardData") if isinstance(meta_json.get("cardData"), dict) else {}
+    license_val = str(card_data.get("license") or fm_meta.get("license") or "").strip()
+    if not license_val:
+        for tg in tags:
+            if isinstance(tg, str) and tg.startswith("license:"):
+                license_val = tg.split(":", 1)[1]
+                break
+
+    folders = _list_comfy_model_folders()
+    avail_cats = {f["category"] for f in folders}
+
+    files_out: list[dict] = []
+    subdir_filter = parsed["subdir"].strip("/")
+    for item in tree_items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") not in (None, "file"):
+            continue
+        fpath = str(item.get("path") or "").strip()
+        if not fpath:
+            continue
+        if subdir_filter and not (fpath == subdir_filter or fpath.startswith(subdir_filter + "/")):
+            continue
+        lfs_info = item.get("lfs") if isinstance(item.get("lfs"), dict) else {}
+        fsize = int(lfs_info.get("size") or item.get("size") or 0)
+        ext = os.path.splitext(fpath)[1].lower()
+        is_model = ext in _HF_MODEL_EXTS
+        suggested = _guess_model_folder_for_file(repo_id, fpath, tags=tags, avail_cats=avail_cats)
+        files_out.append({
+            "path": fpath,
+            "name": os.path.basename(fpath),
+            "size": fsize,
+            "ext": ext,
+            "is_model": is_model,
+            "suggested_folder": suggested,
+        })
+
+    files_out.sort(key=lambda x: (0 if x["is_model"] else 1, x["path"].lower()))
+
+    repo_url = f"https://huggingface.co/{raw_prefix}{repo_id}"
+    return {
+        "ok": True,
+        "repo_id": repo_id,
+        "repo_type": repo_type,
+        "revision": rev,
+        "repo_url": repo_url,
+        "selected_file": parsed["selected_file"],
+        "gated": bool(meta_json.get("gated", False)),
+        "private": bool(meta_json.get("private", False)),
+        "downloads": int(meta_json.get("downloads") or 0),
+        "likes": int(meta_json.get("likes") or 0),
+        "last_modified": str(meta_json.get("lastModified") or ""),
+        "pipeline_tag": str(meta_json.get("pipeline_tag") or fm_meta.get("pipeline_tag") or ""),
+        "license": license_val,
+        "tags": [str(t) for t in tags[:24]],
+        "readme": readme_body,
+        "files": files_out,
+    }
+
+
+def _scan_staging_downloaded_bytes(staging_dir: str, rel_file_path: str) -> int:
+    """Measure currently downloaded bytes from target file or Hugging Face .incomplete cache file."""
+    best = 0
+    direct = os.path.join(staging_dir, *rel_file_path.split("/"))
+    if os.path.isfile(direct):
+        try:
+            best = max(best, os.path.getsize(direct))
+        except OSError:
+            pass
+    cache_dl = os.path.join(staging_dir, ".cache", "huggingface", "download")
+    if os.path.isdir(cache_dl):
+        for r_dir, _, fnames in os.walk(cache_dl):
+            for fn in fnames:
+                if fn.endswith(".incomplete"):
+                    try:
+                        best = max(best, os.path.getsize(os.path.join(r_dir, fn)))
+                    except OSError:
+                        pass
+    return best
+
+
+def _cleanup_empty_dirs(root_dir: str, stop_at: str) -> None:
+    cur = os.path.realpath(root_dir)
+    stop = os.path.realpath(stop_at)
+    while cur != stop and os.path.commonpath([stop, cur]) == stop:
+        try:
+            if not os.listdir(cur):
+                os.rmdir(cur)
+                cur = os.path.dirname(cur)
+            else:
+                break
+        except OSError:
+            break
+
+
+def _update_hf_job(job_id: str, **fields) -> None:
+    with _HF_DL_LOCK:
+        job = _HF_DL_JOBS.get(job_id)
+        if job is not None:
+            job.update(fields)
+
+
+def _prune_hf_jobs() -> None:
+    with _HF_DL_LOCK:
+        while len(_HF_DL_ORDER) > _HF_DL_MAX_HISTORY:
+            removed = False
+            for jid in list(_HF_DL_ORDER):
+                jb = _HF_DL_JOBS.get(jid)
+                if jb and jb.get("status") not in ("queued", "running"):
+                    _HF_DL_ORDER.remove(jid)
+                    _HF_DL_JOBS.pop(jid, None)
+                    removed = True
+                    break
+            if not removed:
+                break
+
+
+def _download_via_http_stream(
+    job_id: str,
+    repo_id: str,
+    repo_type: str,
+    file_path: str,
+    revision: str,
+    dest_path: str,
+    token: str,
+    expected_size: int,
+    cancel_ev: _threading.Event,
+) -> str:
+    """Range-resumable HTTP fallback when neither hf CLI nor huggingface_hub is installed."""
+    from urllib.parse import quote
+    import time as _time
+    import urllib.request
+
+    raw_prefix = "" if repo_type == "model" else ("datasets/" if repo_type == "dataset" else "spaces/")
+    url = f"https://huggingface.co/{raw_prefix}{repo_id}/resolve/{quote(revision, safe='')}/{quote(file_path, safe='/')}"
+    part_path = dest_path + ".part"
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+
+    existing = os.path.getsize(part_path) if os.path.isfile(part_path) else 0
+    headers = {"User-Agent": "ComfyUI-jvXnodes/hf-downloader"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if existing > 0:
+        headers["Range"] = f"bytes={existing}-"
+
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        status = getattr(resp, "status", 200)
+        if status == 206:
+            mode = "ab"
+            done = existing
+            clen = int(resp.headers.get("Content-Length") or 0)
+            total = (existing + clen) if clen > 0 else expected_size
+        else:
+            mode = "wb"
+            done = 0
+            clen = int(resp.headers.get("Content-Length") or 0)
+            total = clen if clen > 0 else expected_size
+
+        t_last = _time.perf_counter()
+        bytes_last = done
+        speed_ema = 0.0
+
+        with open(part_path, mode) as fp:
+            while True:
+                if cancel_ev.is_set():
+                    return "cancelled"
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                fp.write(chunk)
+                done += len(chunk)
+                now = _time.perf_counter()
+                dt = now - t_last
+                if dt >= 0.35:
+                    inst_speed = (done - bytes_last) / max(1e-3, dt)
+                    speed_ema = inst_speed if speed_ema <= 0 else (speed_ema * 0.65 + inst_speed * 0.35)
+                    rem = max(0, total - done) if total > 0 else 0
+                    eta = (rem / speed_ema) if (speed_ema > 1.0 and rem > 0) else 0.0
+                    prog = min(0.999, float(done) / float(total)) if total > 0 else 0.0
+                    _update_hf_job(
+                        job_id,
+                        downloaded_bytes=int(done),
+                        total_bytes=int(total),
+                        progress=round(prog, 4),
+                        speed_bps=round(speed_ema, 1),
+                        eta_sec=round(eta, 1),
+                    )
+                    t_last = now
+                    bytes_last = done
+
+    if cancel_ev.is_set():
+        return "cancelled"
+    os.replace(part_path, dest_path)
+    return "done"
+
+
+def _execute_single_hf_job(job_id: str) -> None:
+    import importlib.util
+    import shutil
+    import subprocess
+    import time as _time
+
+    with _HF_DL_LOCK:
+        job = _HF_DL_JOBS.get(job_id)
+        if not job:
+            return
+        cancel_ev = job["cancel_event"]
+        if cancel_ev.is_set():
+            job["status"] = "cancelled"
+            return
+        repo_id = job["repo_id"]
+        repo_type = job["repo_type"]
+        file_path = job["file_path"]
+        revision = job["revision"]
+        target_dir = job["target_dir"]
+        keep_subdir = bool(job["keep_subdir"])
+        expected_size = int(job["total_bytes"] or 0)
+        req_token = job.get("_token", "")
+
+    t0 = _time.perf_counter()
+    eff_token = _resolve_hf_token(req_token)
+    os.makedirs(target_dir, exist_ok=True)
+
+    if keep_subdir:
+        rel_parts = [p for p in file_path.replace("\\", "/").split("/") if p and p not in (".", "..")]
+        dest_path = os.path.join(target_dir, *rel_parts)
+    else:
+        dest_path = os.path.join(target_dir, os.path.basename(file_path))
+
+    safe_slug = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in f"{repo_id}_{os.path.basename(file_path)}")[:80]
+    staging_root = os.path.join(target_dir, ".jvx_hf_staging")
+    staging_dir = os.path.join(staging_root, safe_slug)
+    os.makedirs(staging_dir, exist_ok=True)
+
+    cli_exe, cli_label = _find_hf_cli_executable()
+    has_hub = importlib.util.find_spec("huggingface_hub") is not None
+    has_transfer = importlib.util.find_spec("hf_transfer") is not None
+
+    _update_hf_job(
+        job_id,
+        status="running",
+        backend=cli_label if cli_exe else ("huggingface_hub" if has_hub else "HTTP stream"),
+        dest_path=dest_path,
+        elapsed=0.0,
+    )
+
+    try:
+        if cli_exe:
+            cmd = [
+                cli_exe,
+                "download",
+                repo_id,
+                file_path,
+                "--local-dir", staging_dir,
+                "--revision", revision,
+            ]
+            if repo_type in ("dataset", "space"):
+                cmd.extend(["--repo-type", repo_type])
+            if eff_token:
+                cmd.extend(["--token", eff_token])
+
+            env = os.environ.copy()
+            if eff_token:
+                env["HF_TOKEN"] = eff_token
+            if has_transfer:
+                env["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+            env["HF_HUB_DISABLE_TELEMETRY"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            with _HF_DL_LOCK:
+                if job_id in _HF_DL_JOBS:
+                    _HF_DL_JOBS[job_id]["proc"] = proc
+
+            err_lines: list[str] = []
+
+            def _drain(pipe, collect: bool):
+                try:
+                    for raw_l in iter(pipe.readline, b""):
+                        if collect:
+                            txt = raw_l.decode("utf-8", errors="replace").strip()
+                            if txt:
+                                err_lines.append(txt)
+                                if len(err_lines) > 30:
+                                    err_lines.pop(0)
+                except Exception:
+                    pass
+
+            t_out = _threading.Thread(target=_drain, args=(proc.stdout, False), daemon=True)
+            t_err = _threading.Thread(target=_drain, args=(proc.stderr, True), daemon=True)
+            t_out.start()
+            t_err.start()
+
+            t_last = _time.perf_counter()
+            bytes_last = _scan_staging_downloaded_bytes(staging_dir, file_path)
+            speed_ema = 0.0
+
+            while proc.poll() is None:
+                if cancel_ev.is_set():
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=3)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    _update_hf_job(job_id, status="cancelled", speed_bps=0.0, eta_sec=0.0, elapsed=round(_time.perf_counter() - t0, 1))
+                    return
+                _time.sleep(0.4)
+                now = _time.perf_counter()
+                cur_bytes = _scan_staging_downloaded_bytes(staging_dir, file_path)
+                dt = max(1e-3, now - t_last)
+                if cur_bytes >= bytes_last:
+                    inst_sp = (cur_bytes - bytes_last) / dt
+                    speed_ema = inst_sp if speed_ema <= 0 else (speed_ema * 0.65 + inst_sp * 0.35)
+                t_last = now
+                bytes_last = cur_bytes
+                rem = max(0, expected_size - cur_bytes) if expected_size > 0 else 0
+                eta = (rem / speed_ema) if (speed_ema > 1.0 and rem > 0) else 0.0
+                prog = min(0.999, float(cur_bytes) / float(expected_size)) if expected_size > 0 else 0.0
+                _update_hf_job(
+                    job_id,
+                    downloaded_bytes=int(cur_bytes),
+                    progress=round(prog, 4),
+                    speed_bps=round(speed_ema, 1),
+                    eta_sec=round(eta, 1),
+                    elapsed=round(now - t0, 1),
+                )
+
+            t_out.join(timeout=3)
+            t_err.join(timeout=3)
+
+            if cancel_ev.is_set():
+                _update_hf_job(job_id, status="cancelled", speed_bps=0.0, eta_sec=0.0, elapsed=round(_time.perf_counter() - t0, 1))
+                return
+
+            if proc.returncode != 0:
+                err_msg = " | ".join(err_lines[-3:]) if err_lines else f"{cli_label} exited with code {proc.returncode}"
+                raise RuntimeError(err_msg)
+
+            staged_file = os.path.join(staging_dir, *file_path.split("/"))
+            if not os.path.isfile(staged_file):
+                raise RuntimeError("Download completed but output file was not found in staging directory.")
+
+            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+            shutil.move(staged_file, dest_path)
+            try:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                _cleanup_empty_dirs(staging_root, target_dir)
+            except Exception:
+                pass
+
+        elif has_hub:
+            import huggingface_hub
+
+            done_flag = _threading.Event()
+
+            def _monitor():
+                t_l = _time.perf_counter()
+                b_l = _scan_staging_downloaded_bytes(staging_dir, file_path)
+                sp = 0.0
+                while not done_flag.is_set() and not cancel_ev.is_set():
+                    _time.sleep(0.45)
+                    now = _time.perf_counter()
+                    cb = _scan_staging_downloaded_bytes(staging_dir, file_path)
+                    dt = max(1e-3, now - t_l)
+                    if cb >= b_l:
+                        inst = (cb - b_l) / dt
+                        sp = inst if sp <= 0 else (sp * 0.65 + inst * 0.35)
+                    t_l = now
+                    b_l = cb
+                    rem = max(0, expected_size - cb) if expected_size > 0 else 0
+                    eta = (rem / sp) if (sp > 1.0 and rem > 0) else 0.0
+                    prog = min(0.999, float(cb) / float(expected_size)) if expected_size > 0 else 0.0
+                    _update_hf_job(
+                        job_id,
+                        downloaded_bytes=int(cb),
+                        progress=round(prog, 4),
+                        speed_bps=round(sp, 1),
+                        eta_sec=round(eta, 1),
+                        elapsed=round(now - t0, 1),
+                    )
+
+            m_th = _threading.Thread(target=_monitor, daemon=True)
+            m_th.start()
+            try:
+                dl_path = huggingface_hub.hf_hub_download(
+                    repo_id=repo_id,
+                    filename=file_path,
+                    revision=revision,
+                    repo_type=repo_type if repo_type != "model" else None,
+                    local_dir=staging_dir,
+                    token=eff_token or None,
+                )
+            finally:
+                done_flag.set()
+                m_th.join(timeout=2)
+
+            if cancel_ev.is_set():
+                _update_hf_job(job_id, status="cancelled", speed_bps=0.0, eta_sec=0.0, elapsed=round(_time.perf_counter() - t0, 1))
+                return
+
+            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+            shutil.move(dl_path, dest_path)
+            try:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                _cleanup_empty_dirs(staging_root, target_dir)
+            except Exception:
+                pass
+
+        else:
+            res = _download_via_http_stream(
+                job_id, repo_id, repo_type, file_path, revision, dest_path, eff_token, expected_size, cancel_ev
+            )
+            if res == "cancelled":
+                _update_hf_job(job_id, status="cancelled", speed_bps=0.0, eta_sec=0.0, elapsed=round(_time.perf_counter() - t0, 1))
+                return
+
+        final_size = os.path.getsize(dest_path) if os.path.isfile(dest_path) else expected_size
+        elapsed_final = round(_time.perf_counter() - t0, 1)
+        print(f"[jvX-HF Downloader] Downloaded {repo_id}/{file_path} -> {dest_path} ({final_size} bytes in {elapsed_final}s)")
+        _update_hf_job(
+            job_id,
+            status="done",
+            downloaded_bytes=int(final_size),
+            total_bytes=int(final_size if final_size > 0 else expected_size),
+            progress=1.0,
+            speed_bps=0.0,
+            eta_sec=0.0,
+            elapsed=elapsed_final,
+            dest_path=dest_path,
+        )
+    except Exception as exc:
+        if cancel_ev.is_set():
+            _update_hf_job(job_id, status="cancelled", speed_bps=0.0, eta_sec=0.0, elapsed=round(_time.perf_counter() - t0, 1))
+        else:
+            print(f"[jvX-HF Downloader] Error downloading {repo_id}/{file_path}: {exc}")
+            _update_hf_job(
+                job_id,
+                status="error",
+                error=str(exc),
+                speed_bps=0.0,
+                eta_sec=0.0,
+                elapsed=round(_time.perf_counter() - t0, 1),
+            )
+    finally:
+        with _HF_DL_LOCK:
+            if job_id in _HF_DL_JOBS:
+                _HF_DL_JOBS[job_id]["proc"] = None
+                _HF_DL_JOBS[job_id].pop("_token", None)
+
+
+def _hf_download_worker_loop() -> None:
+    global _HF_DL_WORKER_ACTIVE
+    while True:
+        with _HF_DL_LOCK:
+            if not _HF_DL_QUEUE:
+                _HF_DL_WORKER_ACTIVE = False
+                return
+            next_id = _HF_DL_QUEUE.pop(0)
+        _execute_single_hf_job(next_id)
+
+
+def _enqueue_hf_download_job(
+    repo_id: str,
+    repo_type: str,
+    file_path: str,
+    revision: str,
+    category: str,
+    target_dir: str,
+    keep_subdir: bool,
+    total_bytes: int,
+    token: str = "",
+) -> dict:
+    global _HF_DL_WORKER_ACTIVE
+    import uuid
+
+    job_id = uuid.uuid4().hex[:12]
+    job_rec = {
+        "job_id": job_id,
+        "repo_id": repo_id,
+        "repo_type": repo_type,
+        "file_path": file_path,
+        "filename": os.path.basename(file_path),
+        "revision": revision,
+        "category": category,
+        "target_dir": target_dir,
+        "dest_path": os.path.join(target_dir, *(file_path.split("/") if keep_subdir else [os.path.basename(file_path)])),
+        "keep_subdir": bool(keep_subdir),
+        "status": "queued",
+        "backend": "",
+        "downloaded_bytes": 0,
+        "total_bytes": int(total_bytes or 0),
+        "progress": 0.0,
+        "speed_bps": 0.0,
+        "eta_sec": 0.0,
+        "elapsed": 0.0,
+        "error": "",
+        "cancel_event": _threading.Event(),
+        "proc": None,
+        "_token": str(token or ""),
+    }
+    with _HF_DL_LOCK:
+        _HF_DL_JOBS[job_id] = job_rec
+        _HF_DL_ORDER.append(job_id)
+        _HF_DL_QUEUE.append(job_id)
+        start_worker = not _HF_DL_WORKER_ACTIVE
+        if start_worker:
+            _HF_DL_WORKER_ACTIVE = True
+    _prune_hf_jobs()
+    if start_worker:
+        th = _threading.Thread(target=_hf_download_worker_loop, daemon=True)
+        th.start()
+    return {k: v for k, v in job_rec.items() if k not in ("cancel_event", "proc", "_token")}
+
+
+def _snapshot_hf_jobs() -> list[dict]:
+    with _HF_DL_LOCK:
+        out = []
+        for jid in reversed(_HF_DL_ORDER):
+            j = _HF_DL_JOBS.get(jid)
+            if not j:
+                continue
+            out.append({
+                "job_id": j["job_id"],
+                "repo_id": j["repo_id"],
+                "repo_type": j["repo_type"],
+                "file_path": j["file_path"],
+                "filename": j["filename"],
+                "revision": j["revision"],
+                "category": j["category"],
+                "target_dir": j["target_dir"],
+                "dest_path": j["dest_path"],
+                "status": j["status"],
+                "backend": j["backend"],
+                "downloaded_bytes": j["downloaded_bytes"],
+                "total_bytes": j["total_bytes"],
+                "progress": j["progress"],
+                "speed_bps": j["speed_bps"],
+                "eta_sec": j["eta_sec"],
+                "elapsed": j["elapsed"],
+                "error": j["error"],
+            })
+        return out
+
+
+def _register_hf_downloader_routes():
+    if not HAS_AIOHTTP or web is None or not HAS_SERVER or PromptServer is None:
+        return
+    server_inst = getattr(PromptServer, "instance", None)
+    if server_inst is None or not hasattr(server_inst, "routes"):
+        return
+    routes = server_inst.routes
+    if getattr(routes, "__jvx_hf_downloader_routes_registered", False):
+        return
+
+    @routes.get("/jvx_hf_downloader/folders")
+    async def jvx_hf_downloader_folders(request):
+        return web.json_response({
+            "ok": True,
+            "folders": _list_comfy_model_folders(),
+            "backend": _detect_hf_backend_info(),
+            "token": _get_hf_token_status(),
+        }, headers={"Cache-Control": "no-store"})
+
+    @routes.post("/jvx_hf_downloader/token")
+    async def jvx_hf_downloader_token(request):
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        _save_hf_token(str(payload.get("token") or ""))
+        return web.json_response({"ok": True, "token": _get_hf_token_status()})
+
+    @routes.post("/jvx_hf_downloader/inspect")
+    async def jvx_hf_downloader_inspect(request):
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        raw_url = str(payload.get("url") or "").strip()
+        revision = str(payload.get("revision") or "main").strip() or "main"
+        token = str(payload.get("token") or "").strip()
+        try:
+            res = await asyncio.to_thread(_inspect_hf_repo, raw_url, token, revision)
+            return web.json_response(res, headers={"Cache-Control": "no-store"})
+        except Exception as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=400)
+
+    @routes.post("/jvx_hf_downloader/download")
+    async def jvx_hf_downloader_download(request):
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        repo_id = str(payload.get("repo_id") or "").strip()
+        repo_type = str(payload.get("repo_type") or "model").strip().lower()
+        revision = str(payload.get("revision") or "main").strip() or "main"
+        category = str(payload.get("category") or "diffusion_models").strip()
+        base_path = str(payload.get("base_path") or "").strip()
+        subdir = str(payload.get("subdir") or "").strip()
+        keep_subdir = bool(payload.get("keep_subdir", False))
+        token = str(payload.get("token") or "").strip()
+        raw_files = payload.get("files") if isinstance(payload.get("files"), list) else []
+
+        if not repo_id or not raw_files:
+            return web.json_response({"ok": False, "error": "Repository ID and at least one file are required."}, status=400)
+        try:
+            target_dir = _resolve_target_model_dir(category, base_path=base_path, subdir=subdir)
+        except Exception as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=400)
+
+        created = []
+        for item in raw_files:
+            if isinstance(item, str):
+                fp, fsz = item.strip(), 0
+            elif isinstance(item, dict):
+                fp = str(item.get("path") or "").strip()
+                fsz = int(item.get("size") or 0)
+            else:
+                continue
+            if not fp:
+                continue
+            created.append(_enqueue_hf_download_job(
+                repo_id=repo_id,
+                repo_type=repo_type,
+                file_path=fp,
+                revision=revision,
+                category=category,
+                target_dir=target_dir,
+                keep_subdir=keep_subdir,
+                total_bytes=fsz,
+                token=token,
+            ))
+
+        return web.json_response({"ok": True, "jobs": created, "all_jobs": _snapshot_hf_jobs()})
+
+    @routes.get("/jvx_hf_downloader/status")
+    async def jvx_hf_downloader_status(request):
+        return web.json_response({
+            "ok": True,
+            "jobs": _snapshot_hf_jobs(),
+            "backend": _detect_hf_backend_info(),
+            "token": _get_hf_token_status(),
+        }, headers={"Cache-Control": "no-store"})
+
+    @routes.post("/jvx_hf_downloader/cancel")
+    async def jvx_hf_downloader_cancel(request):
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        jid = str(payload.get("job_id") or "").strip()
+        proc_to_kill = None
+        with _HF_DL_LOCK:
+            job = _HF_DL_JOBS.get(jid)
+            if not job:
+                return web.json_response({"ok": False, "error": "Job not found"}, status=404)
+            job["cancel_event"].set()
+            if job["status"] == "queued":
+                job["status"] = "cancelled"
+                try:
+                    _HF_DL_QUEUE.remove(jid)
+                except ValueError:
+                    pass
+            proc_to_kill = job.get("proc")
+        if proc_to_kill is not None and proc_to_kill.poll() is None:
+            try:
+                proc_to_kill.terminate()
+            except Exception:
+                pass
+        return web.json_response({"ok": True, "jobs": _snapshot_hf_jobs()})
+
+    @routes.post("/jvx_hf_downloader/clear")
+    async def jvx_hf_downloader_clear(request):
+        with _HF_DL_LOCK:
+            keep_order = []
+            for jid in _HF_DL_ORDER:
+                j = _HF_DL_JOBS.get(jid)
+                if j and j.get("status") in ("queued", "running"):
+                    keep_order.append(jid)
+                else:
+                    _HF_DL_JOBS.pop(jid, None)
+            _HF_DL_ORDER[:] = keep_order
+        return web.json_response({"ok": True, "jobs": _snapshot_hf_jobs()})
+
+    @routes.post("/jvx_hf_downloader/open_folder")
+    async def jvx_hf_downloader_open_folder(request):
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        req_path = str(payload.get("path") or "").strip()
+        if not req_path:
+            return web.json_response({"ok": False, "error": "Missing path"}, status=400)
+        real_req = os.path.realpath(req_path)
+        allowed = False
+        for item in _list_comfy_model_folders():
+            for root_p in item["paths"]:
+                r_root = os.path.realpath(root_p)
+                try:
+                    if os.path.commonpath([r_root, real_req]) == r_root:
+                        allowed = True
+                        break
+                except ValueError:
+                    pass
+            if allowed:
+                break
+        if not allowed:
+            return web.json_response({"ok": False, "error": "Path outside model directories"}, status=403)
+        ok, msg = _open_path_in_os(real_req, "folder")
+        return web.json_response({"ok": True} if ok else {"ok": False, "error": msg}, status=200 if ok else 404)
+
+    routes.__jvx_hf_downloader_routes_registered = True
+
+
+_register_hf_downloader_routes()
+
+
+
+class HFDownloaderNode:
+    CATEGORY = "jvX / Loaders"
+    DESCRIPTION = "Summons the single floating / top-bar-dockable jvX HF Downloader panel (auto-removes the trigger node so nothing stays on the canvas or blocks the queue)."
+    FUNCTION = "noop"
+    RETURN_TYPES = ()
+    OUTPUT_NODE = False
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {},
+        }
+
+    def noop(self):
+        return ()
+
+
 NODE_CLASS_MAPPINGS = {
     "jvX_MultiImageLoader": MultiImageLoaderNode,
     "jvX_VideoLoader": VideoLoaderNode,
@@ -8436,6 +9579,7 @@ NODE_CLASS_MAPPINGS = {
     "jvX_VideoStudio": VideoStudioNode,
     "jvX_AudioPlayer": AudioPlayerNode,
     "jvX_ImageSaver": ImageSaverNode,
+    "jvX_HFDownloader": HFDownloaderNode,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -8455,4 +9599,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "jvX_VideoStudio": "jvX-Video Studio",
     "jvX_AudioPlayer": "jvX-Audio Player",
     "jvX_ImageSaver": "jvX-Image Saver",
+    "jvX_HFDownloader": "jvX-HF Downloader",
 }
