@@ -1530,6 +1530,92 @@ def _build_extension_segment(
     return wf.contiguous()
 
 
+_AUDIO_FADE_CURVES = ("smooth", "linear", "exp")
+
+
+def _resolve_effective_fade_samples(
+    total_samples: int,
+    sample_rate: int,
+    fade_in_sec: float,
+    fade_out_sec: float,
+) -> tuple[int, int]:
+    total = max(0, int(total_samples))
+    sr = max(1, int(sample_rate))
+    if total <= 1:
+        return 0, 0
+    try:
+        fi = float(fade_in_sec or 0.0)
+    except (TypeError, ValueError):
+        fi = 0.0
+    try:
+        fo = float(fade_out_sec or 0.0)
+    except (TypeError, ValueError):
+        fo = 0.0
+    if not math.isfinite(fi) or fi < 0.0:
+        fi = 0.0
+    if not math.isfinite(fo) or fo < 0.0:
+        fo = 0.0
+    fi = min(fi, 3600.0)
+    fo = min(fo, 3600.0)
+    dur = total / float(sr)
+    fi = min(fi, dur)
+    fo = min(fo, dur)
+    if (fi + fo) > dur and (fi + fo) > 0.0:
+        scale = dur / (fi + fo)
+        fi *= scale
+        fo = max(0.0, dur - fi)
+    in_n = int(round(fi * sr))
+    out_n = int(round(fo * sr))
+    if in_n + out_n > total:
+        out_n = max(0, total - in_n)
+    return max(0, min(total, in_n)), max(0, min(total, out_n))
+
+
+def _build_audio_fade_envelope(num_samples: int, curve: str, fade_in: bool, dtype, device) -> torch.Tensor:
+    n = int(num_samples)
+    if n <= 0:
+        return torch.ones((0,), dtype=dtype, device=device)
+    if n == 1:
+        return torch.zeros((1,), dtype=dtype, device=device)
+    if fade_in:
+        t = torch.linspace(0.0, 1.0, n, dtype=dtype, device=device)
+    else:
+        t = torch.linspace(1.0, 0.0, n, dtype=dtype, device=device)
+    mode = str(curve or "smooth").strip().lower()
+    if mode == "linear":
+        return t
+    if mode == "exp":
+        return t * t
+    return 0.5 * (1.0 - torch.cos(t * math.pi))
+
+
+def _apply_audio_fade(
+    waveform_bcs: torch.Tensor,
+    sample_rate: int,
+    fade_in_sec: float = 0.0,
+    fade_out_sec: float = 0.0,
+    curve: str = "smooth",
+) -> torch.Tensor:
+    """Apply fade-in / fade-out envelope to [B, C, S] audio tensor using only fade-length 1D buffers."""
+    if not isinstance(waveform_bcs, torch.Tensor) or waveform_bcs.ndim < 1:
+        return waveform_bcs
+    total_samples = int(waveform_bcs.shape[-1])
+    in_n, out_n = _resolve_effective_fade_samples(total_samples, sample_rate, fade_in_sec, fade_out_sec)
+    if in_n <= 0 and out_n <= 0:
+        return waveform_bcs
+    out = waveform_bcs.clone()
+    mode = str(curve or "smooth").strip().lower()
+    if mode not in _AUDIO_FADE_CURVES:
+        mode = "smooth"
+    if in_n > 0:
+        env_in = _build_audio_fade_envelope(in_n, mode, True, out.dtype, out.device)
+        out[..., :in_n] *= env_in
+    if out_n > 0:
+        env_out = _build_audio_fade_envelope(out_n, mode, False, out.dtype, out.device)
+        out[..., total_samples - out_n :] *= env_out
+    return out.contiguous()
+
+
 EXTENSION_MODES = ["none", "before", "after", "both"]
 
 
@@ -1603,6 +1689,22 @@ class AudioLoaderNode:
         before_path = str(state.get("beforeAudioPath") or "")
         after_path = str(state.get("afterAudioPath") or "")
 
+        try:
+            fade_in_sec = max(0.0, min(3600.0, float(state.get("fadeInSec", 0.0) or 0.0)))
+        except (TypeError, ValueError):
+            fade_in_sec = 0.0
+        try:
+            fade_out_sec = max(0.0, min(3600.0, float(state.get("fadeOutSec", 0.0) or 0.0)))
+        except (TypeError, ValueError):
+            fade_out_sec = 0.0
+        if not math.isfinite(fade_in_sec):
+            fade_in_sec = 0.0
+        if not math.isfinite(fade_out_sec):
+            fade_out_sec = 0.0
+        fade_curve = str(state.get("fadeCurve") or "smooth").strip().lower()
+        if fade_curve not in _AUDIO_FADE_CURVES:
+            fade_curve = "smooth"
+
         if not src_path:
             sr = 44100
             pre_seg = _build_extension_segment(pre_sec, sr, 1, torch.device("cpu"), before_path)
@@ -1615,6 +1717,7 @@ class AudioLoaderNode:
                 }
                 return (empty_audio, 0.0)
             merged_empty = torch.cat(segs, dim=-1).contiguous()
+            merged_empty = _apply_audio_fade(merged_empty, sr, fade_in_sec, fade_out_sec, fade_curve)
             return ({"waveform": merged_empty, "sample_rate": sr}, round(merged_empty.shape[-1] / float(sr), 4))
 
         waveform, sample_rate = _load_audio_waveform(src_path)
@@ -1690,6 +1793,7 @@ class AudioLoaderNode:
             parts.append(post_seg)
 
         final_wf = torch.cat(parts, dim=-1).contiguous() if len(parts) > 1 else trimmed_wf
+        final_wf = _apply_audio_fade(final_wf, sr, fade_in_sec, fade_out_sec, fade_curve)
         out_samples = int(final_wf.shape[-1])
         out_duration = round(out_samples / float(sr), 4)
 

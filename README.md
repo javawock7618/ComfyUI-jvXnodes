@@ -49,6 +49,7 @@ A video loader with inline playback preview, visual crop box, trimming, and inde
 An audio loader with waveform trimming, range sliding, and pre/post audio extension.
 * **Waveform Trim & Range Slide:** Drag start/end handles or drag inside the selected range to slide the window while keeping duration fixed.
 * **Pre / Post Extension (`extension_mode`):** Add silence or another audio clip before/after via `none` / `before` / `after` / `both`. Drop an audio file onto an extension zone to loop/trim and concatenate it to the specified length.
+* **Fade In / Fade Out & Curve Control (`FadeIn` / `FadeOut` / `Curve`):** Apply `Smooth` (cosine S-curve), `Linear`, or `Exp` fade-in and fade-out envelopes to the final trimmed + extended output audio—adjustable via horizontal-drag numeric inputs or draggable violet top-edge handles directly on the waveform, with real-time curve preview and Web Audio auditioning.
 * **Inline Merged Preview & Playhead Scrubbing:** Audition the final trimmed + extended audio right inside the node, and drag the yellow playhead guide mark (with live time tooltip) to scrub the playback position directly.
 * **Outputs:** `audio`, `duration`.
 
@@ -144,7 +145,7 @@ Combines ComfyUI's native `Create Video` and `Save Video` into a single node wit
 * **Direct `IMAGE` + `AUDIO` Input:** Accepts `images`, optional `audio`, `fps`, and `filename_prefix` directly—no intermediate `Create Video` node required.
 * **GPU Hardware-Accelerated Fast Path & Low-RAM Streaming:** Automatically detects and prioritizes GPU hardware encoders (**NVENC / AMF / QSV / VideoToolbox / Media Foundation**) with memory-bounded chunked in-place `float32 → uint8` streaming, capped CPU threads (`-threads 4`), and periodic GC across both GPU and CPU fallback paths (PyAV / ffmpeg / OpenCV) for stable, low-RAM exports on long videos while preserving workflow metadata and AAC audio.
 * **Full Native Encoding Options & Fallback:** Dynamically exposes ComfyUI's native `format` (container) and `codec` options alongside `bit_depth` (`auto` / `8` / `10`), `color_space` (`sRGB` / `HDR` / `HDR PQ`), and `chroma_subsampling` (`auto` / `444` / `422` / `420`), automatically falling back to native `save_to` (for HDR / 10-bit / 4:4:4 / ProRes / VP9 / WebM / CPU) and PyAV / ffmpeg / OpenCV.
-* **Inline Preview & Quick Open:** Plays saved videos directly inside the node with one-click buttons to open in the OS external player or reveal the file in its folder.
+* **Inline Preview, Collapsible I/O (`▾ I/O` / `▸ I/O`) & Quick Open:** Plays saved videos directly inside the node with a collapsible I/O slot toggle (Nodes 1.0 & Nodes 2.0 compatible) and one-click buttons to open in the OS external player or reveal the file in its folder.
 
 
 #### 16. `jvX-Image Saver` (`jvX_ImageSaver`)

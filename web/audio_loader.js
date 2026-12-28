@@ -14,7 +14,7 @@ const BOUNDS = {
     maxW: 2400,
     maxH: 1400,
     defaultW: 540,
-    defaultH: 340,
+    defaultH: 360,
 };
 
 const COMPACT_AUDIO_WIDGETS = [
@@ -27,6 +27,94 @@ const COMPACT_AUDIO_WIDGETS = [
     "after_sec",
     "audio_state",
 ];
+
+const FADE_CURVES = ["smooth", "linear", "exp"];
+
+function ensureAudioLoaderLayoutStyles() {
+    if (typeof document === "undefined") return;
+    if (document.getElementById("jvx-audio-loader-layout-styles")) return;
+    const style = document.createElement("style");
+    style.id = "jvx-audio-loader-layout-styles";
+    style.textContent = `
+        /* ComfyUI Frontend 1.61+ (Nodes 2.0): full-flex DOM layout for jvX-Audio Loader */
+        .lg-node-widgets:has(.jvx-audio-loader-root) {
+            flex: 1 1 0% !important;
+            min-height: 0px !important;
+            gap: 0px !important;
+            row-gap: 0px !important;
+            padding: 0px !important;
+            display: flex !important;
+            flex-direction: column !important;
+        }
+        .lg-node-widget:has(.jvx-audio-loader-root) {
+            flex: 1 1 0% !important;
+            height: auto !important;
+            min-height: 0px !important;
+            align-self: stretch !important;
+            justify-content: flex-start !important;
+            margin-top: 0px !important;
+            padding-top: 0px !important;
+            overflow: hidden !important;
+        }
+        .lg-node-widget:has(.jvx-audio-loader-root) > * {
+            align-self: stretch !important;
+            width: 100% !important;
+            height: 100% !important;
+            min-height: 0px !important;
+        }
+        .lg-node-widgets:has(.jvx-audio-loader-root) > *:not(:has(.jvx-audio-loader-root)) {
+            display: none !important;
+        }
+    `;
+    document.head.appendChild(style);
+}
+
+function cleanseNullMetaProps(node) {
+    if (!node || !node.properties || typeof node.properties !== "object") return;
+    for (const k of ["aux_id", "cnr_id", "ver"]) {
+        if (node.properties[k] === null) {
+            delete node.properties[k];
+        }
+    }
+}
+
+function evalFadeGain(u, curve = "smooth") {
+    const t = clampNum(u, 0.0, 1.0, 0.0);
+    const mode = String(curve || "smooth").toLowerCase();
+    if (mode === "linear") return t;
+    if (mode === "exp") return t * t;
+    return 0.5 * (1.0 - Math.cos(t * Math.PI));
+}
+
+function getEffectiveFades(totalDur, rawIn, rawOut) {
+    const dur = Math.max(0, Number(totalDur) || 0);
+    if (dur <= 0) return { effIn: 0, effOut: 0 };
+    let fi = Math.max(0, Number(rawIn) || 0);
+    let fo = Math.max(0, Number(rawOut) || 0);
+    if (!Number.isFinite(fi)) fi = 0;
+    if (!Number.isFinite(fo)) fo = 0;
+    fi = Math.min(fi, dur);
+    fo = Math.min(fo, dur);
+    if (fi + fo > dur && fi + fo > 0) {
+        const scale = dur / (fi + fo);
+        fi *= scale;
+        fo = Math.max(0, dur - fi);
+    }
+    return { effIn: fi, effOut: fo };
+}
+
+function evalFadeEnvelopeAtTime(tSec, totalDur, effIn, effOut, curve = "smooth") {
+    if (totalDur <= 0) return 1.0;
+    const t = clampNum(tSec, 0, totalDur, 0);
+    let g = 1.0;
+    if (effIn > 1e-6 && t < effIn) {
+        g = Math.min(g, evalFadeGain(t / effIn, curve));
+    }
+    if (effOut > 1e-6 && t > totalDur - effOut) {
+        g = Math.min(g, evalFadeGain((totalDur - t) / effOut, curve));
+    }
+    return clampNum(g, 0.0, 1.0, 1.0);
+}
 
 function hideCompactAudioWidget(node, name) {
     const w = hideWidget(node, name);
@@ -94,6 +182,9 @@ function defaultState() {
         afterAudioPath: "",
         afterAudioName: "",
         afterAudioDur: 0,
+        fadeInSec: 0.0,
+        fadeOutSec: 0.0,
+        fadeCurve: "smooth",
         volume: 1.0,
         muted: false,
     };
@@ -128,6 +219,11 @@ function normalizeState(raw) {
         afterAudioPath: typeof src.afterAudioPath === "string" ? src.afterAudioPath : "",
         afterAudioName: typeof src.afterAudioName === "string" ? src.afterAudioName : "",
         afterAudioDur: Math.max(0, Number(src.afterAudioDur) || 0),
+        fadeInSec: clampNum(src.fadeInSec, 0.0, 3600.0, 0.0),
+        fadeOutSec: clampNum(src.fadeOutSec, 0.0, 3600.0, 0.0),
+        fadeCurve: FADE_CURVES.includes(String(src.fadeCurve || "").trim().toLowerCase())
+            ? String(src.fadeCurve).trim().toLowerCase()
+            : "smooth",
         volume: clampNum(src.volume, 0.0, 1.0, 1.0),
         muted: Boolean(src.muted),
     };
@@ -135,6 +231,7 @@ function normalizeState(raw) {
 
 function persistState(node, state) {
     node.properties = node.properties || {};
+    cleanseNullMetaProps(node);
     node.properties[PROP_KEY] = {
         ...state,
         size: [...state.size],
@@ -157,6 +254,9 @@ function persistState(node, state) {
             afterAudioPath: state.afterAudioPath,
             afterAudioName: state.afterAudioName,
             afterAudioDur: state.afterAudioDur,
+            fadeInSec: state.fadeInSec,
+            fadeOutSec: state.fadeOutSec,
+            fadeCurve: state.fadeCurve,
             volume: state.volume,
             muted: state.muted,
         });
@@ -192,6 +292,7 @@ async function sendLargeAudioChunked(file, onProgress) {
 
 function installFlexibleDomWidgetSizing(domWidget, minHeight, minWidth = 240) {
     if (!domWidget) return;
+    domWidget.computeSize = () => [minWidth, minHeight];
     domWidget.computeLayoutSize = function () {
         if (this.options?.hideOnZoom && app.canvas?.ds?.scale < 0.5) {
             return { minHeight: 0, maxHeight: 0, minWidth: 0 };
@@ -207,7 +308,7 @@ function installFlexibleDomWidgetSizing(domWidget, minHeight, minWidth = 240) {
     const origDraw = domWidget.draw;
     if (typeof origDraw === "function") {
         domWidget.draw = function (ctx, targetNode, widgetWidth, y, widgetHeight) {
-            if (typeof LiteGraph !== "undefined" && LiteGraph.vueNodesMode) return origDraw.apply(this, arguments);
+            if ((typeof window !== "undefined" && window.LiteGraph?.vueNodesMode) || (typeof LiteGraph !== "undefined" && LiteGraph.vueNodesMode)) return origDraw.apply(this, arguments);
             const nodeH = isSizePair(targetNode?.size) ? Number(targetNode.size[1]) || 0 : 0;
             if (nodeH > 0 && Number.isFinite(y)) {
                 const availH = Math.max(minHeight, Math.round(nodeH - y - 10));
@@ -220,6 +321,8 @@ function installFlexibleDomWidgetSizing(domWidget, minHeight, minWidth = 240) {
 }
 
 function attachAudioLoaderUI(node) {
+    ensureAudioLoaderLayoutStyles();
+    cleanseNullMetaProps(node);
     // Hide legacy native audio widget if present on older saved nodes
     hideWidget(node, "audio");
 
@@ -247,16 +350,17 @@ function attachAudioLoaderUI(node) {
     let state = normalizeState(node.properties?.[PROP_KEY]);
 
     const root = document.createElement("div");
+    root.className = "jvx-audio-loader-root";
     root.dataset.jvxDomRoot = "1";
     root.style.cssText = `
         box-sizing: border-box;
         width: 100%;
         height: 100%;
-        min-height: ${MIN_DOM_H}px;
+        min-height: 0;
         display: flex;
         flex-direction: column;
-        gap: 6px;
-        padding: 8px;
+        gap: 5px;
+        padding: 6px 8px;
         background: #141820;
         border: 1px solid #2b3446;
         border-radius: 6px;
@@ -359,7 +463,7 @@ function attachAudioLoaderUI(node) {
         position: relative;
         width: 100%;
         flex: 1 1 0%;
-        min-height: 104px;
+        min-height: 60px;
         background: #090c11;
         border: 1px solid #2b3446;
         border-radius: 5px;
@@ -411,12 +515,12 @@ function attachAudioLoaderUI(node) {
     beforeBadge.style.cssText = `
         position: absolute;
         top: 4px;
-        left: 4px;
+        left: 16px;
         z-index: 7;
         display: none;
         align-items: center;
         gap: 4px;
-        max-width: 42%;
+        max-width: calc(42% - 16px);
         padding: 1px 5px;
         background: rgba(10, 16, 24, 0.88);
         border: 1px solid rgba(16, 185, 129, 0.55);
@@ -438,12 +542,12 @@ function attachAudioLoaderUI(node) {
     afterBadge.style.cssText = `
         position: absolute;
         top: 4px;
-        right: 4px;
+        right: 16px;
         z-index: 7;
         display: none;
         align-items: center;
         gap: 4px;
-        max-width: 42%;
+        max-width: calc(42% - 16px);
         padding: 1px 5px;
         background: rgba(10, 16, 24, 0.88);
         border: 1px solid rgba(245, 158, 11, 0.55);
@@ -609,6 +713,62 @@ function attachAudioLoaderUI(node) {
 
     playheadGuide.append(playheadLine, playheadHead, playheadTip);
 
+    // Fade In / Fade Out Draggable Handles (top edge of output range)
+    const createFadeHandle = (isIn) => {
+        const wrap = document.createElement("div");
+        wrap.title = isIn
+            ? "Drag right to adjust Fade In"
+            : "Drag left to adjust Fade Out";
+        wrap.style.cssText = `
+            position: absolute;
+            top: 0;
+            width: 14px;
+            height: 16px;
+            cursor: ew-resize;
+            z-index: 8;
+            touch-action: none;
+            display: none;
+        `;
+        const tab = document.createElement("div");
+        tab.style.cssText = "position:absolute;top:0;left:50%;transform:translateX(-50%);width:10px;height:10px;background:#a78bfa;border:1px solid #090c11;clip-path:polygon(0% 0%,100% 0%,100% 58%,50% 100%,0% 58%);box-shadow:0 1px 3px rgba(0,0,0,0.65);pointer-events:none;transition:transform 0.08s ease,background 0.08s ease;";
+        const tip = document.createElement("div");
+        tip.style.cssText = `
+            position: absolute;
+            top: 13px;
+            left: 50%;
+            transform: translateX(-50%);
+            padding: 1px 4px;
+            background: rgba(15, 12, 28, 0.94);
+            border: 1px solid #a78bfa;
+            border-radius: 3px;
+            color: #ddd6fe;
+            font-size: 9px;
+            font-weight: 700;
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+            pointer-events: none;
+            display: none;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.65);
+        `;
+        wrap.append(tab, tip);
+        wrap.addEventListener("pointerenter", () => {
+            tab.style.transform = "translateX(-50%) scale(1.18)";
+            tab.style.background = "#c4b5fd";
+        });
+        wrap.addEventListener("pointerleave", () => {
+            if (tip.style.display === "none") {
+                tab.style.transform = "translateX(-50%)";
+                tab.style.background = "#a78bfa";
+            }
+        });
+        return { wrap, tab, tip };
+    };
+
+    const fadeInHandle = createFadeHandle(true);
+    const fadeOutHandle = createFadeHandle(false);
+    const fadeInGuide = fadeInHandle.wrap;
+    const fadeOutGuide = fadeOutHandle.wrap;
+
     waveStage.append(
         waveCanvas,
         extBeforeZone,
@@ -622,6 +782,8 @@ function attachAudioLoaderUI(node) {
         extAfterGuide,
         beforeBadge,
         afterBadge,
+        fadeInGuide,
+        fadeOutGuide,
         playheadGuide
     );
 
@@ -724,8 +886,8 @@ function attachAudioLoaderUI(node) {
         flex-shrink: 0;
         display: flex;
         flex-direction: column;
-        gap: 4px;
-        padding: 5px 6px;
+        gap: 3px;
+        padding: 4px 6px;
         background: #171d28;
         border: 1px solid #2b3446;
         border-radius: 5px;
@@ -747,7 +909,7 @@ function attachAudioLoaderUI(node) {
         background: #0f141d;
         border: 1px solid #2c374c;
         border-radius: 4px;
-        padding: 2px 5px;
+        padding: 1px 5px;
         box-sizing: border-box;
     `;
 
@@ -784,6 +946,7 @@ function attachAudioLoaderUI(node) {
         inputEl.style.cssText = aControlStyle;
         inputEl.addEventListener("pointerdown", (e) => e.stopPropagation());
         inputEl.addEventListener("mousedown", (e) => e.stopPropagation());
+        inputEl.addEventListener("keydown", (e) => e.stopPropagation());
         wrap.append(lbl, inputEl);
         return wrap;
     };
@@ -841,7 +1004,29 @@ function attachAudioLoaderUI(node) {
     aRow2.style.cssText = aRowStyle;
     aRow2.append(fieldAExt, fieldAPre, fieldAPost);
 
-    aSettingsPanel.append(aRow1, aRow2);
+    const inpAFadeIn = makeANum(0, 3600, 0.05, fmtTwoDec(state.fadeInSec, 0.0));
+    const inpAFadeOut = makeANum(0, 3600, 0.05, fmtTwoDec(state.fadeOutSec, 0.0));
+    const selAFadeCurve = document.createElement("select");
+    selAFadeCurve.style.cursor = "pointer";
+    for (const [val, lbl] of [["smooth", "Smooth"], ["linear", "Linear"], ["exp", "Exp"]]) {
+        const o = document.createElement("option");
+        o.value = val;
+        o.textContent = lbl;
+        o.style.background = "#141820";
+        o.style.color = "#e6ecf5";
+        selAFadeCurve.appendChild(o);
+    }
+    selAFadeCurve.value = state.fadeCurve || "smooth";
+
+    const fieldAFadeIn = makeAField("FadeIn", inpAFadeIn, "92px", "Fade-in duration (s) at start of final output audio");
+    const fieldAFadeOut = makeAField("FadeOut", inpAFadeOut, "92px", "Fade-out duration (s) at end of final output audio");
+    const fieldAFadeCurve = makeAField("Curve", selAFadeCurve, "92px", "Fade envelope shape (Smooth S-curve / Linear / Exponential)");
+
+    const aRow3 = document.createElement("div");
+    aRow3.style.cssText = aRowStyle;
+    aRow3.append(fieldAFadeIn, fieldAFadeOut, fieldAFadeCurve);
+
+    aSettingsPanel.append(aRow1, aRow2, aRow3);
 
     function syncCompactAudioControls() {
         const mode = String(extModeWidget?.value ?? "none").toLowerCase();
@@ -854,9 +1039,18 @@ function attachAudioLoaderUI(node) {
         if (document.activeElement !== inpAEnd) inpAEnd.value = fmtTwoDec(endWidget?.value, 0);
         if (document.activeElement !== inpAPre) inpAPre.value = fmtTwoDec(beforeSecWidget?.value ?? state.beforeExtSec ?? 2.0, 2.0);
         if (document.activeElement !== inpAPost) inpAPost.value = fmtTwoDec(afterSecWidget?.value ?? state.afterExtSec ?? 2.0, 2.0);
+        if (document.activeElement !== inpAFadeIn) inpAFadeIn.value = fmtTwoDec(state.fadeInSec, 0.0);
+        if (document.activeElement !== inpAFadeOut) inpAFadeOut.value = fmtTwoDec(state.fadeOutSec, 0.0);
+        selAFadeCurve.value = state.fadeCurve || "smooth";
 
         fieldAPre.style.opacity = hasBefore ? "1" : "0.52";
         fieldAPost.style.opacity = hasAfter ? "1" : "0.52";
+
+        const fiOn = (Number(state.fadeInSec) || 0) > 0;
+        const foOn = (Number(state.fadeOutSec) || 0) > 0;
+        fieldAFadeIn.style.borderColor = fiOn ? "#a78bfa" : "#2c374c";
+        fieldAFadeOut.style.borderColor = foOn ? "#a78bfa" : "#2c374c";
+        fieldAFadeCurve.style.opacity = (fiOn || foOn) ? "1" : "0.55";
     }
 
     const commitAWidget = (widget, val) => {
@@ -916,6 +1110,62 @@ function attachAudioLoaderUI(node) {
     bindAudioDrag(inpAPre, 0, 3600, 0.05, applyAPreFromInput);
     bindAudioDrag(inpAPost, 0, 3600, 0.05, applyAPostFromInput);
 
+    const applyFadeInValue = (rawVal, restartAudio = true) => {
+        const n = parseFloat(rawVal);
+        if (!Number.isFinite(n)) return;
+        state.fadeInSec = Math.round(clampNum(n, 0.0, 3600.0, 0.0) * 100) / 100;
+        updateGuidesAndLabels();
+        drawWaveform();
+        persistState(node, state);
+        if (restartAudio && isPlayingComposite) startCompositePlayback(currentElapsed);
+        node.setDirtyCanvas?.(true, true);
+    };
+    const applyFadeOutValue = (rawVal, restartAudio = true) => {
+        const n = parseFloat(rawVal);
+        if (!Number.isFinite(n)) return;
+        state.fadeOutSec = Math.round(clampNum(n, 0.0, 3600.0, 0.0) * 100) / 100;
+        updateGuidesAndLabels();
+        drawWaveform();
+        persistState(node, state);
+        if (restartAudio && isPlayingComposite) startCompositePlayback(currentElapsed);
+        node.setDirtyCanvas?.(true, true);
+    };
+
+    inpAFadeIn.addEventListener("change", () => applyFadeInValue(inpAFadeIn.value, true));
+    inpAFadeOut.addEventListener("change", () => applyFadeOutValue(inpAFadeOut.value, true));
+    selAFadeCurve.addEventListener("change", () => {
+        const v = String(selAFadeCurve.value || "smooth").toLowerCase();
+        state.fadeCurve = FADE_CURVES.includes(v) ? v : "smooth";
+        updateGuidesAndLabels();
+        drawWaveform();
+        persistState(node, state);
+        if (isPlayingComposite) startCompositePlayback(currentElapsed);
+        node.setDirtyCanvas?.(true, true);
+    });
+
+    attachHorizontalDragNumber(inpAFadeIn, {
+        min: 0,
+        max: 3600,
+        step: 0.05,
+        pxPerStep: 6,
+        onDragChange: (val) => {
+            inpAFadeIn.value = fmtTwoDec(val, 0);
+            applyFadeInValue(val, false);
+        },
+        onDragEnd: () => applyFadeInValue(inpAFadeIn.value, true),
+    });
+    attachHorizontalDragNumber(inpAFadeOut, {
+        min: 0,
+        max: 3600,
+        step: 0.05,
+        pxPerStep: 6,
+        onDragChange: (val) => {
+            inpAFadeOut.value = fmtTwoDec(val, 0);
+            applyFadeOutValue(val, false);
+        },
+        onDragEnd: () => applyFadeOutValue(inpAFadeOut.value, true),
+    });
+
     root.append(fileRow, aSettingsPanel, waveStage, infoPanel);
 
     let knownFiles = [];
@@ -928,6 +1178,7 @@ function attachAudioLoaderUI(node) {
 
     let playCtx = null;
     let playGain = null;
+    let activeFadeGain = null;
     let activeSources = [];
     let isPlayingComposite = false;
     let playStartedAtCtxTime = 0;
@@ -956,6 +1207,10 @@ function attachAudioLoaderUI(node) {
             try { s.disconnect(); } catch {}
         }
         activeSources = [];
+        if (activeFadeGain) {
+            try { activeFadeGain.disconnect(); } catch {}
+            activeFadeGain = null;
+        }
         try { audioEl.pause(); } catch {}
         if (resetButton) {
             playBtn.textContent = "▶";
@@ -1135,17 +1390,31 @@ function attachAudioLoaderUI(node) {
         persistState(node, state);
     }
 
-    function drawSidePeaks(ctx, sidePeaks, sideAudioDur, targetSec, startX, widthPx, ch, midY, colorHex) {
+    function drawSidePeaks(ctx, sidePeaks, sideAudioDur, targetSec, startX, widthPx, ch, midY, colorHex, envOpts = null) {
         const barCount = Math.max(8, Math.min(160, Math.floor(widthPx / 2.2)));
         const barW = widthPx / barCount;
         const clipDur = Math.max(0.01, sideAudioDur || targetSec || 1.0);
+        const hasFade = envOpts && (envOpts.effIn > 1e-6 || envOpts.effOut > 1e-6);
         for (let i = 0; i < barCount; i++) {
             const tSec = ((i + 0.5) / barCount) * Math.max(0.01, targetSec);
             const wrappedFrac = (tSec % clipDur) / clipDur;
             const pIdx = Math.min(sidePeaks.length - 1, Math.floor(wrappedFrac * sidePeaks.length));
-            const amp = Math.max(0.025, sidePeaks[pIdx] || 0) * (ch * 0.40);
-            ctx.fillStyle = colorHex;
-            ctx.fillRect(startX + i * barW, midY - amp, Math.max(1, barW - 0.5), amp * 2);
+            const rawAmp = Math.max(0.025, sidePeaks[pIdx] || 0) * (ch * 0.40);
+            const x = startX + i * barW;
+            const w = Math.max(1, barW - 0.5);
+            if (hasFade) {
+                const g = evalFadeEnvelopeAtTime(envOpts.baseSec + tSec, envOpts.totalDur, envOpts.effIn, envOpts.effOut, envOpts.curve);
+                if (g < 0.999) {
+                    ctx.fillStyle = "rgba(100, 116, 139, 0.25)";
+                    ctx.fillRect(x, midY - rawAmp, w, rawAmp * 2);
+                }
+                const fAmp = Math.max(0.015, rawAmp * g);
+                ctx.fillStyle = colorHex;
+                ctx.fillRect(x, midY - fAmp, w, fAmp * 2);
+            } else {
+                ctx.fillStyle = colorHex;
+                ctx.fillRect(x, midY - rawAmp, w, rawAmp * 2);
+            }
         }
     }
 
@@ -1167,11 +1436,29 @@ function attachAudioLoaderUI(node) {
         const mainStartX = m.mainStartFrac * cw;
         const mainEndX = m.mainEndFrac * cw;
         const mainW = Math.max(1, mainEndX - mainStartX);
+        const mainTrimDur = Math.max(0, m.realMainDur * (state.trimEnd - state.trimStart));
+        const totalOutDur = (m.realMainDur > 0 || m.preSec > 0 || m.postSec > 0)
+            ? (m.preSec + mainTrimDur + m.postSec)
+            : 0;
+        const { effIn, effOut } = getEffectiveFades(totalOutDur, state.fadeInSec, state.fadeOutSec);
+        const hasFade = effIn > 1e-6 || effOut > 1e-6;
+        const fadeCurve = state.fadeCurve || "smooth";
 
         // 1. Front Extension Region [0 .. mainStartX]
         if (m.hasBefore) {
             if (beforePeaks.length && m.preSec > 0) {
-                drawSidePeaks(ctx, beforePeaks, state.beforeAudioDur, m.preSec, 0, Math.max(1, mainStartX), ch, midY, "#34d399");
+                drawSidePeaks(
+                    ctx,
+                    beforePeaks,
+                    state.beforeAudioDur,
+                    m.preSec,
+                    0,
+                    Math.max(1, mainStartX),
+                    ch,
+                    midY,
+                    "#34d399",
+                    { baseSec: 0, totalDur: totalOutDur, effIn, effOut, curve: fadeCurve }
+                );
             } else {
                 ctx.save();
                 ctx.strokeStyle = "rgba(16, 185, 129, 0.42)";
@@ -1188,7 +1475,18 @@ function attachAudioLoaderUI(node) {
         if (m.hasAfter) {
             const afterW = Math.max(1, cw - mainEndX);
             if (afterPeaks.length && m.postSec > 0) {
-                drawSidePeaks(ctx, afterPeaks, state.afterAudioDur, m.postSec, mainEndX, afterW, ch, midY, "#fbbf24");
+                drawSidePeaks(
+                    ctx,
+                    afterPeaks,
+                    state.afterAudioDur,
+                    m.postSec,
+                    mainEndX,
+                    afterW,
+                    ch,
+                    midY,
+                    "#fbbf24",
+                    { baseSec: m.preSec + mainTrimDur, totalDur: totalOutDur, effIn, effOut, curve: fadeCurve }
+                );
             } else {
                 ctx.save();
                 ctx.strokeStyle = "rgba(245, 158, 11, 0.42)";
@@ -1214,18 +1512,118 @@ function attachAudioLoaderUI(node) {
             ctx.font = "10px system-ui, sans-serif";
             ctx.textAlign = "center";
             ctx.fillText("Drop audio here", mainStartX + mainW * 0.5, midY + 3);
-            ctx.restore();
-            return;
+        } else {
+            const barW = mainW / peaks.length;
+            const trimSpanNorm = Math.max(1e-6, state.trimEnd - state.trimStart);
+            for (let i = 0; i < peaks.length; i++) {
+                const localNorm = (i + 0.5) / peaks.length;
+                const inTrim = localNorm >= state.trimStart && localNorm <= state.trimEnd;
+                const rawAmp = Math.max(0.03, peaks[i]) * (ch * 0.44);
+                const x = mainStartX + i * barW;
+                const w = Math.max(1, barW - 0.4);
+                if (inTrim && hasFade && totalOutDur > 0) {
+                    const outT = m.preSec + ((localNorm - state.trimStart) / trimSpanNorm) * mainTrimDur;
+                    const g = evalFadeEnvelopeAtTime(outT, totalOutDur, effIn, effOut, fadeCurve);
+                    if (g < 0.999) {
+                        ctx.fillStyle = "rgba(100, 116, 139, 0.25)";
+                        ctx.fillRect(x, midY - rawAmp, w, rawAmp * 2);
+                    }
+                    const fAmp = Math.max(0.015, rawAmp * g);
+                    ctx.fillStyle = "#38bdf8";
+                    ctx.fillRect(x, midY - fAmp, w, fAmp * 2);
+                } else {
+                    ctx.fillStyle = inTrim ? "#38bdf8" : "#334155";
+                    ctx.fillRect(x, midY - rawAmp, w, rawAmp * 2);
+                }
+            }
         }
 
-        const barW = mainW / peaks.length;
-        for (let i = 0; i < peaks.length; i++) {
-            const localNorm = i / peaks.length;
-            const inTrim = localNorm >= state.trimStart && localNorm <= state.trimEnd;
-            const amp = Math.max(0.03, peaks[i]) * (ch * 0.44);
-            const x = mainStartX + i * barW;
-            ctx.fillStyle = inTrim ? "#38bdf8" : "#334155";
-            ctx.fillRect(x, midY - amp, Math.max(1, barW - 0.4), amp * 2);
+        // 4. Fade In / Fade Out Envelope Curve Overlay
+        if (totalOutDur > 0 && hasFade) {
+            const steps = 40;
+            if (effIn > 1e-6) {
+                const xStart = elapsedToStageFrac(0, m, mainTrimDur) * cw;
+                const xEnd = elapsedToStageFrac(effIn, m, mainTrimDur) * cw;
+                ctx.save();
+                ctx.beginPath();
+                ctx.moveTo(xStart, 0);
+                ctx.lineTo(xStart, ch);
+                for (let k = 1; k <= steps; k++) {
+                    const u = k / steps;
+                    const t = u * effIn;
+                    const px = elapsedToStageFrac(t, m, mainTrimDur) * cw;
+                    const py = (1.0 - evalFadeGain(u, fadeCurve)) * ch;
+                    ctx.lineTo(px, py);
+                }
+                ctx.lineTo(xEnd, 0);
+                ctx.closePath();
+                ctx.fillStyle = "rgba(17, 12, 34, 0.50)";
+                ctx.fill();
+
+                ctx.beginPath();
+                ctx.moveTo(xStart, ch);
+                for (let k = 1; k <= steps; k++) {
+                    const u = k / steps;
+                    const t = u * effIn;
+                    const px = elapsedToStageFrac(t, m, mainTrimDur) * cw;
+                    const py = (1.0 - evalFadeGain(u, fadeCurve)) * ch;
+                    ctx.lineTo(px, py);
+                }
+                ctx.strokeStyle = "#a78bfa";
+                ctx.lineWidth = 1.75;
+                ctx.stroke();
+
+                ctx.setLineDash([2, 3]);
+                ctx.strokeStyle = "rgba(167, 139, 250, 0.45)";
+                ctx.lineWidth = 1;
+                ctx.beginPath();
+                ctx.moveTo(xEnd, 0);
+                ctx.lineTo(xEnd, ch);
+                ctx.stroke();
+                ctx.restore();
+            }
+
+            if (effOut > 1e-6) {
+                const tOutStart = Math.max(0, totalOutDur - effOut);
+                const xStart = elapsedToStageFrac(tOutStart, m, mainTrimDur) * cw;
+                const xEnd = elapsedToStageFrac(totalOutDur, m, mainTrimDur) * cw;
+                ctx.save();
+                ctx.beginPath();
+                ctx.moveTo(xStart, 0);
+                for (let k = 1; k <= steps; k++) {
+                    const u = k / steps;
+                    const t = tOutStart + u * effOut;
+                    const px = elapsedToStageFrac(t, m, mainTrimDur) * cw;
+                    const py = (1.0 - evalFadeGain(1.0 - u, fadeCurve)) * ch;
+                    ctx.lineTo(px, py);
+                }
+                ctx.lineTo(xEnd, 0);
+                ctx.closePath();
+                ctx.fillStyle = "rgba(17, 12, 34, 0.50)";
+                ctx.fill();
+
+                ctx.beginPath();
+                ctx.moveTo(xStart, 0);
+                for (let k = 1; k <= steps; k++) {
+                    const u = k / steps;
+                    const t = tOutStart + u * effOut;
+                    const px = elapsedToStageFrac(t, m, mainTrimDur) * cw;
+                    const py = (1.0 - evalFadeGain(1.0 - u, fadeCurve)) * ch;
+                    ctx.lineTo(px, py);
+                }
+                ctx.strokeStyle = "#a78bfa";
+                ctx.lineWidth = 1.75;
+                ctx.stroke();
+
+                ctx.setLineDash([2, 3]);
+                ctx.strokeStyle = "rgba(167, 139, 250, 0.45)";
+                ctx.lineWidth = 1;
+                ctx.beginPath();
+                ctx.moveTo(xStart, 0);
+                ctx.lineTo(xStart, ch);
+                ctx.stroke();
+                ctx.restore();
+            }
         }
 
         ctx.restore();
@@ -1380,12 +1778,30 @@ function attachAudioLoaderUI(node) {
                 : "0";
         }
 
+        const { effIn, effOut } = getEffectiveFades(totalOutDur, state.fadeInSec, state.fadeOutSec);
+        if (totalOutDur > 0) {
+            const fInFrac = elapsedToStageFrac(effIn, m, trimmedMainDur);
+            const fOutFrac = elapsedToStageFrac(Math.max(0, totalOutDur - effOut), m, trimmedMainDur);
+            fadeInGuide.style.display = "block";
+            fadeOutGuide.style.display = "block";
+            fadeInGuide.style.left = `clamp(0px, calc(${fInFrac * 100}% - 7px), calc(100% - 14px))`;
+            fadeOutGuide.style.left = `clamp(0px, calc(${fOutFrac * 100}% - 7px), calc(100% - 14px))`;
+            fadeInGuide.title = `Fade In: ${formatSec(effIn)} (drag right to adjust)`;
+            fadeOutGuide.title = `Fade Out: ${formatSec(effOut)} (drag left to adjust)`;
+        } else {
+            fadeInGuide.style.display = "none";
+            fadeOutGuide.style.display = "none";
+        }
+
         const extParts = [];
         if (m.hasBefore) extParts.push(`+${formatSec(m.preSec)} pre`);
         if (m.hasAfter) extParts.push(`+${formatSec(m.postSec)} post`);
         const extSummary = extParts.length ? ` (${extParts.join(", ")})` : "";
+        const fadeSummary = (effIn > 0.001 || effOut > 0.001)
+            ? ` • Fade ${formatSec(effIn)}/${formatSec(effOut)}`
+            : "";
 
-        summaryLeft.textContent = `Out: ${formatSec(totalOutDur)} / Main: ${formatSec(mainDur)}${extSummary}`;
+        summaryLeft.textContent = `Out: ${formatSec(totalOutDur)} / Main: ${formatSec(mainDur)}${extSummary}${fadeSummary}`;
         summaryRight.textContent = `Main Trim: ${formatSec(tStart)} – ${formatSec(tEnd)}`;
 
         setWidgetSilent(durationWidget, totalOutDur);
@@ -1614,6 +2030,64 @@ function attachAudioLoaderUI(node) {
 
         const elapsed = clampNum(startElapsed, 0, Math.max(0, totalDur - 0.01), 0);
         const now = playCtx.currentTime;
+        const { effIn, effOut } = getEffectiveFades(totalDur, state.fadeInSec, state.fadeOutSec);
+        const fadeCurve = state.fadeCurve || "smooth";
+
+        const fadeNode = playCtx.createGain();
+        fadeNode.connect(playGain);
+        activeFadeGain = fadeNode;
+        const fg = fadeNode.gain;
+        fg.cancelScheduledValues(now);
+
+        const buildCurveSeg = (tStart, tEnd, nPts = 64) => {
+            const arr = new Float32Array(nPts);
+            const span = Math.max(1e-6, tEnd - tStart);
+            for (let k = 0; k < nPts; k++) {
+                const t = tStart + (k / (nPts - 1)) * span;
+                arr[k] = evalFadeEnvelopeAtTime(t, totalDur, effIn, effOut, fadeCurve);
+            }
+            return arr;
+        };
+
+        try {
+            if (effIn <= 0.001 && effOut <= 0.001) {
+                fg.setValueAtTime(1.0, now);
+            } else {
+                const outStart = totalDur - effOut;
+                if (outStart <= effIn + 0.005) {
+                    const rem = totalDur - elapsed;
+                    if (rem > 0.001) {
+                        fg.setValueCurveAtTime(buildCurveSeg(elapsed, totalDur, 128), now, rem);
+                    } else {
+                        fg.setValueAtTime(evalFadeEnvelopeAtTime(elapsed, totalDur, effIn, effOut, fadeCurve), now);
+                    }
+                } else {
+                    if (effIn > 0.001 && elapsed < effIn) {
+                        const segDur = effIn - elapsed;
+                        if (segDur > 0.001) {
+                            fg.setValueCurveAtTime(buildCurveSeg(elapsed, effIn, 64), now, segDur);
+                            fg.setValueAtTime(1.0, now + segDur + 0.0005);
+                        } else {
+                            fg.setValueAtTime(1.0, now);
+                        }
+                    } else if (elapsed < outStart) {
+                        fg.setValueAtTime(1.0, now);
+                    }
+                    if (effOut > 0.001 && elapsed < totalDur) {
+                        const segStart = Math.max(elapsed, outStart);
+                        const segDur = totalDur - segStart;
+                        const delay = Math.max(0, segStart - elapsed);
+                        if (segDur > 0.001) {
+                            fg.setValueCurveAtTime(buildCurveSeg(segStart, totalDur, 64), now + delay, segDur);
+                        } else {
+                            fg.setValueAtTime(0.0, now + delay);
+                        }
+                    }
+                }
+            }
+        } catch {
+            try { fg.setValueAtTime(1.0, now); } catch {}
+        }
 
         const scheduleBufferLooping = (buffer, segStartInTimeline, segDur) => {
             if (!buffer || segDur <= 0.001) return;
@@ -1627,7 +2101,7 @@ function attachAudioLoaderUI(node) {
 
             const src = playCtx.createBufferSource();
             src.buffer = buffer;
-            src.connect(playGain);
+            src.connect(fadeNode);
             if (buffer.duration >= segDur) {
                 src.start(now + delayFromNow, playFromInSeg, remainDur);
             } else {
@@ -1650,7 +2124,7 @@ function attachAudioLoaderUI(node) {
                 if (rem > 0.001) {
                     const src = playCtx.createBufferSource();
                     src.buffer = mainBuffer;
-                    src.connect(playGain);
+                    src.connect(fadeNode);
                     src.start(now + delay, mainStartSec + inSeg, rem);
                     activeSources.push(src);
                 }
@@ -1828,6 +2302,87 @@ function attachAudioLoaderUI(node) {
     bindExtDividerDrag(extBeforeGuide, true);
     bindExtDividerDrag(extAfterGuide, false);
 
+    // Fade In / Fade Out Top-Edge Handle Dragging
+    const bindFadeHandleDrag = (handleObj, isIn) => {
+        const el = handleObj.wrap;
+        el.addEventListener("mousedown", (e) => e.stopPropagation());
+        el.addEventListener("pointerdown", (e) => {
+            if (e.button !== 0) return;
+            e.stopPropagation();
+            e.preventDefault();
+            try { el.setPointerCapture(e.pointerId); } catch {}
+            handleObj.tab.style.transform = "translateX(-50%) scale(1.22)";
+            handleObj.tab.style.background = "#ddd6fe";
+            handleObj.tip.style.display = "block";
+
+            const applyAtEvent = (ev) => {
+                const rect = waveStage.getBoundingClientRect();
+                const stageRatio = clampNum((ev.clientX - rect.left) / Math.max(1, rect.width), 0, 1, 0);
+                const m = getLayoutMetrics();
+                const mainTrimDur = Math.max(0, m.realMainDur * (state.trimEnd - state.trimStart));
+                const totalDur = m.preSec + mainTrimDur + m.postSec;
+                if (totalDur <= 0) return;
+                const tPos = stageFracToElapsed(stageRatio, m, mainTrimDur);
+
+                if (isIn) {
+                    const maxIn = Math.max(0, totalDur - (Number(state.fadeOutSec) || 0));
+                    state.fadeInSec = Math.round(clampNum(tPos, 0, maxIn, 0) * 100) / 100;
+                    handleObj.tip.textContent = `FI: ${formatSec(state.fadeInSec)}`;
+                } else {
+                    const maxOut = Math.max(0, totalDur - (Number(state.fadeInSec) || 0));
+                    state.fadeOutSec = Math.round(clampNum(totalDur - tPos, 0, maxOut, 0) * 100) / 100;
+                    handleObj.tip.textContent = `FO: ${formatSec(state.fadeOutSec)}`;
+                }
+                updateGuidesAndLabels();
+                drawWaveform();
+                persistState(node, state);
+
+                const effTip = getEffectiveFades(totalDur, state.fadeInSec, state.fadeOutSec);
+                const handleFrac = isIn
+                    ? elapsedToStageFrac(effTip.effIn, m, mainTrimDur)
+                    : elapsedToStageFrac(Math.max(0, totalDur - effTip.effOut), m, mainTrimDur);
+                const pct = handleFrac * 100;
+                if (pct < 12) {
+                    handleObj.tip.style.right = "auto";
+                    handleObj.tip.style.left = "0px";
+                    handleObj.tip.style.transform = "none";
+                } else if (pct > 88) {
+                    handleObj.tip.style.left = "auto";
+                    handleObj.tip.style.right = "0px";
+                    handleObj.tip.style.transform = "none";
+                } else {
+                    handleObj.tip.style.right = "auto";
+                    handleObj.tip.style.left = "50%";
+                    handleObj.tip.style.transform = "translateX(-50%)";
+                }
+            };
+            applyAtEvent(e);
+
+            const onMove = (ev) => {
+                ev.stopPropagation();
+                ev.preventDefault();
+                applyAtEvent(ev);
+            };
+            const onUp = (ev) => {
+                try { el.releasePointerCapture(ev.pointerId); } catch {}
+                el.removeEventListener("pointermove", onMove);
+                el.removeEventListener("pointerup", onUp);
+                el.removeEventListener("pointercancel", onUp);
+                handleObj.tip.style.display = "none";
+                handleObj.tab.style.transform = "translateX(-50%)";
+                handleObj.tab.style.background = "#a78bfa";
+                if (isPlayingComposite) {
+                    startCompositePlayback(currentElapsed);
+                }
+            };
+            el.addEventListener("pointermove", onMove);
+            el.addEventListener("pointerup", onUp);
+            el.addEventListener("pointercancel", onUp);
+        });
+    };
+    bindFadeHandleDrag(fadeInHandle, true);
+    bindFadeHandleDrag(fadeOutHandle, false);
+
     trimInnerRegion.addEventListener("mousedown", (e) => e.stopPropagation());
     trimInnerRegion.addEventListener("pointerdown", (e) => {
         if (e.button !== 0) return;
@@ -1975,6 +2530,10 @@ function attachAudioLoaderUI(node) {
             trimEndGuide.contains(e.target) ||
             extBeforeGuide.contains(e.target) ||
             extAfterGuide.contains(e.target) ||
+            e.target === fadeInGuide ||
+            e.target === fadeOutGuide ||
+            fadeInGuide.contains(e.target) ||
+            fadeOutGuide.contains(e.target) ||
             beforeBadge.contains(e.target) ||
             afterBadge.contains(e.target)
         ) {
@@ -2257,9 +2816,17 @@ function attachAudioLoaderUI(node) {
         if (prevOnRemoved) prevOnRemoved.apply(this, arguments);
     };
 
+    const prevOnSerialize = node.onSerialize;
+    node.onSerialize = function (o) {
+        cleanseNullMetaProps(this);
+        persistState(this, state);
+        if (prevOnSerialize) return prevOnSerialize.apply(this, arguments);
+    };
+
     const prevOnConfigure = node.onConfigure;
     node.onConfigure = function (data) {
         const ret = prevOnConfigure ? prevOnConfigure.apply(this, arguments) : undefined;
+        cleanseNullMetaProps(this);
         hideAllAudioWidgets();
 
         const w = node.widgets?.find((item) => item.name === "audio_state");

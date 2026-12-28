@@ -4,6 +4,7 @@ import {
     attachHorizontalDragNumber,
     clampNum,
     hideWidget,
+    installCollapsibleIoSlots,
     installPersistentNodeSizing,
     isSizePair,
 } from "./core_ui.js";
@@ -54,6 +55,45 @@ function ensureHideNativePreviewStyle() {
     document.head.appendChild(style);
 }
 
+function ensureVideoSaverLayoutStyles() {
+    if (typeof document === "undefined") return;
+    if (document.getElementById("jvx-video-saver-layout-styles")) return;
+    const style = document.createElement("style");
+    style.id = "jvx-video-saver-layout-styles";
+    style.textContent = `
+        /* ComfyUI Frontend 1.61+ (Nodes 2.0): full-flex DOM layout for jvX-Video Saver */
+        .lg-node-widgets:has(.jvx-video-saver-root) {
+            flex: 1 1 0% !important;
+            min-height: 0px !important;
+            gap: 0px !important;
+            row-gap: 0px !important;
+            padding: 0px !important;
+            display: flex !important;
+            flex-direction: column !important;
+        }
+        .lg-node-widget:has(.jvx-video-saver-root) {
+            flex: 1 1 0% !important;
+            height: auto !important;
+            min-height: 0px !important;
+            align-self: stretch !important;
+            justify-content: flex-start !important;
+            margin-top: 0px !important;
+            padding-top: 0px !important;
+            overflow: hidden !important;
+        }
+        .lg-node-widget:has(.jvx-video-saver-root) > * {
+            align-self: stretch !important;
+            width: 100% !important;
+            height: 100% !important;
+            min-height: 0px !important;
+        }
+        .lg-node-widgets:has(.jvx-video-saver-root) > *:not(:has(.jvx-video-saver-root)) {
+            display: none !important;
+        }
+    `;
+    document.head.appendChild(style);
+}
+
 function clearNodeCanvasOutput(node) {
     if (!node) return;
     try {
@@ -96,6 +136,7 @@ function buildOutputVideoUrl(info) {
 function defaultState() {
     return {
         size: [BOUNDS.defaultW, BOUNDS.defaultH],
+        slotsCollapsed: false,
         volume: 1.0,
         muted: true,
         videoInfo: null,
@@ -111,6 +152,7 @@ function normalizeState(raw) {
             Math.round(clampNum(rawSize[0], BOUNDS.minW, BOUNDS.maxW, BOUNDS.defaultW)),
             Math.round(clampNum(rawSize[1], BOUNDS.minH, BOUNDS.maxH, BOUNDS.defaultH)),
         ],
+        slotsCollapsed: Boolean(src.slotsCollapsed),
         volume: clampNum(src.volume, 0.0, 1.0, 1.0),
         muted: src.muted === undefined ? true : Boolean(src.muted),
         videoInfo: src.videoInfo && typeof src.videoInfo === "object" ? src.videoInfo : null,
@@ -137,6 +179,7 @@ function persistState(node, state) {
 
 function installFlexibleDomWidgetSizing(domWidget, minHeight, minWidth = 260) {
     if (!domWidget) return;
+    domWidget.computeSize = () => [minWidth, minHeight];
     domWidget.computeLayoutSize = function () {
         if (this.options?.hideOnZoom && app.canvas?.ds?.scale < 0.5) {
             return { minHeight: 0, maxHeight: 0, minWidth: 0 };
@@ -152,7 +195,7 @@ function installFlexibleDomWidgetSizing(domWidget, minHeight, minWidth = 260) {
     const origDraw = domWidget.draw;
     if (typeof origDraw === "function") {
         domWidget.draw = function (ctx, targetNode, widgetWidth, y, widgetHeight) {
-            if (typeof LiteGraph !== "undefined" && LiteGraph.vueNodesMode) {
+            if ((typeof window !== "undefined" && window.LiteGraph?.vueNodesMode) || (typeof LiteGraph !== "undefined" && LiteGraph.vueNodesMode)) {
                 return origDraw.apply(this, arguments);
             }
             const nodeH = isSizePair(targetNode?.size) ? Number(targetNode.size[1]) || 0 : 0;
@@ -168,6 +211,8 @@ function installFlexibleDomWidgetSizing(domWidget, minHeight, minWidth = 260) {
 
 function attachVideoSaverUI(node) {
     ensureHideNativePreviewStyle();
+    ensureVideoSaverLayoutStyles();
+    cleanseNullMetaProps(node);
 
     if (node && node.__jVideoSaverUI) {
         try {
@@ -196,13 +241,14 @@ function attachVideoSaverUI(node) {
     };
 
     const root = document.createElement("div");
+    root.className = "jvx-video-saver-root";
     root.dataset.jvxDomRoot = "1";
     root.dataset.jvxHideNativePreview = "1";
     root.style.cssText = `
         box-sizing: border-box;
         width: 100%;
         height: 100%;
-        min-height: ${MIN_DOM_H}px;
+        min-height: 0;
         display: flex;
         flex-direction: column;
         gap: 6px;
@@ -361,9 +407,26 @@ function attachVideoSaverUI(node) {
     const fieldColorSpace = makeField("Color", selColorSpace, "1.1 1 88px", "Color space (sRGB / HDR / HDR PQ)");
     const fieldChroma = makeField("Chroma", selChroma, "1 1 82px", "Chroma subsampling (auto / 444 / 422 / 420)");
 
+    const toggleSlotsBtn = document.createElement("button");
+    toggleSlotsBtn.type = "button";
+    toggleSlotsBtn.title = "Collapse / expand I/O slots";
+    toggleSlotsBtn.style.cssText = `
+        height: 22px;
+        padding: 0 7px;
+        background: #202938;
+        color: #93c5fd;
+        border: 1px solid #38465e;
+        border-radius: 4px;
+        font-size: 9.5px;
+        font-weight: 700;
+        cursor: pointer;
+        white-space: nowrap;
+        flex-shrink: 0;
+    `;
+
     const row1 = document.createElement("div");
     row1.style.cssText = rowStyle;
-    row1.append(fieldPrefix, fieldFps);
+    row1.append(toggleSlotsBtn, fieldPrefix, fieldFps);
 
     const row2 = document.createElement("div");
     row2.style.cssText = rowStyle;
@@ -812,6 +875,20 @@ function attachVideoSaverUI(node) {
         onPersist: (st) => persistState(node, st),
     });
 
+    const ioCtrl = installCollapsibleIoSlots(node, {
+        buttonEl: toggleSlotsBtn,
+        getRoot: () => root,
+        getCollapsed: () => Boolean(state.slotsCollapsed),
+        setCollapsed: (v) => {
+            state.slotsCollapsed = Boolean(v);
+        },
+        defaultW: BOUNDS.defaultW,
+        slotPattern: /^(images|audio|fps)$/i,
+        onAfterChange: () => {
+            persistState(node, state);
+        },
+    });
+
     const prevOnResize = node.onResize;
     node.onResize = function (size) {
         const target = isSizePair(size) ? size : this.size;
@@ -827,6 +904,7 @@ function attachVideoSaverUI(node) {
                 size[1] = nh;
             }
             state.size = [nw, nh];
+            ioCtrl.refreshCanvasIfCollapsed();
             persistState(node, state);
         }
         const res = prevOnResize ? prevOnResize.call(this, this.size) : undefined;
@@ -838,6 +916,8 @@ function attachVideoSaverUI(node) {
     node.onConnectionsChange = function () {
         const res = prevOnConnectionsChange ? prevOnConnectionsChange.apply(this, arguments) : undefined;
         syncControlsFromWidgets();
+        ioCtrl.updateButtonLabel();
+        ioCtrl.refreshCanvasIfCollapsed();
         return res;
     };
 
@@ -903,8 +983,16 @@ function attachVideoSaverUI(node) {
             syncReadout();
         }
         sizing.syncNow(true);
+        ioCtrl.applyCollapse(true);
         persistState(node, state);
         app.graph?.setDirtyCanvas(true, true);
+    };
+
+    const prevOnSerialize = node.onSerialize;
+    node.onSerialize = function (o) {
+        cleanseNullMetaProps(this);
+        persistState(this, state);
+        if (prevOnSerialize) return prevOnSerialize.apply(this, arguments);
     };
 
     const prevOnConfigure = node.onConfigure;
@@ -932,6 +1020,7 @@ function attachVideoSaverUI(node) {
         }
         stripDuplicateNativeVideoPreview();
         sizing.syncNow(true);
+        ioCtrl.applyCollapse(false);
         app.graph?.setDirtyCanvas(true, true);
     });
 }
