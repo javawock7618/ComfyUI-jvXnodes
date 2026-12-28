@@ -3286,7 +3286,7 @@ def _open_path_in_os(target_path: str, action: str) -> tuple[bool, str]:
     import sys
 
     act = str(action or "player").strip().lower()
-    allowed_exts = (".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".gif", ".wav", ".flac", ".mp3", ".ogg", ".m4a", ".aac", ".opus")
+    allowed_exts = (".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".gif", ".wav", ".flac", ".mp3", ".ogg", ".m4a", ".aac", ".opus", ".png", ".exr", ".avif", ".webp", ".jpg", ".jpeg", ".ico", ".svg")
 
     if act == "folder":
         if os.path.isfile(target_path):
@@ -7115,6 +7115,1310 @@ class AudioPlayerNode:
         }]}}
 
 
+
+
+# =============================================================================
+# jvX-Image Saver (Preview-First Image/Vector Viewer & Multi-Format Exporter)
+# =============================================================================
+
+_IMAGE_SAVER_CACHE: dict[str, dict] = {}
+_IMAGE_SAVER_CACHE_ORDER: list[str] = []
+_IMAGE_SAVER_MAX_CACHE = 6
+_IMAGE_SAVER_MAX_RAW_CACHE = 2
+_IMAGE_SAVER_THUMB_MAX_DIM = 220
+_IMAGE_SAVER_VIEW_MAX_DIM = 2048
+
+
+def _store_image_saver_cache(cache_id: str, entry: dict) -> None:
+    freed = False
+    if cache_id in _IMAGE_SAVER_CACHE:
+        freed = True
+        try:
+            _IMAGE_SAVER_CACHE_ORDER.remove(cache_id)
+        except ValueError:
+            pass
+    _IMAGE_SAVER_CACHE[cache_id] = entry
+    _IMAGE_SAVER_CACHE_ORDER.append(cache_id)
+    while len(_IMAGE_SAVER_CACHE_ORDER) > _IMAGE_SAVER_MAX_CACHE:
+        oldest = _IMAGE_SAVER_CACHE_ORDER.pop(0)
+        _IMAGE_SAVER_CACHE.pop(oldest, None)
+        freed = True
+    if len(_IMAGE_SAVER_CACHE_ORDER) > _IMAGE_SAVER_MAX_RAW_CACHE:
+        for older_id in _IMAGE_SAVER_CACHE_ORDER[:-_IMAGE_SAVER_MAX_RAW_CACHE]:
+            older_entry = _IMAGE_SAVER_CACHE.get(older_id)
+            if isinstance(older_entry, dict) and older_entry.get("images_f32") is not None:
+                older_entry["images_f32"] = None
+                freed = True
+    if freed:
+        gc.collect()
+
+
+def _expand_image_prefix_tokens(prefix: str) -> str:
+    """Expand %date:format% tokens in filename_prefix (compatible with ComfyUI SaveImage)."""
+    import datetime
+    import re
+
+    text = str(prefix or "ComfyUI").strip() or "ComfyUI"
+    now = datetime.datetime.now()
+
+    def _repl(match):
+        fmt = match.group(1) or "yyyy-MM-dd"
+        out = fmt
+        out = out.replace("yyyy", f"{now.year:04d}")
+        out = out.replace("yy", f"{now.year % 100:02d}")
+        out = out.replace("MM", f"{now.month:02d}")
+        out = out.replace("dd", f"{now.day:02d}")
+        out = out.replace("hh", f"{now.hour:02d}")
+        out = out.replace("HH", f"{now.hour:02d}")
+        out = out.replace("mm", f"{now.minute:02d}")
+        out = out.replace("ss", f"{now.second:02d}")
+        return out
+
+    return re.sub(r"%date:([^%]+)%", _repl, text)
+
+
+def _collect_image_saver_metadata(prompt, extra_pnginfo) -> dict | None:
+    """Collect ASCII-safe ComfyUI workflow/prompt metadata respecting --disable-metadata."""
+    disable_meta = False
+    try:
+        from comfy.cli_args import args as _comfy_cli_args
+        disable_meta = bool(getattr(_comfy_cli_args, "disable_metadata", False))
+    except Exception:
+        disable_meta = False
+    if disable_meta:
+        return None
+
+    tags: dict[str, str] = {}
+    if isinstance(extra_pnginfo, dict):
+        for k, v in extra_pnginfo.items():
+            if v is None:
+                continue
+            key = str(k).strip()
+            if not key:
+                continue
+            if isinstance(v, str):
+                try:
+                    parsed_v = json.loads(v)
+                    tags[key] = json.dumps(parsed_v, ensure_ascii=True, separators=(",", ":"))
+                except Exception:
+                    tags[key] = v
+            else:
+                try:
+                    tags[key] = json.dumps(v, ensure_ascii=True, separators=(",", ":"))
+                except Exception:
+                    pass
+
+    if prompt is not None:
+        if isinstance(prompt, str):
+            try:
+                parsed_p = json.loads(prompt)
+                tags["prompt"] = json.dumps(parsed_p, ensure_ascii=True, separators=(",", ":"))
+            except Exception:
+                tags["prompt"] = prompt
+        else:
+            try:
+                tags["prompt"] = json.dumps(prompt, ensure_ascii=True, separators=(",", ":"))
+            except Exception:
+                pass
+
+    if not tags:
+        return None
+
+    return {
+        "tags": tags,
+        "prompt": prompt,
+        "extra_pnginfo": extra_pnginfo if isinstance(extra_pnginfo, dict) else None,
+    }
+
+
+def _extract_svg_strings(svg_obj) -> list[str]:
+    """Normalize ComfyUI SVG objects (with .data of BytesIO/bytes/str), strings, or lists into list[str]."""
+    if svg_obj is None:
+        return []
+
+    if hasattr(svg_obj, "data"):
+        raw_items = getattr(svg_obj, "data")
+    elif isinstance(svg_obj, dict) and "data" in svg_obj:
+        raw_items = svg_obj["data"]
+    else:
+        raw_items = svg_obj
+
+    if not isinstance(raw_items, (list, tuple)):
+        raw_items = [raw_items]
+
+    out: list[str] = []
+    for item in raw_items:
+        if item is None:
+            continue
+        text = ""
+        if hasattr(item, "getvalue"):
+            try:
+                val = item.getvalue()
+                text = val.decode("utf-8", errors="replace") if isinstance(val, (bytes, bytearray)) else str(val)
+            except Exception:
+                text = ""
+        elif hasattr(item, "read"):
+            try:
+                pos = item.tell() if hasattr(item, "tell") else None
+                if hasattr(item, "seek"):
+                    item.seek(0)
+                val = item.read()
+                if pos is not None and hasattr(item, "seek"):
+                    item.seek(pos)
+                text = val.decode("utf-8", errors="replace") if isinstance(val, (bytes, bytearray)) else str(val)
+            except Exception:
+                text = ""
+        elif isinstance(item, (bytes, bytearray)):
+            text = bytes(item).decode("utf-8", errors="replace")
+        elif isinstance(item, str):
+            text = item
+        if text and "<svg" in text.lower():
+            out.append(text)
+    return out
+
+
+def _probe_svg_dimensions(svg_text: str) -> tuple[int, int]:
+    """Extract approximate width/height from SVG viewBox or width/height attributes."""
+    import re
+
+    m_vb = re.search(r'viewBox\s*=\s*["\']\s*[-+]?[\d.]+\s+[-+]?[\d.]+\s+([\d.]+)\s+([\d.]+)\s*["\']', svg_text, re.IGNORECASE)
+    if m_vb:
+        try:
+            w = int(round(float(m_vb.group(1))))
+            h = int(round(float(m_vb.group(2))))
+            if w > 0 and h > 0:
+                return w, h
+        except ValueError:
+            pass
+    m_w = re.search(r'\bwidth\s*=\s*["\']\s*([\d.]+)', svg_text, re.IGNORECASE)
+    m_h = re.search(r'\bheight\s*=\s*["\']\s*([\d.]+)', svg_text, re.IGNORECASE)
+    if m_w and m_h:
+        try:
+            w = int(round(float(m_w.group(1))))
+            h = int(round(float(m_h.group(1))))
+            if w > 0 and h > 0:
+                return w, h
+        except ValueError:
+            pass
+    return 0, 0
+
+
+def _embed_svg_workflow_metadata(svg_text: str, metadata: dict | None) -> str:
+    """Embed workflow/prompt JSON inside an SVG <metadata> element safely using CDATA."""
+    import re
+
+    if not metadata or not isinstance(metadata, dict):
+        return svg_text
+    tags = metadata.get("tags")
+    if not isinstance(tags, dict) or not tags:
+        return svg_text
+    try:
+        payload = json.dumps(tags, ensure_ascii=True, separators=(",", ":"))
+    except Exception:
+        return svg_text
+    safe_payload = payload.replace("]]>", "]]]]><![CDATA[>")
+    meta_block = f'\n<metadata id="comfyui-metadata"><![CDATA[{safe_payload}]]></metadata>\n'
+
+    cleaned = re.sub(r'\s*<metadata\s+id="comfyui-metadata"[^>]*>.*?</metadata>\s*', "\n", svg_text, flags=re.IGNORECASE | re.DOTALL)
+    close_idx = cleaned.lower().rfind("</svg>")
+    if close_idx >= 0:
+        return cleaned[:close_idx] + meta_block + cleaned[close_idx:]
+    return cleaned + meta_block
+
+
+def _apply_image_channels_f32(img_hwc: np.ndarray, channels_mode: str = "auto") -> np.ndarray:
+    """Adjust [H, W, C] float32 image to requested channel mode (auto / grayscale / RGB / RGBA)."""
+    arr = np.asarray(img_hwc, dtype=np.float32)
+    if arr.ndim == 2:
+        arr = arr[:, :, np.newaxis]
+    c = int(arr.shape[2])
+    mode = str(channels_mode or "auto").strip().lower()
+    if mode == "grayscale":
+        if c == 1:
+            return arr
+        luma = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
+        return luma[:, :, np.newaxis].astype(np.float32, copy=False)
+    if mode == "rgb":
+        if c >= 3:
+            return arr[:, :, :3]
+        return np.repeat(arr[:, :, :1], 3, axis=2)
+    if mode == "rgba":
+        if c >= 4:
+            return arr[:, :, :4]
+        rgb = arr[:, :, :3] if c >= 3 else np.repeat(arr[:, :, :1], 3, axis=2)
+        alpha = np.ones((arr.shape[0], arr.shape[1], 1), dtype=np.float32)
+        return np.concatenate([rgb, alpha], axis=2)
+    if c in (1, 3, 4):
+        return arr
+    if c > 4:
+        return arr[:, :, :4]
+    return np.repeat(arr[:, :, :1], 3, axis=2)
+
+
+def _inject_png_text_chunks(png_bytes: bytes, tags: dict[str, str] | None) -> bytes:
+    """Insert or replace PNG tEXt chunks (prompt, workflow, etc.) cleanly with CRC32."""
+    import struct
+    import zlib
+
+    if not tags or not isinstance(tags, dict):
+        return png_bytes
+    sig = b"\x89PNG\r\n\x1a\n"
+    if len(png_bytes) < 24 or png_bytes[:8] != sig:
+        return png_bytes
+
+    replace_keys = {str(k).strip().lower() for k in tags.keys() if str(k).strip()}
+    chunks: list[tuple[bytes, bytes]] = []
+    pos = 8
+    while pos + 12 <= len(png_bytes):
+        clen = struct.unpack(">I", png_bytes[pos : pos + 4])[0]
+        ctype = png_bytes[pos + 4 : pos + 8]
+        if pos + 12 + clen > len(png_bytes):
+            return png_bytes
+        cdata = png_bytes[pos + 8 : pos + 8 + clen]
+        pos += 12 + clen
+        if ctype == b"tEXt":
+            nul = cdata.find(b"\x00")
+            if nul > 0:
+                k_low = cdata[:nul].decode("latin-1", errors="ignore").strip().lower()
+                if k_low in replace_keys:
+                    continue
+        chunks.append((ctype, cdata))
+        if ctype == b"IEND":
+            break
+
+    if not chunks or chunks[0][0] != b"IHDR":
+        return png_bytes
+
+    text_chunks: list[tuple[bytes, bytes]] = []
+    for k, v in tags.items():
+        key_s = str(k).strip()
+        if not key_s:
+            continue
+        key_b = key_s.encode("latin-1", errors="ignore")[:79]
+        if not key_b:
+            continue
+        val_b = str(v).encode("latin-1", errors="ignore")
+        text_chunks.append((b"tEXt", key_b + b"\x00" + val_b))
+
+    new_chunks = [chunks[0]] + text_chunks + chunks[1:]
+    out_parts = [sig]
+    for ctype, cdata in new_chunks:
+        crc = zlib.crc32(ctype + cdata) & 0xFFFFFFFF
+        out_parts.append(struct.pack(">I", len(cdata)) + ctype + cdata + struct.pack(">I", crc))
+    return b"".join(out_parts)
+
+
+def _encode_png_16bit_bytes(img_hwc: np.ndarray, tags: dict[str, str] | None = None, compress_level: int = 4) -> bytes:
+    """Pure-Python 16-bit PNG encoder supporting L (1ch), RGB (3ch), and RGBA (4ch) with tEXt metadata."""
+    import struct
+    import zlib
+
+    arr = np.clip(np.nan_to_num(img_hwc, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+    h, w, c = int(arr.shape[0]), int(arr.shape[1]), int(arr.shape[2])
+    if c == 1:
+        color_type = 0
+    elif c == 4:
+        color_type = 6
+    else:
+        arr = arr[:, :, :3] if c >= 3 else np.repeat(arr[:, :, :1], 3, axis=2)
+        c = 3
+        color_type = 2
+
+    u16_be = np.ascontiguousarray(np.rint(arr * 65535.0), dtype=">u2")
+    raw_rows = u16_be.view(np.uint8).reshape(h, w * c * 2)
+    filter_col = np.zeros((h, 1), dtype=np.uint8)
+    scanlines = np.concatenate([filter_col, raw_rows], axis=1)
+    compressed = zlib.compress(scanlines.tobytes(), level=max(0, min(9, int(compress_level))))
+
+    def _chunk(ctype: bytes, cdata: bytes) -> bytes:
+        crc = zlib.crc32(ctype + cdata) & 0xFFFFFFFF
+        return struct.pack(">I", len(cdata)) + ctype + cdata + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 16, color_type, 0, 0, 0)
+    parts = [b"\x89PNG\r\n\x1a\n", _chunk(b"IHDR", ihdr)]
+    if isinstance(tags, dict):
+        for k, v in tags.items():
+            key_s = str(k).strip()
+            if not key_s:
+                continue
+            key_b = key_s.encode("latin-1", errors="ignore")[:79]
+            if not key_b:
+                continue
+            val_b = str(v).encode("latin-1", errors="ignore")
+            parts.append(_chunk(b"tEXt", key_b + b"\x00" + val_b))
+    parts.append(_chunk(b"IDAT", compressed))
+    parts.append(_chunk(b"IEND", b""))
+    return b"".join(parts)
+
+
+def _build_pil_exif_for_workflow(tags: dict[str, str] | None, max_bytes: int | None = None) -> bytes | None:
+    """Build ComfyUI-compatible EXIF bytes (0x010f Prompt:..., 0x010e Workflow:...)."""
+    if not isinstance(tags, dict) or not tags:
+        return None
+    try:
+        exif = Image.Exif()
+        has_any = False
+        if "prompt" in tags:
+            exif[0x010F] = f"Prompt:{tags['prompt']}"
+            has_any = True
+        if "workflow" in tags:
+            exif[0x010E] = f"Workflow:{tags['workflow']}"
+            has_any = True
+        if not has_any:
+            return None
+        raw = exif.tobytes()
+        if max_bytes is not None and len(raw) > max_bytes:
+            return None
+        return raw
+    except Exception:
+        return None
+
+
+def _encode_preview_image_png_bytes(img_hwc: np.ndarray, max_dim: int = _IMAGE_SAVER_VIEW_MAX_DIM) -> bytes:
+    """Encode [H, W, C] float32 image to fast preview PNG/JPEG bytes for browser display."""
+    import io
+
+    arr = np.clip(np.nan_to_num(img_hwc, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+    if arr.ndim == 2:
+        arr = arr[:, :, np.newaxis]
+    h, w, c = int(arr.shape[0]), int(arr.shape[1]), int(arr.shape[2])
+    u8 = np.ascontiguousarray(np.rint(arr * 255.0), dtype=np.uint8)
+    if c == 1:
+        pil_im = Image.fromarray(u8[:, :, 0], mode="L")
+    elif c >= 4:
+        pil_im = Image.fromarray(u8[:, :, :4], mode="RGBA")
+    else:
+        pil_im = Image.fromarray(u8[:, :, :3], mode="RGB")
+
+    max_side = max(h, w)
+    if max_dim > 0 and max_side > max_dim:
+        scale = float(max_dim) / float(max_side)
+        nw = max(1, int(round(w * scale)))
+        nh = max(1, int(round(h * scale)))
+        pil_im = pil_im.resize((nw, nh), Image.Resampling.LANCZOS if max_dim <= 300 else Image.Resampling.BILINEAR)
+
+    buf = io.BytesIO()
+    if pil_im.mode == "RGBA":
+        pil_im.save(buf, format="PNG", compress_level=1)
+    elif max_dim <= 300:
+        pil_im.convert("RGB").save(buf, format="JPEG", quality=84)
+    else:
+        pil_im.save(buf, format="PNG", compress_level=1)
+    return buf.getvalue()
+
+
+def _encode_ico_bytes(img_hwc: np.ndarray, ico_sizes_mode: str = "multi") -> tuple[bytes, str, str, str, bool]:
+    """Encode float32 [H, W, C] image to Windows ICO (multi-size 16-256 or single square size)."""
+    import io
+
+    arr = _apply_image_channels_f32(img_hwc, "rgba")
+    arr_clamped = np.clip(np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+    u8 = np.ascontiguousarray(np.rint(arr_clamped * 255.0), dtype=np.uint8)
+    pil_im = Image.fromarray(u8[:, :, :4], mode="RGBA")
+
+    w, h = pil_im.size
+    if w != h:
+        side = max(w, h)
+        sq = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+        sq.paste(pil_im, ((side - w) // 2, (side - h) // 2))
+        pil_im = sq
+
+    mode = str(ico_sizes_mode or "multi").strip().lower()
+    single_map = {
+        "256": [(256, 256)],
+        "128": [(128, 128)],
+        "64": [(64, 64)],
+        "48": [(48, 48)],
+        "32": [(32, 32)],
+        "16": [(16, 16)],
+    }
+    if mode in single_map:
+        sizes = single_map[mode]
+        label = f"ICO {mode}px"
+    else:
+        sizes = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
+        label = "ICO 16–256px"
+
+    max_sz = sizes[-1][0]
+    if pil_im.size[0] != max_sz:
+        pil_im = pil_im.resize((max_sz, max_sz), Image.Resampling.LANCZOS)
+
+    buf = io.BytesIO()
+    pil_im.save(buf, format="ICO", sizes=sizes)
+    return buf.getvalue(), "ico", "image/x-icon", label, False
+
+
+def _encode_animated_gif_bytes(
+    frames_bhwc: torch.Tensor,
+    indices: list[int],
+    fps: float = 12.0,
+    loop_count: int = 0,
+) -> tuple[bytes, str, str, str, bool]:
+    """Encode selected batch frames to an animated GIF."""
+    import io
+
+    safe_fps = max(0.5, min(60.0, float(fps or 12.0)))
+    duration_ms = max(16, int(round(1000.0 / safe_fps)))
+    safe_loop = max(0, min(1000, int(loop_count or 0)))
+
+    pil_frames: list[Image.Image] = []
+    for idx in indices:
+        arr = np.clip(np.nan_to_num(frames_bhwc[idx].numpy(), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+        if arr.ndim == 2:
+            arr = arr[:, :, np.newaxis]
+        rgb = arr[:, :, :3] if arr.shape[2] >= 3 else np.repeat(arr[:, :, :1], 3, axis=2)
+        u8 = np.ascontiguousarray(np.rint(rgb * 255.0), dtype=np.uint8)
+        pil_frames.append(Image.fromarray(u8, mode="RGB").convert("P", palette=Image.Palette.ADAPTIVE, colors=256))
+
+    if not pil_frames:
+        raise RuntimeError("No frames to encode as GIF.")
+
+    buf = io.BytesIO()
+    if len(pil_frames) == 1:
+        pil_frames[0].save(buf, format="GIF", optimize=True)
+        lbl = "GIF"
+    else:
+        pil_frames[0].save(
+            buf,
+            format="GIF",
+            save_all=True,
+            append_images=pil_frames[1:],
+            duration=duration_ms,
+            loop=safe_loop,
+            disposal=2,
+            optimize=False,
+        )
+        lbl = f"GIF {len(pil_frames)}f @ {safe_fps:g}fps"
+    return buf.getvalue(), "gif", "image/gif", lbl, False
+
+
+def _encode_single_image_bytes(
+    img_hwc: np.ndarray,
+    fmt: str = "png",
+    bit_depth: str = "8-bit",
+    input_color_space: str = "sRGB",
+    channels: str = "auto",
+    crf: int = 23,
+    quality: int = 90,
+    lossless: bool = False,
+    ico_sizes: str = "multi",
+    metadata: dict | None = None,
+) -> tuple[bytes, str, str, str, bool]:
+    """Encode a single [H, W, C] float32 image. Returns (bytes, ext, mime, detail, wf_embedded)."""
+    import io
+
+    f = str(fmt or "png").strip().lower()
+    if f == "jpeg":
+        f = "jpg"
+    if f not in ("png", "exr", "avif", "webp", "jpg", "ico"):
+        f = "png"
+    tags = metadata.get("tags") if isinstance(metadata, dict) and isinstance(metadata.get("tags"), dict) else None
+    arr = _apply_image_channels_f32(img_hwc, channels if f == "png" else "auto")
+    arr_clamped = np.clip(np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+
+    if f == "png":
+        bd = str(bit_depth or "8-bit").strip().lower()
+        if "16" in bd:
+            raw = _encode_png_16bit_bytes(arr_clamped, tags=tags, compress_level=4)
+            return raw, "png", "image/png", "PNG 16-bit", bool(tags)
+        u8 = np.ascontiguousarray(np.rint(arr_clamped * 255.0), dtype=np.uint8)
+        c = int(u8.shape[2])
+        if c == 1:
+            pil_im = Image.fromarray(u8[:, :, 0], mode="L")
+        elif c == 4:
+            pil_im = Image.fromarray(u8[:, :, :4], mode="RGBA")
+        else:
+            pil_im = Image.fromarray(u8[:, :, :3], mode="RGB")
+        from PIL.PngImagePlugin import PngInfo
+        pnginfo = None
+        if tags:
+            pnginfo = PngInfo()
+            for k, v in tags.items():
+                pnginfo.add_text(str(k), str(v))
+        buf = io.BytesIO()
+        pil_im.save(buf, format="PNG", pnginfo=pnginfo, compress_level=4)
+        return buf.getvalue(), "png", "image/png", "PNG 8-bit", bool(tags)
+
+    if f == "ico":
+        return _encode_ico_bytes(img_hwc, ico_sizes_mode=ico_sizes)
+
+    if f == "webp":
+        u8 = np.ascontiguousarray(np.rint(arr_clamped * 255.0), dtype=np.uint8)
+        c = int(u8.shape[2])
+        pil_im = Image.fromarray(u8[:, :, :4], mode="RGBA") if c == 4 else Image.fromarray(u8[:, :, :3] if c >= 3 else np.repeat(u8[:, :, :1], 3, axis=2), mode="RGB")
+        q = max(1, min(100, int(quality if quality is not None else 90)))
+        is_ll = bool(lossless)
+        exif_bytes = _build_pil_exif_for_workflow(tags)
+        buf = io.BytesIO()
+        save_kw = {"format": "WEBP", "lossless": is_ll, "quality": q, "method": 4}
+        if exif_bytes:
+            save_kw["exif"] = exif_bytes
+        pil_im.save(buf, **save_kw)
+        lbl = "WebP Lossless" if is_ll else f"WebP Q{q}"
+        return buf.getvalue(), "webp", "image/webp", lbl, bool(exif_bytes)
+
+    if f == "jpg":
+        rgb = arr_clamped[:, :, :3] if arr_clamped.shape[2] >= 3 else np.repeat(arr_clamped[:, :, :1], 3, axis=2)
+        u8 = np.ascontiguousarray(np.rint(rgb * 255.0), dtype=np.uint8)
+        pil_im = Image.fromarray(u8, mode="RGB")
+        q = max(1, min(100, int(quality if quality is not None else 92)))
+        exif_bytes = _build_pil_exif_for_workflow(tags, max_bytes=60000)
+        buf = io.BytesIO()
+        save_kw = {"format": "JPEG", "quality": q, "subsampling": 0 if q >= 90 else 2}
+        if exif_bytes:
+            save_kw["exif"] = exif_bytes
+        pil_im.save(buf, **save_kw)
+        return buf.getvalue(), "jpg", "image/jpeg", f"JPG Q{q}", bool(exif_bytes)
+
+    if f == "avif":
+        rgb = arr_clamped[:, :, :3] if arr_clamped.shape[2] >= 3 else np.repeat(arr_clamped[:, :, :1], 3, axis=2)
+        u8 = np.ascontiguousarray(np.rint(rgb * 255.0), dtype=np.uint8)
+        pil_im = Image.fromarray(u8, mode="RGB")
+        crf_val = max(0, min(63, int(crf if crf is not None else 23)))
+        avif_q = max(1, min(100, int(round(100.0 - (crf_val / 63.0) * 90.0))))
+        exif_bytes = _build_pil_exif_for_workflow(tags)
+        buf = io.BytesIO()
+        try:
+            save_kw = {"format": "AVIF", "quality": avif_q}
+            if exif_bytes:
+                save_kw["exif"] = exif_bytes
+            pil_im.save(buf, **save_kw)
+            return buf.getvalue(), "avif", "image/avif", f"AVIF CRF{crf_val}", bool(exif_bytes)
+        except Exception as exc:
+            raise RuntimeError(f"AVIF encoding requires ComfyUI native SaveImageAdvanced or Pillow AVIF support: {exc}")
+
+    if f == "exr":
+        if HAS_CV2 and cv2 is not None:
+            import tempfile
+            os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
+            exr_arr = np.asarray(arr, dtype=np.float32)
+            if str(input_color_space or "sRGB").strip().lower() == "srgb":
+                exr_arr = np.where(exr_arr <= 0.04045, exr_arr / 12.92, np.power(np.maximum(0.0, (exr_arr + 0.055) / 1.055), 2.4)).astype(np.float32)
+            if exr_arr.shape[2] >= 4:
+                bgr_exr = cv2.cvtColor(exr_arr[:, :, :4], cv2.COLOR_RGBA2BGRA)
+            elif exr_arr.shape[2] == 3:
+                bgr_exr = cv2.cvtColor(exr_arr, cv2.COLOR_RGB2BGR)
+            else:
+                bgr_exr = exr_arr[:, :, 0]
+            tmp_exr = None
+            try:
+                fd, tmp_exr = tempfile.mkstemp(prefix="jvx_exr_", suffix=".exr")
+                os.close(fd)
+                ok = cv2.imwrite(tmp_exr, bgr_exr)
+                if ok and os.path.isfile(tmp_exr) and os.path.getsize(tmp_exr) > 0:
+                    with open(tmp_exr, "rb") as ef:
+                        raw = ef.read()
+                    bd_lbl = "EXR 32f" if "32" in str(bit_depth) else "EXR 16f"
+                    return raw, "exr", "image/x-exr", bd_lbl, False
+            finally:
+                if tmp_exr and os.path.isfile(tmp_exr):
+                    try:
+                        os.remove(tmp_exr)
+                    except Exception:
+                        pass
+        raise RuntimeError("EXR encoding requires ComfyUI native SaveImageAdvanced or OpenEXR-enabled OpenCV.")
+
+    raise RuntimeError(f"Unsupported format: {f}")
+
+
+def _try_save_via_native_save_image_advanced(
+    sub_tensor: torch.Tensor,
+    filename_prefix: str,
+    fmt: str,
+    bit_depth: str,
+    input_color_space: str,
+    channels: str,
+    crf: int,
+    save_mode: str,
+    fps: float,
+    loop_count: int,
+    metadata: dict | None,
+) -> list[dict] | None:
+    """Delegate PNG / EXR / AVIF saving to ComfyUI's built-in SaveImageAdvanced when available."""
+    f = str(fmt or "png").strip().lower()
+    if f not in ("png", "exr", "avif"):
+        return None
+    try:
+        from comfy_extras.nodes_images import SaveImageAdvanced
+    except Exception:
+        return None
+
+    try:
+        if f == "png":
+            fmt_payload = {
+                "format": "png",
+                "bit_depth": "16-bit" if "16" in str(bit_depth or "") else "8-bit",
+                "input_color_space": "sRGB",
+                "channels": str(channels or "auto"),
+            }
+        elif f == "exr":
+            fmt_payload = {
+                "format": "exr",
+                "bit_depth": "32-bit float" if "32" in str(bit_depth or "") else "16-bit float",
+                "input_color_space": str(input_color_space or "sRGB"),
+            }
+        else:
+            sm = "animated" if str(save_mode or "").strip().lower() == "animated" else "still images"
+            save_mode_obj: dict = {"save_mode": sm}
+            if sm == "animated":
+                save_mode_obj["fps"] = float(max(0.1, min(120.0, float(fps or 12.0))))
+                save_mode_obj["loop_count"] = int(max(0, min(1000, int(loop_count or 0))))
+            fmt_payload = {
+                "format": "avif",
+                "bit_depth": str(bit_depth or "auto"),
+                "input_color_space": str(input_color_space or "sRGB"),
+                "crf": int(max(0, min(63, int(crf if crf is not None else 23)))),
+                "save_mode": save_mode_obj,
+            }
+
+        class _HiddenProxy:
+            def __init__(self, p, e):
+                self.prompt = p
+                self.extra_pnginfo = e
+
+        hidden_obj = (
+            _HiddenProxy(metadata.get("prompt"), metadata.get("extra_pnginfo"))
+            if metadata is not None
+            else _HiddenProxy(None, None)
+        )
+
+        prev_hidden = getattr(SaveImageAdvanced, "hidden", None)
+        try:
+            SaveImageAdvanced.hidden = hidden_obj
+            out = SaveImageAdvanced.execute(
+                images=sub_tensor,
+                filename_prefix=filename_prefix,
+                format=fmt_payload,
+            )
+        finally:
+            if prev_hidden is None:
+                try:
+                    delattr(SaveImageAdvanced, "hidden")
+                except Exception:
+                    pass
+            else:
+                SaveImageAdvanced.hidden = prev_hidden
+
+        ui_dict = None
+        if hasattr(out, "ui") and isinstance(out.ui, dict):
+            ui_dict = out.ui
+        elif isinstance(out, dict):
+            ui_dict = out.get("ui") if isinstance(out.get("ui"), dict) else out
+
+        img_list = ui_dict.get("images") if isinstance(ui_dict, dict) else None
+        if not isinstance(img_list, list) or len(img_list) == 0:
+            return None
+
+        tags = metadata.get("tags") if isinstance(metadata, dict) and isinstance(metadata.get("tags"), dict) else None
+        saved_items: list[dict] = []
+        for item in img_list:
+            if not isinstance(item, dict):
+                continue
+            fn = str(item.get("filename") or "").strip()
+            sub = str(item.get("subfolder") or "").strip()
+            if not fn:
+                continue
+            full_p = _resolve_saved_output_video_path(fn, sub)
+            if not full_p or not os.path.isfile(full_p):
+                continue
+            if f == "png" and tags:
+                try:
+                    with open(full_p, "rb") as rf:
+                        raw_png = rf.read()
+                    if b"workflow\x00" not in raw_png and b"prompt\x00" not in raw_png:
+                        patched = _inject_png_text_chunks(raw_png, tags)
+                        with open(full_p, "wb") as wf:
+                            wf.write(patched)
+                except Exception:
+                    pass
+            saved_items.append({
+                "filename": fn,
+                "subfolder": sub,
+                "size_bytes": os.path.getsize(full_p),
+            })
+        return saved_items if saved_items else None
+    except Exception:
+        return None
+
+
+def _save_image_saver_batch(
+    entry: dict,
+    indices: list[int] | None,
+    filename_prefix: str = "ComfyUI",
+    fmt: str = "png",
+    bit_depth: str = "8-bit",
+    input_color_space: str = "sRGB",
+    channels: str = "auto",
+    crf: int = 23,
+    save_mode: str = "still images",
+    fps: float = 12.0,
+    loop_count: int = 0,
+    quality: int = 90,
+    lossless: bool = False,
+    ico_sizes: str = "multi",
+    embed_workflow: bool = True,
+) -> dict:
+    is_vector = bool(entry.get("is_vector", False))
+    resolved_prefix = _expand_image_prefix_tokens(filename_prefix or "ComfyUI")
+    meta_to_use = entry.get("metadata") if bool(embed_workflow) else None
+
+    f = str(fmt or ("svg" if is_vector else "png")).strip().lower()
+    if f == "jpeg":
+        f = "jpg"
+
+    if is_vector or f == "svg":
+        svg_list = entry.get("svg_list")
+        if not isinstance(svg_list, list) or len(svg_list) == 0:
+            raise RuntimeError("SVG format is only available when a vector (SVG) input is connected.")
+        batch_size = len(svg_list)
+        if indices is None or len(indices) == 0:
+            sel_indices = list(range(batch_size))
+        else:
+            sel_indices = []
+            seen: set[int] = set()
+            for idx in indices:
+                i = int(idx)
+                if 0 <= i < batch_size and i not in seen:
+                    seen.add(i)
+                    sel_indices.append(i)
+            if not sel_indices:
+                sel_indices = [0]
+
+        full_folder, stem, counter, subfolder, _ = folder_paths.get_save_image_path(
+            resolved_prefix,
+            folder_paths.get_output_directory(),
+            int(entry.get("width") or 0),
+            int(entry.get("height") or 0),
+        )
+        os.makedirs(full_folder, exist_ok=True)
+        saved_items: list[dict] = []
+        for offset, idx in enumerate(sel_indices):
+            svg_txt = svg_list[idx]
+            if meta_to_use:
+                svg_txt = _embed_svg_workflow_metadata(svg_txt, meta_to_use)
+            raw = svg_txt.encode("utf-8")
+            out_name = f"{stem}_{counter + offset:05}_.svg"
+            with open(os.path.join(full_folder, out_name), "wb") as fp:
+                fp.write(raw)
+            saved_items.append({
+                "filename": out_name,
+                "subfolder": subfolder,
+                "size_bytes": len(raw),
+            })
+        total_bytes = sum(int(x.get("size_bytes") or 0) for x in saved_items)
+        return {
+            "ok": True,
+            "files": saved_items,
+            "count": len(saved_items),
+            "filename": saved_items[0]["filename"],
+            "subfolder": saved_items[0]["subfolder"],
+            "size_bytes": total_bytes,
+            "format": "svg",
+            "detail": "SVG Vector",
+            "wf_embedded": False,
+        }
+
+    images_f32 = entry.get("images_f32")
+    if images_f32 is None or not isinstance(images_f32, torch.Tensor) or images_f32.shape[0] <= 0:
+        raise RuntimeError("Image precision buffer expired. Re-run the workflow to save.")
+
+    batch_size = int(images_f32.shape[0])
+    if indices is None or len(indices) == 0:
+        sel_indices = list(range(batch_size))
+    else:
+        sel_indices = []
+        seen = set()
+        for idx in indices:
+            i = int(idx)
+            if 0 <= i < batch_size and i not in seen:
+                seen.add(i)
+                sel_indices.append(i)
+        if not sel_indices:
+            sel_indices = [0]
+
+    if f not in ("png", "exr", "avif", "webp", "jpg", "gif", "ico"):
+        f = "png"
+
+    if f == "gif":
+        if batch_size <= 1:
+            raise RuntimeError("GIF format is available for batch images (2+ frames).")
+        h_px = int(images_f32.shape[1])
+        w_px = int(images_f32.shape[2])
+        full_folder, stem, counter, subfolder, _ = folder_paths.get_save_image_path(
+            resolved_prefix,
+            folder_paths.get_output_directory(),
+            w_px,
+            h_px,
+        )
+        os.makedirs(full_folder, exist_ok=True)
+        gif_bytes, ext, _, detail_lbl, _ = _encode_animated_gif_bytes(
+            images_f32,
+            sel_indices,
+            fps=fps,
+            loop_count=loop_count,
+        )
+        out_name = f"{stem}_{counter:05}_.{ext}"
+        with open(os.path.join(full_folder, out_name), "wb") as fp:
+            fp.write(gif_bytes)
+        sz = len(gif_bytes)
+        del gif_bytes
+        return {
+            "ok": True,
+            "files": [{"filename": out_name, "subfolder": subfolder, "size_bytes": sz}],
+            "count": 1,
+            "filename": out_name,
+            "subfolder": subfolder,
+            "size_bytes": sz,
+            "format": "gif",
+            "detail": detail_lbl,
+            "wf_embedded": False,
+        }
+
+    if f in ("png", "exr", "avif"):
+        sub_tensor = images_f32[sel_indices]
+        native_saved = _try_save_via_native_save_image_advanced(
+            sub_tensor=sub_tensor,
+            filename_prefix=resolved_prefix,
+            fmt=f,
+            bit_depth=bit_depth,
+            input_color_space=input_color_space,
+            channels=channels,
+            crf=crf,
+            save_mode=save_mode,
+            fps=fps,
+            loop_count=loop_count,
+            metadata=meta_to_use,
+        )
+        if native_saved:
+            total_bytes = sum(int(x.get("size_bytes") or 0) for x in native_saved)
+            if f == "png":
+                detail = "PNG 16-bit" if "16" in str(bit_depth) else "PNG 8-bit"
+            elif f == "exr":
+                detail = f"EXR {'32f' if '32' in str(bit_depth) else '16f'} ({input_color_space})"
+            else:
+                detail = f"AVIF CRF{int(crf)}" + (" Anim" if str(save_mode).lower() == "animated" else "")
+            wf_ok = bool(meta_to_use and f in ("png", "avif"))
+            if wf_ok:
+                detail = f"{detail} • wf"
+            return {
+                "ok": True,
+                "files": native_saved,
+                "count": len(native_saved),
+                "filename": native_saved[0]["filename"],
+                "subfolder": native_saved[0]["subfolder"],
+                "size_bytes": total_bytes,
+                "format": f,
+                "detail": detail,
+                "wf_embedded": wf_ok,
+            }
+
+    h_px = int(images_f32.shape[1])
+    w_px = int(images_f32.shape[2])
+    full_folder, stem, counter, subfolder, _ = folder_paths.get_save_image_path(
+        resolved_prefix,
+        folder_paths.get_output_directory(),
+        w_px,
+        h_px,
+    )
+    os.makedirs(full_folder, exist_ok=True)
+
+    saved_items = []
+    detail_label = f.upper()
+    wf_any = False
+
+    for offset, idx in enumerate(sel_indices):
+        img_np = images_f32[idx].numpy()
+        encoded, ext, _, detail_label, wf_ok = _encode_single_image_bytes(
+            img_np,
+            fmt=f,
+            bit_depth=bit_depth,
+            input_color_space=input_color_space,
+            channels=channels,
+            crf=crf,
+            quality=quality,
+            lossless=lossless,
+            ico_sizes=ico_sizes,
+            metadata=meta_to_use,
+        )
+        wf_any = wf_any or wf_ok
+        out_name = f"{stem}_{counter + offset:05}_.{ext}"
+        full_p = os.path.join(full_folder, out_name)
+        with open(full_p, "wb") as fp:
+            fp.write(encoded)
+        saved_items.append({
+            "filename": out_name,
+            "subfolder": subfolder,
+            "size_bytes": len(encoded),
+        })
+        del encoded
+
+    if wf_any:
+        detail_label = f"{detail_label} • wf"
+
+    total_bytes = sum(int(x.get("size_bytes") or 0) for x in saved_items)
+    return {
+        "ok": True,
+        "files": saved_items,
+        "count": len(saved_items),
+        "filename": saved_items[0]["filename"],
+        "subfolder": saved_items[0]["subfolder"],
+        "size_bytes": total_bytes,
+        "format": f,
+        "detail": detail_label,
+        "wf_embedded": wf_any,
+    }
+
+
+def _register_image_saver_routes():
+    if not HAS_AIOHTTP or web is None or not HAS_SERVER or PromptServer is None:
+        return
+    server_inst = getattr(PromptServer, "instance", None)
+    if server_inst is None or not hasattr(server_inst, "routes"):
+        return
+    routes = server_inst.routes
+    if getattr(routes, "__jvx_image_saver_routes_registered", False):
+        return
+
+    @routes.get("/jvx_image_saver/img")
+    async def jvx_image_saver_img(request):
+        cid = request.query.get("id", "").strip()
+        idx_str = request.query.get("idx", "0").strip()
+        is_thumb = request.query.get("thumb", "0").strip().lower() in ("1", "true", "yes")
+        entry = _IMAGE_SAVER_CACHE.get(cid)
+        if not entry:
+            return web.Response(status=404, text="Image preview cache expired")
+        try:
+            idx = int(idx_str)
+        except ValueError:
+            return web.Response(status=400, text="Invalid image index")
+        count = int(entry.get("count") or 0)
+        if idx < 0 or idx >= count:
+            return web.Response(status=404, text="Image index out of range")
+
+        if entry.get("is_vector"):
+            svg_list = entry.get("svg_list") or []
+            if idx < len(svg_list):
+                return web.Response(
+                    body=svg_list[idx].encode("utf-8"),
+                    content_type="image/svg+xml",
+                    headers={"Cache-Control": "public, max-age=3600"},
+                )
+            return web.Response(status=404, text="SVG not found")
+
+        cache_key = "thumbs" if is_thumb else "views"
+        cached_list = entry.get(cache_key)
+        if isinstance(cached_list, list) and idx < len(cached_list) and cached_list[idx] is not None:
+            data = cached_list[idx]
+            ctype = "image/jpeg" if (is_thumb and data[:2] == b"\xff\xd8") else "image/png"
+            return web.Response(body=data, content_type=ctype, headers={"Cache-Control": "public, max-age=3600"})
+
+        images_f32 = entry.get("images_f32")
+        if images_f32 is None or idx >= int(images_f32.shape[0]):
+            return web.Response(status=404, text="Image buffer expired")
+        max_dim = _IMAGE_SAVER_THUMB_MAX_DIM if is_thumb else _IMAGE_SAVER_VIEW_MAX_DIM
+        data = await asyncio.to_thread(_encode_preview_image_png_bytes, images_f32[idx].numpy(), max_dim)
+        if isinstance(cached_list, list) and idx < len(cached_list):
+            cached_list[idx] = data
+        ctype = "image/jpeg" if (is_thumb and data[:2] == b"\xff\xd8") else "image/png"
+        return web.Response(body=data, content_type=ctype, headers={"Cache-Control": "public, max-age=3600"})
+
+    @routes.get("/jvx_image_saver/latest")
+    async def jvx_image_saver_latest(request):
+        req_nid = request.query.get("node_id", "").strip()
+        force_any = request.query.get("any", "").strip().lower() in ("1", "true", "yes")
+        chosen_cid, chosen_entry = None, None
+        if req_nid and not force_any:
+            for cid in reversed(_IMAGE_SAVER_CACHE_ORDER):
+                entry = _IMAGE_SAVER_CACHE.get(cid)
+                if not isinstance(entry, dict):
+                    continue
+                enid = str(entry.get("node_id") or "").strip()
+                if enid and (enid == req_nid or enid.endswith(f":{req_nid}") or req_nid.endswith(f":{enid}")):
+                    chosen_cid, chosen_entry = cid, entry
+                    break
+        if chosen_entry is None and force_any:
+            for cid in reversed(_IMAGE_SAVER_CACHE_ORDER):
+                entry = _IMAGE_SAVER_CACHE.get(cid)
+                if isinstance(entry, dict):
+                    chosen_cid, chosen_entry = cid, entry
+                    break
+        if not chosen_cid or not chosen_entry:
+            return web.json_response({"ok": False, "item": None})
+        is_vec = bool(chosen_entry.get("is_vector", False))
+        can_save = bool(chosen_entry.get("svg_list")) if is_vec else bool(chosen_entry.get("images_f32") is not None)
+        return web.json_response({
+            "ok": True,
+            "item": {
+                "cache_id": chosen_cid,
+                "count": int(chosen_entry.get("count") or 0),
+                "width": int(chosen_entry.get("width") or 0),
+                "height": int(chosen_entry.get("height") or 0),
+                "channels": int(chosen_entry.get("channels") or 3),
+                "is_vector": is_vec,
+                "has_metadata": bool(chosen_entry.get("metadata") is not None),
+                "can_save": can_save,
+            },
+        }, headers={"Cache-Control": "no-store"})
+
+    @routes.post("/jvx_image_saver/save")
+    async def jvx_image_saver_save(request):
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        cid = str(payload.get("cache_id") or "").strip()
+        entry = _IMAGE_SAVER_CACHE.get(cid)
+        if not entry:
+            return web.json_response({"ok": False, "error": "Preview cache expired. Re-run the workflow."}, status=404)
+        raw_indices = payload.get("indices")
+        indices_list = raw_indices if isinstance(raw_indices, list) else None
+        try:
+            res = await asyncio.to_thread(
+                _save_image_saver_batch,
+                entry,
+                indices_list,
+                str(payload.get("filename_prefix") or "ComfyUI"),
+                str(payload.get("format") or ("svg" if entry.get("is_vector") else "png")),
+                str(payload.get("bit_depth") or "8-bit"),
+                str(payload.get("input_color_space") or "sRGB"),
+                str(payload.get("channels") or "auto"),
+                int(payload.get("crf") if payload.get("crf") is not None else 23),
+                str(payload.get("save_mode") or "still images"),
+                float(payload.get("fps") if payload.get("fps") is not None else 12.0),
+                int(payload.get("loop_count") if payload.get("loop_count") is not None else 0),
+                int(payload.get("quality") if payload.get("quality") is not None else 90),
+                bool(payload.get("lossless", False)),
+                str(payload.get("ico_sizes") or "multi"),
+                bool(payload.get("embed_workflow", True)),
+            )
+            return web.json_response(res)
+        except Exception as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=500)
+
+    @routes.get("/jvx_image_saver/download")
+    async def jvx_image_saver_download(request):
+        q = request.query
+        cid = q.get("id", "").strip()
+        entry = _IMAGE_SAVER_CACHE.get(cid)
+        if not entry:
+            return web.Response(status=404, text="Preview cache expired")
+        raw_prefix = _expand_image_prefix_tokens(q.get("prefix", "ComfyUI").strip() or "ComfyUI")
+        base_stem = os.path.basename(raw_prefix.replace("\\", "/")) or "ComfyUI"
+        safe_stem = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in base_stem).strip("_") or "ComfyUI"
+        embed_wf = q.get("embed_workflow", "1").strip().lower() not in ("0", "false", "no")
+        meta_to_use = entry.get("metadata") if embed_wf else None
+        fmt = q.get("format", "svg" if entry.get("is_vector") else "png").strip().lower()
+
+        if entry.get("is_vector") or fmt == "svg":
+            svg_list = entry.get("svg_list") or []
+            if not svg_list:
+                return web.Response(status=400, text="SVG input not available")
+            try:
+                idx = max(0, min(len(svg_list) - 1, int(q.get("idx", "0") or 0)))
+            except ValueError:
+                idx = 0
+            svg_txt = _embed_svg_workflow_metadata(svg_list[idx], meta_to_use) if meta_to_use else svg_list[idx]
+            encoded = svg_txt.encode("utf-8")
+            dl_name = f"{safe_stem}_{idx + 1:03d}.svg"
+            return web.Response(
+                body=encoded,
+                content_type="image/svg+xml",
+                headers={"Content-Disposition": f'attachment; filename="{dl_name}"', "Content-Length": str(len(encoded)), "Cache-Control": "no-store"},
+            )
+
+        images_f32 = entry.get("images_f32")
+        if images_f32 is None or images_f32.shape[0] <= 0:
+            return web.Response(status=404, text="Image buffer expired")
+
+        if fmt == "gif":
+            raw_idxs = q.get("indices", "").strip()
+            sel = []
+            if raw_idxs:
+                for tok in raw_idxs.split(","):
+                    try:
+                        vi = int(tok.strip())
+                        if 0 <= vi < int(images_f32.shape[0]):
+                            sel.append(vi)
+                    except ValueError:
+                        pass
+            if not sel:
+                sel = list(range(int(images_f32.shape[0])))
+            try:
+                encoded, ext, mime_type, _, _ = await asyncio.to_thread(
+                    _encode_animated_gif_bytes,
+                    images_f32,
+                    sel,
+                    float(q.get("fps", "12.0") or 12.0),
+                    int(q.get("loop_count", "0") or 0),
+                )
+                dl_name = f"{safe_stem}.{ext}"
+                return web.Response(
+                    body=encoded,
+                    content_type=mime_type,
+                    headers={"Content-Disposition": f'attachment; filename="{dl_name}"', "Content-Length": str(len(encoded)), "Cache-Control": "no-store"},
+                )
+            except Exception as e:
+                return web.Response(status=500, text=str(e))
+
+        try:
+            idx = max(0, min(int(images_f32.shape[0]) - 1, int(q.get("idx", "0") or 0)))
+        except ValueError:
+            idx = 0
+        try:
+            encoded, ext, mime_type, _, _ = await asyncio.to_thread(
+                _encode_single_image_bytes,
+                images_f32[idx].numpy(),
+                fmt,
+                q.get("bit_depth", "8-bit"),
+                q.get("input_color_space", "sRGB"),
+                q.get("channels", "auto"),
+                int(q.get("crf", "23") or 23),
+                int(q.get("quality", "90") or 90),
+                q.get("lossless", "0").strip().lower() in ("1", "true", "yes"),
+                q.get("ico_sizes", "multi"),
+                meta_to_use,
+            )
+            dl_name = f"{safe_stem}_{idx + 1:03d}.{ext}"
+            return web.Response(
+                body=encoded,
+                content_type=mime_type,
+                headers={"Content-Disposition": f'attachment; filename="{dl_name}"', "Content-Length": str(len(encoded)), "Cache-Control": "no-store"},
+            )
+        except Exception as e:
+            return web.Response(status=500, text=str(e))
+
+    @routes.post("/jvx_image_saver/open")
+    async def jvx_image_saver_open(request):
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        target = _resolve_saved_output_video_path(
+            str(payload.get("filename") or "").strip(),
+            str(payload.get("subfolder") or "").strip(),
+        )
+        if not target:
+            return web.json_response({"ok": False, "error": "Invalid output path"}, status=400)
+        ok, msg = _open_path_in_os(target, str(payload.get("action") or "player").strip().lower())
+        return web.json_response({"ok": True} if ok else {"ok": False, "error": msg}, status=200 if ok else 404)
+
+    routes.__jvx_image_saver_routes_registered = True
+
+
+_register_image_saver_routes()
+
+
+class ImageSaverNode:
+    CATEGORY = "jvX / Output"
+    FUNCTION = "preview_images"
+    RETURN_TYPES = ("IMAGE", "SVG")
+    RETURN_NAMES = ("images", "svg")
+    OUTPUT_NODE = True
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {},
+            "optional": {
+                "images": ("IMAGE",),
+                "svg": ("SVG",),
+            },
+            "hidden": {
+                "unique_id": "UNIQUE_ID",
+                "prompt": "PROMPT",
+                "extra_pnginfo": "EXTRA_PNGINFO",
+            },
+        }
+
+    def preview_images(self, images=None, svg=None, unique_id=None, prompt=None, extra_pnginfo=None):
+        import uuid
+
+        saved_metadata = _collect_image_saver_metadata(prompt, extra_pnginfo)
+
+        if isinstance(images, torch.Tensor) and images.numel() > 0:
+            frames = images.detach()
+            if frames.ndim == 3:
+                frames = frames.unsqueeze(0)
+            if frames.ndim == 4 and frames.shape[0] > 0:
+                batch_count = int(frames.shape[0])
+                h_px = int(frames.shape[1])
+                w_px = int(frames.shape[2])
+                ch = int(frames.shape[3])
+
+                cpu_f32 = frames.to(device="cpu", dtype=torch.float32, copy=True).contiguous()
+                views: list[bytes | None] = [None] * batch_count
+                thumbs: list[bytes | None] = [None] * batch_count
+                views[0] = _encode_preview_image_png_bytes(cpu_f32[0].numpy(), _IMAGE_SAVER_VIEW_MAX_DIM)
+                if batch_count > 1:
+                    for i in range(batch_count):
+                        thumbs[i] = _encode_preview_image_png_bytes(cpu_f32[i].numpy(), _IMAGE_SAVER_THUMB_MAX_DIM)
+
+                cache_id = uuid.uuid4().hex[:12]
+                _store_image_saver_cache(cache_id, {
+                    "is_vector": False,
+                    "images_f32": cpu_f32,
+                    "svg_list": None,
+                    "views": views,
+                    "thumbs": thumbs,
+                    "count": batch_count,
+                    "width": w_px,
+                    "height": h_px,
+                    "channels": ch,
+                    "node_id": str(unique_id) if unique_id is not None else "",
+                    "metadata": saved_metadata,
+                })
+                return {
+                    "ui": {
+                        "jvx_image_saver": [{
+                            "cache_id": cache_id,
+                            "count": batch_count,
+                            "width": w_px,
+                            "height": h_px,
+                            "channels": ch,
+                            "is_vector": False,
+                            "has_metadata": bool(saved_metadata is not None),
+                            "can_save": True,
+                        }]
+                    },
+                    "result": (images, svg),
+                }
+
+        svg_list = _extract_svg_strings(svg)
+        if svg_list:
+            w_px, h_px = _probe_svg_dimensions(svg_list[0])
+            cache_id = uuid.uuid4().hex[:12]
+            _store_image_saver_cache(cache_id, {
+                "is_vector": True,
+                "images_f32": None,
+                "svg_list": svg_list,
+                "views": None,
+                "thumbs": None,
+                "count": len(svg_list),
+                "width": w_px,
+                "height": h_px,
+                "channels": 0,
+                "node_id": str(unique_id) if unique_id is not None else "",
+                "metadata": saved_metadata,
+            })
+            return {
+                "ui": {
+                    "jvx_image_saver": [{
+                        "cache_id": cache_id,
+                        "count": len(svg_list),
+                        "width": w_px,
+                        "height": h_px,
+                        "channels": 0,
+                        "is_vector": True,
+                        "has_metadata": bool(saved_metadata is not None),
+                        "can_save": True,
+                    }]
+                },
+                "result": (images, svg),
+            }
+
+        return {"ui": {"jvx_image_saver": []}, "result": (images, svg)}
+
+
 NODE_CLASS_MAPPINGS = {
     "jvX_MultiImageLoader": MultiImageLoaderNode,
     "jvX_VideoLoader": VideoLoaderNode,
@@ -7131,6 +8435,7 @@ NODE_CLASS_MAPPINGS = {
     "jvX_VideoSaver": VideoSaverNode,
     "jvX_VideoStudio": VideoStudioNode,
     "jvX_AudioPlayer": AudioPlayerNode,
+    "jvX_ImageSaver": ImageSaverNode,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -7149,4 +8454,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "jvX_VideoSaver": "jvX-Video Saver",
     "jvX_VideoStudio": "jvX-Video Studio",
     "jvX_AudioPlayer": "jvX-Audio Player",
+    "jvX_ImageSaver": "jvX-Image Saver",
 }

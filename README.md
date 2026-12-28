@@ -20,7 +20,7 @@ All interactive nodes in this pack are built on a shared frontend foundation (`w
 
 ---
 
-## Included Nodes (15 Nodes)
+## Included Nodes (16 Nodes)
 
 ### Loaders (`jvX / Loaders`)
 
@@ -139,11 +139,20 @@ Combines ComfyUI's native `Create Video` and `Save Video` into a single node wit
 * **Full Native Encoding Options & Fallback:** Dynamically exposes ComfyUI's native `format` (container) and `codec` options alongside `bit_depth` (`auto` / `8` / `10`), `color_space` (`sRGB` / `HDR` / `HDR PQ`), and `chroma_subsampling` (`auto` / `444` / `422` / `420`), automatically falling back to native `save_to` (for HDR / 10-bit / 4:4:4 / ProRes / VP9 / WebM / CPU) and PyAV / ffmpeg / OpenCV.
 * **Inline Preview & Quick Open:** Plays saved videos directly inside the node with one-click buttons to open in the OS external player or reveal the file in its folder.
 
+
+#### 15. `jvX-Image Saver` (`jvX_ImageSaver`)
+A preview-first image and vector viewer & multi-format exporter built on ComfyUI's native `Save Image (Advanced)`—inspect results without auto-saving, then save on demand.
+* **Preview First (No Auto-Save) & Passthrough:** Displays incoming `IMAGE` or `SVG` inputs inside the node from an in-memory `float32` CPU buffer without writing to `ComfyUI/output/` until you click **Save**, while passing `images` and `svg` through downstream.
+* **Multi-Format Export (8 Formats):** Supports **PNG** (`8-bit` / `16-bit`, `auto`/`RGB`/`RGBA`/`grayscale`), **JPG** (`Q 1–100`), **WebP** (`Lossless` / `Q 1–100`), **AVIF** (`Bit`, `CS`, `CRF`, `still images`/`animated` with `FPS`/`Loop`), **EXR** (`16-bit`/`32-bit float`, `sRGB`/`HDR`/`HDR PQ`/`linear sRGB`/`linear ACEScg`), **ICO** (`Multi 16–256` or single square sizes with transparent padding), **GIF** (animated batch export with `FPS`/`Loop` when 2+ frames are connected), and **SVG** (vector passthrough when `svg` is connected), delegating `PNG`/`EXR`/`AVIF` to ComfyUI's native `SaveImageAdvanced` when available.
+* **Workflow Metadata Embedding (`WF: ON / OFF`):** Embeds ComfyUI `workflow` and `prompt` metadata by default into PNG (`tEXt` chunks for both 8-bit & 16-bit), WebP/JPG (ComfyUI-compatible EXIF), AVIF, and SVG (`<metadata>`), respecting `--disable-metadata`.
+* **Batch Selector, Stepped Wheel Zoom & Pan:** Auto-shows a batch thumbnail strip with per-image checkboxes (`All`/`None`), `💾 #N` single save, `💾 Save All / Save Sel`, browser download (`⬇`), checkerboard background (`▦`), stepped mouse-wheel zoom (`Fit`–`1600%`, capture-phase safe in both Nodes 1.0 & Nodes 2.0), drag-to-pan, double-click `Fit ⇔ 1:1`, and post-save `▶ Open` / `📁 Folder` buttons.
+* **Outputs:** `images`, `svg`.
+
 ---
 
 ### Video (`jvX / Video`)
 
-#### 15. `jvX-Video Studio` (`jvX_VideoStudio`)
+#### 16. `jvX-Video Studio` (`jvX_VideoStudio`)
 An interactive multi-layer non-linear video, image, text, and audio timeline editor directly inside a ComfyUI node.
 * **Multi-Track Video/Image/Text & Audio Timeline:** Freely arrange video, image, and text clips across `V1` (Base) and dynamic `V2 / V3...` overlay tracks (`+ V-Layer`), drag the `⋮⋮` track handle to reorder layer stacking (top = background, bottom = foreground), and mix original video audio (`A0 Orig`) with custom BGM / SFX / voiceover layers (`A1 / A2...`, `+ Audio`) with real-time waveform rendering.
 * **Live Multi-Layer Canvas Compositor & Direct Manipulation:** Real-time preview monitor supporting **14 blend modes** (`Normal`, `Multiply`, `Screen`, `Add`, `Overlay`, `Soft Light`, `Hard Light`, `Darken`, `Lighten`, `Color Dodge`, `Color Burn`, `Difference`, `Exclusion`, `Subtract`), per-clip opacity, scale, and X/Y positioning—click clips directly on the preview canvas to select, drag to move, and drag the 4 corner handles to resize.

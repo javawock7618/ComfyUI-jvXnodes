@@ -20,7 +20,7 @@
 
 ---
 
-## 収録ノード一覧（全 15 ノード）
+## 収録ノード一覧（全 16 ノード）
 
 ### Loaders（`jvX / Loaders`）
 
@@ -139,11 +139,20 @@ ComfyUI ネイティブの `Create Video` と `Save Video` を 1 ノードに統
 * **ネイティブ準拠の各種エンコード設定＆自動フォールバック：** 実行環境の ComfyUI ネイティブの `format`（コンテナ）・`codec` 一覧を動的取得し、`bit_depth`（`auto` / `8` / `10`）、`color_space`（`sRGB` / `HDR` / `HDR PQ`）、`chroma_subsampling`（`auto` / `444` / `422` / `420`）に対応。HDR・10-bit・4:4:4・ProRes・VP9・WebM や GPU 非対応環境ではネイティブ `save_to` や PyAV / ffmpeg / OpenCV へ自動フォールバックします。
 * **ノード内プレビュー＆クイック起動：** 保存した動画をノード内でそのまま再生でき、外部プレイヤー起動や保存先フォルダを開くボタンも備えています。
 
+
+#### 15. `jvX-Image Saver`（`jvX_ImageSaver`）
+ComfyUI ネイティブの `Save Image (Advanced)` をベースにした、プレビュー優先の画像・ベクター確認＆マルチフォーマット保存ノードです。
+* **まず保存せずプレビュー＆パススルー出力：** 実行時は `ComfyUI/output/` へ自動保存せず、元精度（`float32` CPU バッファ）のままオンメモリキャッシュでプレビュー表示し、保存ボタンを押したときだけ書き出します（`images` / `svg` をそのまま下流へパススルー出力）。
+* **全 8 形式のマルチフォーマット書き出し：** **PNG**（`8-bit` / `16-bit`、`auto`/`RGB`/`RGBA`/`grayscale`）、**JPG**（`Q 1–100`）、**WebP**（`Lossless` / `Q 1–100`）、**AVIF**（`Bit`・`CS`・`CRF`・`still images`/`animated`）、**EXR**（`16-bit`/`32-bit float`・色空間指定）、**ICO**（`Multi 16–256` および単一サイズ、透過センタリング正方形化対応）、**GIF**（2 枚以上のバッチ入力時に `FPS`/`Loop` 指定でアニメーション GIF 書き出し）、**SVG**（`svg` ベクター入力時にプレビュー＆パススルー保存）に対応。`PNG`/`EXR`/`AVIF` は ComfyUI ネイティブの `SaveImageAdvanced` へ優先委譲します。
+* **ワークフロー埋め込み（`WF: ON / OFF`）：** 既定で有効。PNG（8-bit / 16-bit どちらも `tEXt` チャンク）、WebP・JPG（ComfyUI 互換 EXIF）、AVIF、SVG（`<metadata>`）へ `workflow` / `prompt` を埋め込みます（`--disable-metadata` 起動時は自動スキップ）。
+* **バッチ選択・段階ホイールズーム＆ドラッグパン：** 複数枚バッチ時はサムネイルストリップと個別チェック（`All`/`None`）を表示し、表示中の 1 枚保存（`💾 #N`）・選択一括保存（`💾 Save All / Save Sel`）・ブラウザ直接ダウンロード（`⬇`）に対応。透過確認用市松背景（`▦`）、Nodes 1.0 / 2.0 両対応のホイール段階ズーム（`Fit`〜`1600%`）・ドラッグパン移動・ダブルクリック `Fit ⇔ 1:1`、保存後の `▶ Open` / `📁 Folder` ボタンを備えています。
+* **出力：** `images`, `svg`。
+
 ---
 
 ### Video（`jvX / Video`）
 
-#### 15. `jvX-Video Studio`（`jvX_VideoStudio`）
+#### 16. `jvX-Video Studio`（`jvX_VideoStudio`）
 ComfyUI ノード内で完結する、マルチレイヤー対応のノンリニア動画・画像・テキスト・音声タイムライン編集ノードです。
 * **マルチトラック映像・画像・テキスト＆音声タイムライン：** `V1`（ベース）および動的に追加できる `V2 / V3...`（オーバーレイ：`+ V-Layer`）トラックへ動画・画像・テキストを自由に配置でき、`⋮⋮` ハンドルのドラッグでレイヤーの前後順（上＝背景、下＝前面）を直感的に並び替えられます。元動画音声（`A0 Orig`）に加え、BGM・効果音・ボイスなどのカスタム音声レイヤー（`A1 / A2...`：`+ Audio`）を波形表示付きでミキシング可能です。
 * **リアルタイム合成プレビュー＆画面上の直接操作：** **14 種類のブレンドモード**（`Normal`, `Multiply`, `Screen`, `Add`, `Overlay`, `Soft Light`, `Hard Light`, `Darken`, `Lighten`, `Color Dodge`, `Color Burn`, `Difference`, `Exclusion`, `Subtract`）と不透明度・拡大縮小・位置調整を即時反映。プレビューモニター上のオブジェクトをクリックで選択、ドラッグで位置移動、四隅ハンドルで拡大縮小できます。
