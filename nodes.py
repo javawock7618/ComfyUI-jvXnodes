@@ -8982,6 +8982,77 @@ def _inspect_hf_repo(raw_url: str, token: str = "", revision: str = "main") -> d
     }
 
 
+_HF_HTTP_SEGMENT_BYTES = 64 * 1024 * 1024  # 64 MiB Range segments (avoids single-stream 2 GiB caps)
+_HF_HTTP_READ_BYTES = 1024 * 1024           # 1 MiB inner read buffer for responsive cancel
+_HF_STALL_TIMEOUT_SEC = 45.0                # Auto-kill & fallback if 0 bytes progress for 45s
+_HF_HTTP_MAX_RETRIES = 5
+
+
+def _hf_make_staging_dir(target_dir: str, repo_id: str, file_path: str) -> tuple[str, str]:
+    """Create a Windows MAX_PATH-safe staging directory inside target_dir/.jvx_hf_staging."""
+    staging_root = os.path.join(target_dir, ".jvx_hf_staging")
+    raw_slug = "".join(
+        ch if ch.isalnum() or ch in ("_", "-") else "_"
+        for ch in f"{repo_id}_{os.path.basename(file_path)}"
+    )[:80]
+    cand = os.path.join(staging_root, raw_slug)
+    if len(cand) > 150:
+        import hashlib
+        digest = hashlib.sha1(f"{repo_id}:{file_path}".encode("utf-8", errors="ignore")).hexdigest()[:16]
+        cand = os.path.join(staging_root, digest)
+    return staging_root, cand
+
+
+def _terminate_proc_tree(proc) -> None:
+    """Forcefully terminate a subprocess and all its children (Windows hf.exe / cmd shim safe)."""
+    import subprocess
+
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception:
+        return
+
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+        except Exception:
+            pass
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=3)
+    except Exception:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+        except Exception:
+            pass
+
+
+def _finalize_downloaded_file(src_path: str, dest_path: str) -> None:
+    """Atomically move src_path onto dest_path, overwriting any existing target safely."""
+    import shutil
+
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    try:
+        os.replace(src_path, dest_path)
+        return
+    except OSError:
+        pass
+    if os.path.isfile(dest_path):
+        os.remove(dest_path)
+    shutil.move(src_path, dest_path)
+
+
 def _scan_staging_downloaded_bytes(staging_dir: str, rel_file_path: str) -> int:
     """Measure currently downloaded bytes from target file or Hugging Face .incomplete cache file."""
     best = 0
@@ -9039,6 +9110,59 @@ def _prune_hf_jobs() -> None:
                 break
 
 
+def _make_safe_hf_opener():
+    """Build a urllib opener that strips Authorization when redirecting across origins
+    (e.g. huggingface.co -> S3/CloudFront/Xet CDN presigned URLs), while preserving Range."""
+    import urllib.request
+    from urllib.parse import urlparse
+
+    class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+            if new_req is None:
+                return None
+            old_p = urlparse(req.full_url)
+            new_p = urlparse(newurl)
+            if (old_p.scheme.lower(), old_p.netloc.lower()) != (new_p.scheme.lower(), new_p.netloc.lower()):
+                new_req.remove_header("Authorization")
+                if hasattr(new_req, "headers"):
+                    for k in list(new_req.headers.keys()):
+                        if k.lower() == "authorization":
+                            del new_req.headers[k]
+                if hasattr(new_req, "unredirected_hdrs"):
+                    for k in list(new_req.unredirected_hdrs.keys()):
+                        if k.lower() == "authorization":
+                            del new_req.unredirected_hdrs[k]
+            return new_req
+
+    return urllib.request.build_opener(_SafeRedirectHandler())
+
+
+def _parse_content_range_total(header_val: str) -> int:
+    """Extract total byte length from 'Content-Range: bytes start-end/total'."""
+    if not header_val:
+        return 0
+    s = str(header_val).strip()
+    if "/" not in s:
+        return 0
+    tail = s.split("/", 1)[1].strip()
+    if tail.isdigit():
+        return int(tail)
+    return 0
+
+
+def _sleep_cancelable(seconds: float, cancel_ev: _threading.Event) -> bool:
+    """Sleep up to `seconds`, returning True immediately if cancelled."""
+    import time as _time
+
+    end_t = _time.perf_counter() + max(0.0, float(seconds))
+    while _time.perf_counter() < end_t:
+        if cancel_ev.is_set():
+            return True
+        _time.sleep(min(0.2, max(0.01, end_t - _time.perf_counter())))
+    return cancel_ev.is_set()
+
+
 def _download_via_http_stream(
     job_id: str,
     repo_id: str,
@@ -9049,78 +9173,269 @@ def _download_via_http_stream(
     token: str,
     expected_size: int,
     cancel_ev: _threading.Event,
+    segment_bytes: int = _HF_HTTP_SEGMENT_BYTES,
+    max_retries: int = _HF_HTTP_MAX_RETRIES,
+    t0: float | None = None,
+    _resolve_url_override: str = "",
 ) -> str:
-    """Range-resumable HTTP fallback when neither hf CLI nor huggingface_hub is installed."""
+    """Segmented Range-resumable HTTP downloader (64 MiB chunks by default).
+    Avoids single-stream 2 GiB (2,147,483,648-byte) proxy/AV/hf_xet/hf_transfer stalls,
+    strips Authorization on cross-origin CDN redirects, retries transient failures with
+    fresh URL resolution, and verifies final exact file size before replacing dest_path."""
     from urllib.parse import quote
     import time as _time
+    import urllib.error
     import urllib.request
 
-    raw_prefix = "" if repo_type == "model" else ("datasets/" if repo_type == "dataset" else "spaces/")
-    url = f"https://huggingface.co/{raw_prefix}{repo_id}/resolve/{quote(revision, safe='')}/{quote(file_path, safe='/')}"
+    if t0 is None:
+        t0 = _time.perf_counter()
+
+    if _resolve_url_override:
+        url = _resolve_url_override
+    else:
+        raw_prefix = "" if repo_type == "model" else ("datasets/" if repo_type == "dataset" else "spaces/")
+        url = f"https://huggingface.co/{raw_prefix}{repo_id}/resolve/{quote(revision, safe='')}/{quote(file_path, safe='/')}"
+
     part_path = dest_path + ".part"
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    opener = _make_safe_hf_opener()
+    seg_size = max(1, int(segment_bytes))
+    read_size = max(1024, min(_HF_HTTP_READ_BYTES, seg_size))
 
     existing = os.path.getsize(part_path) if os.path.isfile(part_path) else 0
-    headers = {"User-Agent": "ComfyUI-jvXnodes/hf-downloader"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    if existing > 0:
-        headers["Range"] = f"bytes={existing}-"
+    total = max(0, int(expected_size or 0))
+    if total > 0 and existing > total:
+        print(f"[jvX-HF Downloader] Existing .part ({existing:,} bytes) exceeds expected size ({total:,} bytes); restarting cleanly.")
+        try:
+            os.remove(part_path)
+        except OSError:
+            pass
+        existing = 0
 
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        status = getattr(resp, "status", 200)
-        if status == 206:
-            mode = "ab"
-            done = existing
-            clen = int(resp.headers.get("Content-Length") or 0)
-            total = (existing + clen) if clen > 0 else expected_size
-        else:
-            mode = "wb"
-            done = 0
-            clen = int(resp.headers.get("Content-Length") or 0)
-            total = clen if clen > 0 else expected_size
+    if total > 0 and existing == total:
+        _finalize_downloaded_file(part_path, dest_path)
+        return "done"
 
-        t_last = _time.perf_counter()
+    done = existing
+    t_last = _time.perf_counter()
+    bytes_last = done
+    speed_ema = 0.0
+    retries = 0
+    server_supports_range = True
+
+    def _emit_progress(force: bool = False):
+        nonlocal t_last, bytes_last, speed_ema
+        now = _time.perf_counter()
+        dt = now - t_last
+        if (not force) and dt < 0.35:
+            return
+        if dt > 1e-3 and done >= bytes_last:
+            inst_speed = (done - bytes_last) / dt
+            speed_ema = inst_speed if speed_ema <= 0 else (speed_ema * 0.65 + inst_speed * 0.35)
+        rem = max(0, total - done) if total > 0 else 0
+        eta = (rem / speed_ema) if (speed_ema > 1.0 and rem > 0) else 0.0
+        prog = min(0.999, float(done) / float(total)) if total > 0 else 0.0
+        _update_hf_job(
+            job_id,
+            downloaded_bytes=int(done),
+            total_bytes=int(total),
+            progress=round(prog, 4),
+            speed_bps=round(speed_ema, 1),
+            eta_sec=round(eta, 1),
+            elapsed=round(now - t0, 1),
+        )
+        t_last = now
         bytes_last = done
-        speed_ema = 0.0
 
-        with open(part_path, mode) as fp:
-            while True:
-                if cancel_ev.is_set():
-                    return "cancelled"
-                chunk = resp.read(1024 * 1024)
-                if not chunk:
+    print(
+        f"[jvX-HF Downloader] Segmented HTTP download: {repo_id}/{file_path} "
+        f"(start={done:,} bytes, total={total:,} bytes, segment={seg_size // (1024 * 1024) or 1} MiB)"
+    )
+
+    while True:
+        if cancel_ev.is_set():
+            return "cancelled"
+        if total > 0 and done >= total:
+            break
+
+        headers = {"User-Agent": "ComfyUI-jvXnodes/hf-downloader"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        if server_supports_range:
+            seg_end = min(total - 1, done + seg_size - 1) if total > 0 else (done + seg_size - 1)
+            headers["Range"] = f"bytes={done}-{seg_end}"
+
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with opener.open(req, timeout=45) as resp:
+                status = int(getattr(resp, "status", 200))
+                cr_total = _parse_content_range_total(resp.headers.get("Content-Range") or "")
+                linked_size_hdr = str(resp.headers.get("X-Linked-Size") or "").strip()
+                if cr_total > 0:
+                    total = cr_total
+                elif linked_size_hdr.isdigit() and int(linked_size_hdr) > 0:
+                    total = int(linked_size_hdr)
+
+                if status == 206:
+                    mode = "ab" if done > 0 else "wb"
+                    seg_bytes_read = 0
+                    with open(part_path, mode) as fp:
+                        while True:
+                            if cancel_ev.is_set():
+                                return "cancelled"
+                            chunk = resp.read(read_size)
+                            if not chunk:
+                                break
+                            try:
+                                fp.write(chunk)
+                            except OSError as disk_err:
+                                raise RuntimeError(
+                                    f"Disk write error at {done:,} bytes ({disk_err}). "
+                                    f"Check free space, permissions, filesystem limits, or antivirus locks."
+                                ) from disk_err
+                            done += len(chunk)
+                            seg_bytes_read += len(chunk)
+                            _emit_progress(force=False)
+                        fp.flush()
+                    if seg_bytes_read == 0:
+                        raise RuntimeError(f"Empty HTTP 206 segment at byte offset {done:,}.")
+                    retries = 0
+                    _emit_progress(force=True)
+                    if total > 0 and done >= total:
+                        break
+                    continue
+
+                if status == 200:
+                    # Server ignored Range and returned the full body
+                    server_supports_range = False
+                    clen = int(resp.headers.get("Content-Length") or 0)
+                    if clen > 0:
+                        total = clen
+                    done = 0
+                    bytes_last = 0
+                    with open(part_path, "wb") as fp:
+                        while True:
+                            if cancel_ev.is_set():
+                                return "cancelled"
+                            chunk = resp.read(read_size)
+                            if not chunk:
+                                break
+                            try:
+                                fp.write(chunk)
+                            except OSError as disk_err:
+                                raise RuntimeError(
+                                    f"Disk write error at {done:,} bytes ({disk_err}). "
+                                    f"Check free space, permissions, filesystem limits, or antivirus locks."
+                                ) from disk_err
+                            done += len(chunk)
+                            _emit_progress(force=False)
+                        fp.flush()
+                    _emit_progress(force=True)
+                    if total > 0 and done < total:
+                        server_supports_range = True
+                        raise RuntimeError(f"Stream ended early at {done:,} / {total:,} bytes.")
                     break
-                fp.write(chunk)
-                done += len(chunk)
-                now = _time.perf_counter()
-                dt = now - t_last
-                if dt >= 0.35:
-                    inst_speed = (done - bytes_last) / max(1e-3, dt)
-                    speed_ema = inst_speed if speed_ema <= 0 else (speed_ema * 0.65 + inst_speed * 0.35)
-                    rem = max(0, total - done) if total > 0 else 0
-                    eta = (rem / speed_ema) if (speed_ema > 1.0 and rem > 0) else 0.0
-                    prog = min(0.999, float(done) / float(total)) if total > 0 else 0.0
-                    _update_hf_job(
-                        job_id,
-                        downloaded_bytes=int(done),
-                        total_bytes=int(total),
-                        progress=round(prog, 4),
-                        speed_bps=round(speed_ema, 1),
-                        eta_sec=round(eta, 1),
-                    )
-                    t_last = now
-                    bytes_last = done
+
+                raise RuntimeError(f"Unexpected HTTP status {status} at byte offset {done:,}.")
+
+        except urllib.error.HTTPError as he:
+            code = int(getattr(he, "code", 0) or 0)
+            if code == 416:
+                cr_tot = _parse_content_range_total(he.headers.get("Content-Range") or "") if he.headers else 0
+                if cr_tot > 0:
+                    total = cr_tot
+                if total > 0 and done >= total:
+                    break
+                if os.path.isfile(part_path):
+                    try:
+                        os.remove(part_path)
+                    except OSError:
+                        pass
+                done = 0
+                bytes_last = 0
+                retries += 1
+                if retries > max_retries:
+                    raise RuntimeError(f"HTTP 416 Range mismatch persisted after {max_retries} retries.") from he
+                continue
+            if code in (401, 403, 404):
+                raise RuntimeError(
+                    f"HTTP {code} downloading {repo_id}/{file_path} at offset {done:,} bytes. "
+                    f"Check repo access / HF Token."
+                ) from he
+            retries += 1
+            wait_sec = min(12.0, float(2 ** min(retries - 1, 3)))
+            print(
+                f"[jvX-HF Downloader] HTTP {code} at {done:,} bytes "
+                f"(retry {retries}/{max_retries} in {wait_sec:.0f}s)..."
+            )
+            if retries > max_retries:
+                raise RuntimeError(
+                    f"HTTP {code} persisted at byte offset {done:,} / {total:,} after {max_retries} retries."
+                ) from he
+            if _sleep_cancelable(wait_sec, cancel_ev):
+                return "cancelled"
+
+        except RuntimeError as rt_err:
+            if "Disk write error" in str(rt_err):
+                raise
+            retries += 1
+            wait_sec = min(12.0, float(2 ** min(retries - 1, 3)))
+            print(
+                f"[jvX-HF Downloader] {rt_err} (retry {retries}/{max_retries} in {wait_sec:.0f}s)..."
+            )
+            if retries > max_retries:
+                raise
+            if _sleep_cancelable(wait_sec, cancel_ev):
+                return "cancelled"
+
+        except Exception as net_err:
+            retries += 1
+            wait_sec = min(12.0, float(2 ** min(retries - 1, 3)))
+            print(
+                f"[jvX-HF Downloader] Network error at {done:,} bytes: {net_err} "
+                f"(retry {retries}/{max_retries} in {wait_sec:.0f}s)..."
+            )
+            if retries > max_retries:
+                raise RuntimeError(
+                    f"Download failed at {done:,} / {total:,} bytes after {max_retries} retries: {net_err}"
+                ) from net_err
+            if _sleep_cancelable(wait_sec, cancel_ev):
+                return "cancelled"
 
     if cancel_ev.is_set():
         return "cancelled"
-    os.replace(part_path, dest_path)
+
+    actual_size = os.path.getsize(part_path) if os.path.isfile(part_path) else 0
+    if total > 0 and actual_size != total:
+        raise RuntimeError(
+            f"Incomplete file: received {actual_size:,} bytes, expected {total:,} bytes."
+        )
+
+    _finalize_downloaded_file(part_path, dest_path)
     return "done"
 
 
+def _is_non_retryable_hf_error(err_text: str) -> bool:
+    low = str(err_text or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "401",
+            "403",
+            "404",
+            "unauthorized",
+            "gatedrepo",
+            "gated repo",
+            "repositorynotfound",
+            "repository not found",
+            "invalid token",
+            "access denied",
+        )
+    )
+
+
 def _execute_single_hf_job(job_id: str) -> None:
-    import importlib.util
     import shutil
     import subprocess
     import time as _time
@@ -9152,25 +9467,23 @@ def _execute_single_hf_job(job_id: str) -> None:
     else:
         dest_path = os.path.join(target_dir, os.path.basename(file_path))
 
-    safe_slug = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in f"{repo_id}_{os.path.basename(file_path)}")[:80]
-    staging_root = os.path.join(target_dir, ".jvx_hf_staging")
-    staging_dir = os.path.join(staging_root, safe_slug)
-    os.makedirs(staging_dir, exist_ok=True)
-
+    staging_root, staging_dir = _hf_make_staging_dir(target_dir, repo_id, file_path)
     cli_exe, cli_label = _find_hf_cli_executable()
-    has_hub = importlib.util.find_spec("huggingface_hub") is not None
-    has_transfer = importlib.util.find_spec("hf_transfer") is not None
 
     _update_hf_job(
         job_id,
         status="running",
-        backend=cli_label if cli_exe else ("huggingface_hub" if has_hub else "HTTP stream"),
+        backend=cli_label if cli_exe else "HTTP Range (64MB)",
         dest_path=dest_path,
         elapsed=0.0,
     )
 
     try:
+        need_http_fallback = not bool(cli_exe)
+        fallback_reason = ""
+
         if cli_exe:
+            os.makedirs(staging_dir, exist_ok=True)
             cmd = [
                 cli_exe,
                 "download",
@@ -9187,8 +9500,10 @@ def _execute_single_hf_job(job_id: str) -> None:
             env = os.environ.copy()
             if eff_token:
                 env["HF_TOKEN"] = eff_token
-            if has_transfer:
-                env["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+            # Disable hf_xet by default to prevent 2 GiB (2,147,483,648-byte) stalls on Windows,
+            # and do NOT force HF_HUB_ENABLE_HF_TRANSFER=1. Users can explicitly set HF_HUB_DISABLE_XET=0 to opt in.
+            env.setdefault("HF_HUB_DISABLE_XET", "1")
+            env.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
             env["HF_HUB_DISABLE_TELEMETRY"] = "1"
             env["PYTHONIOENCODING"] = "utf-8"
 
@@ -9213,6 +9528,7 @@ def _execute_single_hf_job(job_id: str) -> None:
                                 err_lines.append(txt)
                                 if len(err_lines) > 30:
                                     err_lines.pop(0)
+                                print(f"[jvX-HF Downloader/{cli_label}] {txt}")
                 except Exception:
                     pass
 
@@ -9223,27 +9539,33 @@ def _execute_single_hf_job(job_id: str) -> None:
 
             t_last = _time.perf_counter()
             bytes_last = _scan_staging_downloaded_bytes(staging_dir, file_path)
+            t_last_progress = t_last
             speed_ema = 0.0
+            stalled = False
 
             while proc.poll() is None:
                 if cancel_ev.is_set():
-                    try:
-                        proc.terminate()
-                        proc.wait(timeout=3)
-                    except Exception:
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
+                    _terminate_proc_tree(proc)
                     _update_hf_job(job_id, status="cancelled", speed_bps=0.0, eta_sec=0.0, elapsed=round(_time.perf_counter() - t0, 1))
                     return
                 _time.sleep(0.4)
                 now = _time.perf_counter()
                 cur_bytes = _scan_staging_downloaded_bytes(staging_dir, file_path)
                 dt = max(1e-3, now - t_last)
-                if cur_bytes >= bytes_last:
+                if cur_bytes > bytes_last:
+                    t_last_progress = now
                     inst_sp = (cur_bytes - bytes_last) / dt
                     speed_ema = inst_sp if speed_ema <= 0 else (speed_ema * 0.65 + inst_sp * 0.35)
+                elif (now - t_last_progress) >= _HF_STALL_TIMEOUT_SEC:
+                    stalled = True
+                    fallback_reason = (
+                        f"{cli_label} stalled at {cur_bytes:,} bytes for {_HF_STALL_TIMEOUT_SEC:.0f}s"
+                    )
+                    print(f"[jvX-HF Downloader] {fallback_reason}; killing process tree and falling back to 64 MiB Range HTTP.")
+                    _terminate_proc_tree(proc)
+                    break
+                else:
+                    speed_ema = 0.0 if (now - t_last_progress) > 4.0 else (speed_ema * 0.65)
                 t_last = now
                 bytes_last = cur_bytes
                 rem = max(0, expected_size - cur_bytes) if expected_size > 0 else 0
@@ -9265,83 +9587,57 @@ def _execute_single_hf_job(job_id: str) -> None:
                 _update_hf_job(job_id, status="cancelled", speed_bps=0.0, eta_sec=0.0, elapsed=round(_time.perf_counter() - t0, 1))
                 return
 
-            if proc.returncode != 0:
+            if stalled:
+                need_http_fallback = True
+            elif proc.returncode != 0:
                 err_msg = " | ".join(err_lines[-3:]) if err_lines else f"{cli_label} exited with code {proc.returncode}"
-                raise RuntimeError(err_msg)
+                if _is_non_retryable_hf_error(err_msg):
+                    raise RuntimeError(err_msg)
+                fallback_reason = f"{cli_label} failed ({err_msg})"
+                print(f"[jvX-HF Downloader] {fallback_reason}; falling back to 64 MiB Range HTTP.")
+                need_http_fallback = True
+            else:
+                staged_file = os.path.join(staging_dir, *file_path.split("/"))
+                if not os.path.isfile(staged_file):
+                    fallback_reason = f"{cli_label} finished but output file was missing in staging dir"
+                    print(f"[jvX-HF Downloader] {fallback_reason}; falling back to 64 MiB Range HTTP.")
+                    need_http_fallback = True
+                else:
+                    staged_size = os.path.getsize(staged_file)
+                    if expected_size > 0 and staged_size != expected_size:
+                        fallback_reason = (
+                            f"{cli_label} returned truncated file ({staged_size:,} / {expected_size:,} bytes)"
+                        )
+                        print(f"[jvX-HF Downloader] {fallback_reason}; falling back to 64 MiB Range HTTP.")
+                        need_http_fallback = True
+                    else:
+                        _finalize_downloaded_file(staged_file, dest_path)
+                        try:
+                            shutil.rmtree(staging_dir, ignore_errors=True)
+                            _cleanup_empty_dirs(staging_root, target_dir)
+                        except Exception:
+                            pass
 
-            staged_file = os.path.join(staging_dir, *file_path.split("/"))
-            if not os.path.isfile(staged_file):
-                raise RuntimeError("Download completed but output file was not found in staging directory.")
+            if need_http_fallback:
+                with _HF_DL_LOCK:
+                    if job_id in _HF_DL_JOBS:
+                        _HF_DL_JOBS[job_id]["proc"] = None
+                try:
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+                    _cleanup_empty_dirs(staging_root, target_dir)
+                except Exception:
+                    pass
 
-            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-            shutil.move(staged_file, dest_path)
-            try:
-                shutil.rmtree(staging_dir, ignore_errors=True)
-                _cleanup_empty_dirs(staging_root, target_dir)
-            except Exception:
-                pass
-
-        elif has_hub:
-            import huggingface_hub
-
-            done_flag = _threading.Event()
-
-            def _monitor():
-                t_l = _time.perf_counter()
-                b_l = _scan_staging_downloaded_bytes(staging_dir, file_path)
-                sp = 0.0
-                while not done_flag.is_set() and not cancel_ev.is_set():
-                    _time.sleep(0.45)
-                    now = _time.perf_counter()
-                    cb = _scan_staging_downloaded_bytes(staging_dir, file_path)
-                    dt = max(1e-3, now - t_l)
-                    if cb >= b_l:
-                        inst = (cb - b_l) / dt
-                        sp = inst if sp <= 0 else (sp * 0.65 + inst * 0.35)
-                    t_l = now
-                    b_l = cb
-                    rem = max(0, expected_size - cb) if expected_size > 0 else 0
-                    eta = (rem / sp) if (sp > 1.0 and rem > 0) else 0.0
-                    prog = min(0.999, float(cb) / float(expected_size)) if expected_size > 0 else 0.0
-                    _update_hf_job(
-                        job_id,
-                        downloaded_bytes=int(cb),
-                        progress=round(prog, 4),
-                        speed_bps=round(sp, 1),
-                        eta_sec=round(eta, 1),
-                        elapsed=round(now - t0, 1),
-                    )
-
-            m_th = _threading.Thread(target=_monitor, daemon=True)
-            m_th.start()
-            try:
-                dl_path = huggingface_hub.hf_hub_download(
-                    repo_id=repo_id,
-                    filename=file_path,
-                    revision=revision,
-                    repo_type=repo_type if repo_type != "model" else None,
-                    local_dir=staging_dir,
-                    token=eff_token or None,
-                )
-            finally:
-                done_flag.set()
-                m_th.join(timeout=2)
-
-            if cancel_ev.is_set():
-                _update_hf_job(job_id, status="cancelled", speed_bps=0.0, eta_sec=0.0, elapsed=round(_time.perf_counter() - t0, 1))
-                return
-
-            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-            shutil.move(dl_path, dest_path)
-            try:
-                shutil.rmtree(staging_dir, ignore_errors=True)
-                _cleanup_empty_dirs(staging_root, target_dir)
-            except Exception:
-                pass
-
-        else:
+        if need_http_fallback:
+            _update_hf_job(
+                job_id,
+                backend="HTTP Range (64MB)",
+                speed_bps=0.0,
+                eta_sec=0.0,
+                error="",
+            )
             res = _download_via_http_stream(
-                job_id, repo_id, repo_type, file_path, revision, dest_path, eff_token, expected_size, cancel_ev
+                job_id, repo_id, repo_type, file_path, revision, dest_path, eff_token, expected_size, cancel_ev, t0=t0
             )
             if res == "cancelled":
                 _update_hf_job(job_id, status="cancelled", speed_bps=0.0, eta_sec=0.0, elapsed=round(_time.perf_counter() - t0, 1))
@@ -9349,7 +9645,7 @@ def _execute_single_hf_job(job_id: str) -> None:
 
         final_size = os.path.getsize(dest_path) if os.path.isfile(dest_path) else expected_size
         elapsed_final = round(_time.perf_counter() - t0, 1)
-        print(f"[jvX-HF Downloader] Downloaded {repo_id}/{file_path} -> {dest_path} ({final_size} bytes in {elapsed_final}s)")
+        print(f"[jvX-HF Downloader] Downloaded {repo_id}/{file_path} -> {dest_path} ({final_size:,} bytes in {elapsed_final}s)")
         _update_hf_job(
             job_id,
             status="done",
@@ -9596,10 +9892,7 @@ def _register_hf_downloader_routes():
                     pass
             proc_to_kill = job.get("proc")
         if proc_to_kill is not None and proc_to_kill.poll() is None:
-            try:
-                proc_to_kill.terminate()
-            except Exception:
-                pass
+            _terminate_proc_tree(proc_to_kill)
         return web.json_response({"ok": True, "jobs": _snapshot_hf_jobs()})
 
     @routes.post("/jvx_hf_downloader/clear")

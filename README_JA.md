@@ -66,7 +66,7 @@ ComfyUI の生成キューをブロックせず、ワークフローを切り替
 * **フローティング表示 ＆ 上部 Actionbar ドッキング：** ヘッダーを ComfyUI 上部 Actionbar に表示される **`Dock left`** / **`Dock right`** へドラッグ＆ドロップ（または **`—`** ボタン／**`Alt+Shift+H`**）すると、進捗と速度を表示するコンパクトな `🤗` ステータスバーとして格納できます。格納状態から外へドラッグすると再びフローティング表示に戻ります。
 * **自動消去トリガーノード：** ノード検索メニューから `jvX-HF Downloader` を追加するとパネルを開いてトリガーノード自体は自動削除されるため、キャンバスやワークフローを汚しません（Frontend 1.61+ のゴースト配置状態による自動パン暴発も確実に防止します）。
 * **リポジトリ閲覧 ＆ 保存先フォルダ自動推定：** Hugging Face の URL（`owner/repo` や `blob` / `resolve` / `tree` リンク）を貼るだけで、メタデータ・Gated/ライセンスバッジ・折りたたみ式 Model Card（`README.md`）・ファイル一覧を取得できます。`Models Only` 絞り込み、キーワード検索、複数ファイル選択に対応し、各ファイルの最適な ComfyUI モデルフォルダ（`diffusion_models` / `checkpoints` / `loras` / `vae` / `text_encoders` / `controlnet` 等、`extra_model_paths` やサブフォルダ指定にも対応）を自動提案します。
-* **バックグラウンドキュー ＆ 高速エンジン自動選択：** バックグラウンドスレッドで順次ダウンロードするため、実行中にワークフロー生成やタブ切替を自由に行えます。**`hf` CLI / `huggingface-cli`**（`hf_xet` / `hf_transfer` 併用）を優先使用し、未導入時は `huggingface_hub` や Range レジューム対応 HTTP ストリームへ自動フォールバック。Gated/Private リポジトリ向け HF Token 保存（`🔑`）、キャンセル＆再開、完了後の `📁 Folder` 開くボタン、ComfyUI モデル一覧の自動リフレッシュ（`🔄 Models`）を備えています。
+* **バックグラウンドキュー ＆ 2 GiB 超停滞対策マルチエンジン：** バックグラウンドスレッドで順次ダウンロードするため、実行中にワークフロー生成やタブ切替を自由に行えます。**`hf` CLI / `huggingface-cli`** を既定で `HF_HUB_DISABLE_XET=1` 付きで起動して Windows 環境での `hf_xet` 2 GiB 境界ハングを防止（`HF_HUB_DISABLE_XET=0` で明示有効化可能）し、45 秒停滞ウォッチドッグ＆64 MiB 分割 Range レジューム HTTP ストリームへの自動フォールバック（別オリジンリダイレクト時の `Authorization` 自動除去・プロセスツリー単位の確実なキャンセル対応）、Gated/Private 向け HF Token 保存（`🔑`）、完了後の `📁 Folder` 開くボタン、ComfyUI モデル一覧の自動リフレッシュ（`🔄 Models`）を備えています。
 
 ---
 
