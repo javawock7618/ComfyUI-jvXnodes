@@ -3007,6 +3007,7 @@ def _save_prompt_list_row(
     prompts: list[str],
     results: list[str] | None = None,
     mode: str = "append",
+    row_index: int | None = None,
 ) -> int:
     import csv
 
@@ -3026,7 +3027,24 @@ def _save_prompt_list_row(
         record = [clean_title] + clean_prompts
     os.makedirs(os.path.dirname(full_path), exist_ok=True)
 
-    if m == "append" and os.path.isfile(full_path) and os.path.getsize(full_path) > 0:
+    if m == "rewrite":
+        if not full_path or not os.path.isfile(full_path):
+            raise FileNotFoundError("File not found")
+        raw_rows = []
+        with open(full_path, "r", encoding="utf-8-sig", newline="") as fp:
+            reader = csv.reader(fp, delimiter="\t")
+            for row in reader:
+                if not row or all(str(cell).strip() == "" for cell in row):
+                    continue
+                raw_rows.append([str(c) for c in row])
+        if row_index is None or row_index < 0 or row_index >= len(raw_rows):
+            raise IndexError("Row index out of range")
+        raw_rows[row_index] = record
+        with open(full_path, "w", encoding="utf-8", newline="") as fp:
+            writer = csv.writer(fp, delimiter="\t", lineterminator="\n", quoting=csv.QUOTE_MINIMAL)
+            for rec in raw_rows:
+                writer.writerow(rec)
+    elif m == "append" and os.path.isfile(full_path) and os.path.getsize(full_path) > 0:
         needs_nl = False
         try:
             with open(full_path, "rb") as rf:
@@ -3121,17 +3139,33 @@ def _register_prompt_list_routes():
         if not safe_name or not full_path:
             return web.json_response({"ok": False, "error": "Invalid filename"}, status=400)
 
+        row_idx = None
+        if mode == "rewrite":
+            try:
+                row_idx = int(payload.get("index"))
+            except (TypeError, ValueError):
+                return web.json_response({"ok": False, "error": "Invalid row index"}, status=400)
+            if not os.path.isfile(full_path):
+                return web.json_response({"ok": False, "error": "File not found"}, status=404)
+
         if mode == "new" and os.path.isfile(full_path):
             return web.json_response({"ok": False, "exists": True, "file": safe_name, "error": "File already exists"}, status=409)
 
         try:
-            row_count = _save_prompt_list_row(full_path, title, prompts, results=results, mode=mode)
-            return web.json_response({
+            row_count = _save_prompt_list_row(full_path, title, prompts, results=results, mode=mode, row_index=row_idx)
+            resp_data = {
                 "ok": True,
                 "file": safe_name,
                 "row_count": row_count,
                 "files": _list_prompt_list_files(),
-            })
+            }
+            if mode == "rewrite":
+                resp_data["rows"] = _read_prompt_list_rows(full_path)
+            return web.json_response(resp_data)
+        except FileNotFoundError:
+            return web.json_response({"ok": False, "error": "File not found"}, status=404)
+        except IndexError:
+            return web.json_response({"ok": False, "error": "Row index out of range"}, status=404)
         except Exception as e:
             return web.json_response({"ok": False, "error": str(e)}, status=500)
 

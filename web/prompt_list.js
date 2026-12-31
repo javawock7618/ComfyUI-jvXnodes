@@ -1139,7 +1139,7 @@ function attachPromptListHubUI(node) {
     rowDeleteBtn.style.color = "#f4bccb";
     fileRow2.append(lblEntry, rowSelect, rowLoadBtn, rowDeleteBtn);
 
-    // Row 3: Title input + Append + Save New
+    // Row 3: Title input + Append + Rewrite + Save New
     const fileRow3 = mkFileRow();
     const lblTitle = mkFileLbl("Title");
     const titleInput = document.createElement("input");
@@ -1159,8 +1159,9 @@ function attachPromptListHubUI(node) {
     titleInput.addEventListener("pointerdown", (e) => e.stopPropagation());
     titleInput.addEventListener("keydown", (e) => e.stopPropagation());
     const appendFileBtn = mkFileBtn("+ Append", "Append current prompts & LLM results as a new TSV row to selected file");
+    const rewriteFileBtn = mkFileBtn("Rewrite", "Overwrite selected row with current title, prompts & LLM results");
     const saveNewFileBtn = mkFileBtn("Save New", "Save current prompts & LLM results to a new .txt / .tsv file");
-    fileRow3.append(lblTitle, titleInput, appendFileBtn, saveNewFileBtn);
+    fileRow3.append(lblTitle, titleInput, appendFileBtn, rewriteFileBtn, saveNewFileBtn);
 
     fileBar.append(fileRow1, fileRow2, fileRow3);
 
@@ -1227,7 +1228,7 @@ function attachPromptListHubUI(node) {
             el.style.background = t.inputBg;
             el.style.border = `1px solid ${t.inputBorder}`;
         }
-        for (const b of [fileRefreshBtn, rowLoadBtn, appendFileBtn, saveNewFileBtn]) {
+        for (const b of [fileRefreshBtn, rowLoadBtn, appendFileBtn, rewriteFileBtn, saveNewFileBtn]) {
             b.style.background = t.btnBg;
             b.style.border = `1px solid ${t.btnBorder}`;
             b.style.color = t.btnText;
@@ -1856,6 +1857,8 @@ function attachPromptListHubUI(node) {
             rowLoadBtn.style.opacity = "0.5";
             rowDeleteBtn.disabled = true;
             rowDeleteBtn.style.opacity = "0.45";
+            rewriteFileBtn.disabled = true;
+            rewriteFileBtn.style.opacity = "0.45";
             return;
         }
         rowSelect.disabled = false;
@@ -1863,6 +1866,8 @@ function attachPromptListHubUI(node) {
         rowLoadBtn.style.opacity = "1";
         rowDeleteBtn.disabled = false;
         rowDeleteBtn.style.opacity = "1";
+        rewriteFileBtn.disabled = false;
+        rewriteFileBtn.style.opacity = "1";
         loadedFileRows.forEach((r, idx) => {
             const o = document.createElement("option");
             o.value = String(idx);
@@ -2127,6 +2132,59 @@ Overwrite it with the current prompt set?`,
         } catch (err) {
             console.warn(`[${EXT_NAME}] Append failed:`, err);
             flashFileBtn(appendFileBtn, "Error", "+ Append", 1100);
+        }
+    });
+
+    rewriteFileBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const targetFile = fileSelect.value || state.fileName || "";
+        const idx = parseInt(rowSelect.value, 10);
+        if (!targetFile || !Number.isFinite(idx) || idx < 0 || idx >= loadedFileRows.length) return;
+        const origRow = loadedFileRows[idx];
+        const origLabel = (origRow?.title || "").trim() || "(Untitled)";
+        const titleVal = (titleInput.value || "").trim() || (origRow?.title || "").trim() || `Row #${idx + 1}`;
+        const ok = await showPromptListConfirmModal({
+            title: "Overwrite Selected Row?",
+            message: `Overwrite row #${idx + 1}: "${origLabel}" in "${targetFile}" with the current prompts & LLM results?`,
+            confirmLabel: "Overwrite",
+            cancelLabel: "Cancel",
+            danger: true,
+            dialogType: "overwrite",
+        });
+        if (!ok) return;
+        const prompts = getCurrentPromptsList();
+        const results = getCurrentResultsList();
+        try {
+            const resp = await api.fetchApi("/jvx_prompt_list/save", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    file: targetFile,
+                    mode: "rewrite",
+                    index: idx,
+                    title: titleVal,
+                    prompts,
+                    results,
+                }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || !data?.ok) {
+                flashFileBtn(rewriteFileBtn, "Error", "Rewrite", 1100);
+                return;
+            }
+            state.fileName = data.file || targetFile;
+            state.fileTitle = titleVal;
+            titleInput.value = titleVal;
+            saveHubState(node, state);
+            if (Array.isArray(data.rows)) {
+                populateRowSelect(data.rows, Math.min(idx, Math.max(0, data.rows.length - 1)));
+            } else {
+                await refreshPromptFileList(state.fileName, idx);
+            }
+            flashFileBtn(rewriteFileBtn, "Rewritten!", "Rewrite");
+        } catch (err) {
+            console.warn(`[${EXT_NAME}] Rewrite row failed:`, err);
+            flashFileBtn(rewriteFileBtn, "Error", "Rewrite", 1100);
         }
     });
 
